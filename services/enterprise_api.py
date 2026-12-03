@@ -104,6 +104,7 @@ class ApproveLeaveRequest(BaseModel):
     start_date: str
     end_date: str
     days: int
+    leave_type: str = "annual"  # annual | sick | parental | bereavement
 
 
 class CreateIncidentRequest(BaseModel):
@@ -224,6 +225,7 @@ async def approve_leave(
                 "start_date": req.start_date,
                 "end_date": req.end_date,
                 "days_approved": req.days,
+                "leave_type": req.leave_type,
                 "approval_ref": f"LVE-{uuid.uuid4().hex[:6].upper()}",
                 "approver": "system-auto",
             },

@@ -32,13 +32,34 @@ _SMTP_PORT = lambda: int(os.getenv("SMTP_PORT", "587"))  # noqa: E731
 _FROM_ADDR = lambda: os.getenv("SMTP_FROM", _SMTP_USER()) or "noreply@neuradesk.ai"  # noqa: E731
 
 
-def _send(to: str, subject: str, text_body: str, html_body: str) -> None:
-    """Send a MIME email via SMTP STARTTLS. Falls back to console log when SMTP is not configured."""
+class EmailNotConfiguredError(RuntimeError):
+    """Raised when an email that must be delivered (e.g. a sign-in code) cannot be."""
+
+
+def _is_production() -> bool:
+    """True when running with APP_ENV=production (read per call, like the SMTP vars)."""
+    return os.getenv("APP_ENV", "development") == "production"
+
+
+def _send(to: str, subject: str, text_body: str, html_body: str, *, required: bool = False) -> None:
+    """Send a MIME email via SMTP STARTTLS.
+
+    Without SMTP configured: in development the message is logged (so the OTP can
+    be read locally). In production the body is NEVER logged — it can hold sign-in
+    and password-reset codes — and a ``required`` email (a code the user must
+    receive) raises EmailNotConfiguredError instead of pretending it was sent.
+    """
     host = _SMTP_HOST()
     user = _SMTP_USER()
     password = _SMTP_PASS()
 
     if not host or not user or not password:
+        if _is_production():
+            log.error("smtp.not_configured", subject=subject, required=required,
+                      hint="Set SMTP_HOST/SMTP_USER/SMTP_PASS — emails are not being delivered")
+            if required:
+                raise EmailNotConfiguredError("Email delivery is not configured")
+            return
         log.warning("smtp.not_configured", to=to, subject=subject,
                     hint="Set SMTP_HOST/SMTP_USER/SMTP_PASS in .env to send real emails",
                     body_preview=text_body[:200])
@@ -87,7 +108,7 @@ def send_otp_email(email: str, otp: str) -> None:
       </p>
     </div>
     """
-    _send(email, "Your NeuraDesk verification code", text, html)
+    _send(email, "Your NeuraDesk verification code", text, html, required=True)
 
 
 def send_escalation_alert(

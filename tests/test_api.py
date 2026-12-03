@@ -735,8 +735,8 @@ class TestConfirmCancel:
             main_mod.SessionLocal = main_mod_session
         assert r.status_code == 409
 
-    def test_cancel_action_escalates(self, test_client, db_engine) -> None:
-        """POST /tickets/{id}/cancel sets status to escalated with a cancellation reason."""
+    def test_cancel_action_closes_ticket(self, test_client, db_engine) -> None:
+        """POST /tickets/{id}/cancel closes the ticket as cancelled (no human hand-off)."""
         ticket_id, token = self._create_awaiting_ticket(
             test_client, db_engine, "cancel@action.ai", "Cancel Org"
         )
@@ -746,9 +746,8 @@ class TestConfirmCancel:
         )
         assert r.status_code == 200
         body = r.json()
-        assert body["status"] == "escalated"
-        assert body["escalation_reason"] is not None
-        assert "cancelled" in body["escalation_reason"].lower()
+        assert body["status"] == "cancelled"
+        assert "nothing was changed" in body["resolution"].lower()
 
     def test_confirm_action_rejects_wrong_user(self, test_client, db_engine) -> None:
         """User B cannot confirm User A's ticket — returns 404."""
@@ -855,11 +854,13 @@ class TestAdminSSE:
         assert r.status_code == 401
 
     def test_sse_non_admin_returns_403(self, test_client) -> None:
-        """Member (non-admin) token returns 403."""
+        """A member can't obtain a stream token (403); a session token is never accepted (401)."""
         admin_token = _register_and_verify(test_client, "sse_adm@acme.ai", "password123", "SseOrgA")
         member_token = _register_member(test_client, admin_token, "sse_mem@acme.ai", "password123")
-        r = test_client.get("/admin/stream", params={"token": member_token})
+        r = test_client.post("/admin/stream-token", headers={"Authorization": f"Bearer {member_token}"})
         assert r.status_code == 403
+        r = test_client.get("/admin/stream", params={"token": member_token})
+        assert r.status_code == 401
 
     def test_sse_admin_gets_event_stream(self, test_client) -> None:
         """Valid admin token → 200 text/event-stream; first event is a ping."""
@@ -870,8 +871,11 @@ class TestAdminSSE:
         async def _one_ping(org_id: str, start_after_id: int):
             yield "event: ping\ndata: {}\n\n"
 
+        stream_token = test_client.post(
+            "/admin/stream-token", headers={"Authorization": f"Bearer {token}"}
+        ).json()["token"]
         with patch("api.admin._sse_event_stream", side_effect=_one_ping):
-            r = test_client.get("/admin/stream", params={"token": token})
+            r = test_client.get("/admin/stream", params={"token": stream_token})
 
         assert r.status_code == 200
         assert "text/event-stream" in r.headers["content-type"]

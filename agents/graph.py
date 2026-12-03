@@ -135,6 +135,7 @@ def build_initial_state(
         "priority": None,
         "confidence": None,
         "entities": None,
+        "extra_requests": None,
         "retrieved_chunks": None,
         "resolution_template": None,
         "kb_grounded": None,

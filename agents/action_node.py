@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import re
+from datetime import date, timedelta
 from typing import Any
 
 import httpx
@@ -158,6 +159,179 @@ def _mentioned_other_user(state: TicketState) -> str | None:
     return mentioned
 
 
+# ── Requests about someone else, with no email named ─────────────────────────
+# The email check above only sees addresses. People usually write names or roles
+# ("reset Bob's password", "unlock the account of Priya", "for my manager"), and
+# acting on such a ticket would hit the *submitter's* account. These phrasings go
+# to a human instead. Matching errs towards escalation: a false positive costs a
+# person a glance; a false negative acts on the wrong account.
+
+_TARGET = (
+    r"(?:password|passcode|pin|account|login|log-?in|sign-?in|access|laptop|computer|"
+    r"e-?mail|mailbox|mfa|2fa|credentials?|vpn|permissions?|leave|profile)"
+)
+_ROLE = (
+    r"(?:colleague|co-?worker|teammate|team\s+member|manager|boss|employee|intern|"
+    r"new\s+(?:hire|joiner|starter)|direct\s+report|contractor|assistant|friend|"
+    r"wife|husband)"
+)
+_NAMED_TARGET = r"(?:password|passcode|account|login|log-?in|credentials|mailbox|laptop)"
+
+# Words that look like an owner in "X's ..." but are not another person.
+_NOT_A_PERSON: frozenset[str] = frozenset({
+    "let", "it", "that", "what", "here", "there", "who", "where", "today", "tomorrow",
+    "yesterday", "company", "team", "department", "org", "organisation", "organization",
+    "office", "everyone", "everybody", "one", "year", "week", "month", "system", "app",
+    "i", "my", "me",
+})
+# Capitalised words after "password for ..." that are products or dates, not people.
+_NOT_A_NAME: frozenset[str] = frozenset({
+    "adobe", "confluence", "docker", "excel", "github", "gitlab", "intellij", "jira",
+    "notion", "outlook", "postman", "python", "salesforce", "slack", "tableau", "teams",
+    "word", "zoom", "windows", "mac", "macos", "linux", "google", "gmail", "microsoft",
+    "office", "azure", "aws", "okta", "workday", "vpn", "sap", "figma", "zendesk",
+    "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+    "january", "february", "march", "april", "may", "june", "july", "august",
+    "september", "october", "november", "december", "the", "my", "our", "this", "that",
+})
+
+_POSSESSIVE = re.compile(rf"\b([a-z]+)['’]s\s+(?:[a-z-]+\s+)?{_TARGET}\b", re.I)
+_PRONOUN_TARGET = re.compile(rf"\b(?:his|her|their)\s+(?:[a-z-]+\s+)?{_TARGET}\b", re.I)
+_FOR_ROLE = re.compile(
+    rf"\b(?:for|of)\s+(?:him|her|them|someone(?:\s+else)?|(?:(?:my|our|a|the|one\s+of\s+my)\s+)?{_ROLE}s?)\b(?!['’]s)",
+    re.I,
+)
+_ON_BEHALF = re.compile(r"\bon\s+behalf\s+of\b|\bsomeone\s+else\b", re.I)
+# Case-sensitive: a capitalised name right after "password for/of".
+_FOR_NAME = re.compile(rf"(?i:\b{_NAMED_TARGET})\s+(?i:for|of)\s+([A-Z][a-z]+)\b")
+
+
+def _third_party_reference(text: str) -> str | None:
+    """Return the phrase showing a ticket is about another person, or None.
+
+    Catches requests that name someone without an email address: possessives
+    ("Bob's password", "my colleague's account"), pronouns ("her login"),
+    "for/of" a person or role ("the account of Priya", "for my manager") and
+    "on behalf of". The submitter's own phrasing ("my manager's approval", "my
+    team's shared drive", "password for Outlook") is not matched.
+
+    Args:
+        text: Ticket text (vision-extracted text when present).
+
+    Returns:
+        The matching phrase, or None if the request is about the submitter.
+    """
+    for m in _POSSESSIVE.finditer(text):
+        if m.group(1).lower() not in _NOT_A_PERSON:
+            return m.group(0)
+    for pattern in (_PRONOUN_TARGET, _ON_BEHALF, _FOR_ROLE):
+        hit = pattern.search(text)
+        if hit:
+            return hit.group(0)
+    for m in _FOR_NAME.finditer(text):
+        if m.group(1).lower() not in _NOT_A_NAME:
+            return m.group(0)
+    return None
+
+
+def _leave_gate(state: TicketState, entities: dict[str, str]) -> TicketState | None:
+    """Decide whether a leave request may be recorded automatically.
+
+    Returns None to let the request through, or the final state when it must not
+    be recorded: no dates (a question, or a request we can't act on) or a length
+    above ``max_auto_leave_days`` working days.
+    """
+    start, end = entities.get("start_date"), entities.get("end_date")
+    if not start:
+        # "Can I take tomorrow off?" / "I'm sick, what do I do?": answer from
+        # policy when it covers it; never send HR a request without dates.
+        if state.get("kb_grounded") and state.get("resolution_template"):
+            return {
+                **state,
+                "action_taken": "knowledge_answer",
+                "action_result": None,
+                "resolution": state["resolution_template"],
+                "escalated": False,
+                "status": "resolved",
+                "error": None,
+            }
+        return {
+            **state,
+            "escalated": True,
+            "escalation_reason": (
+                "We need the exact dates to record leave (for example 22 to 24 December). "
+                "A support agent will follow up, or send a new request with the dates."
+            ),
+            "status": "escalated",
+        }
+    days = _working_days(start, end or start)
+    if days > _cfg.max_auto_leave_days:
+        return {
+            **state,
+            "escalated": True,
+            "escalation_reason": (
+                f"Leave of {days} working days is longer than can be recorded automatically "
+                f"({_cfg.max_auto_leave_days}), so a person will review it."
+            ),
+            "status": "escalated",
+        }
+    return None
+
+
+def _requested_resources(entities: dict[str, str]) -> list[str]:
+    """Each system an access request names ("Jira and Confluence" → two).
+
+    Splits on commas and "and" but not "&", which is usually part of a name
+    ("Research & Development wiki"). Falls back to a known tool name, then to a
+    generic resource.
+    """
+    named = entities.get("resource") or ""
+    parts = [p.strip() for p in re.split(r"\s*,\s*(?:and\s+)?|\s+and\s+", named) if p.strip()]
+    if parts:
+        return parts
+    return [entities.get("software") or "corporate-systems"]
+
+
+def _join_names(names: list[str]) -> str:
+    """['A', 'B', 'C'] → 'A, B and C'."""
+    return names[0] if len(names) == 1 else f"{', '.join(names[:-1])} and {names[-1]}"
+
+
+def _fmt_day(iso: str) -> str:
+    """'2026-12-03' → '3 Dec' (falls back to the raw value)."""
+    try:
+        d = date.fromisoformat(iso)
+    except ValueError:
+        return iso
+    return f"{d.day} {d.strftime('%b')}"
+
+
+def _leave_reply(entities: dict[str, str]) -> str:
+    """Confirm exactly what was recorded, so a misread date is visible at once."""
+    kind = entities.get("leave_type", "annual")
+    start, end = entities.get("start_date", ""), entities.get("end_date") or entities.get("start_date", "")
+    days = _working_days(start, end)
+    when = f"on {_fmt_day(start)}" if start == end else f"from {_fmt_day(start)} to {_fmt_day(end)}"
+    plural = "day" if days == 1 else "days"
+    return (
+        f"Your {kind} leave {when} ({days} working {plural}) has been recorded. "
+        "If the dates are wrong, send a new request with the correct dates and let your manager know."
+    )
+
+
+def _working_days(start_iso: str, end_iso: str) -> int:
+    """Count Monday–Friday days from start to end inclusive (at least 1)."""
+    try:
+        start, end = date.fromisoformat(start_iso), date.fromisoformat(end_iso)
+    except ValueError:
+        return 1
+    days = sum(
+        1 for i in range((end - start).days + 1)
+        if (start + timedelta(days=i)).weekday() < 5
+    )
+    return max(days, 1)
+
+
 def _build_payload(
     intent: str,
     state: TicketState,
@@ -186,17 +360,23 @@ def _build_payload(
     if intent == "access_request":
         return {
             "user_id": user_id,
-            "resource": entities.get("software", "corporate-systems"),
+            # What the employee asked for ("Finance shared drive"), then a known
+            # tool name, and only then a generic fallback.
+            "resource": entities.get("resource") or entities.get("software") or "corporate-systems",
             "role": "reader",
         }
 
     if intent == "leave_approval":
-        date_val: str = entities.get("date", "TBD")
+        # Intake parses "22 December to 24 December" into ISO dates; fall back to
+        # the raw text (or TBD) when no date could be parsed.
+        start: str = entities.get("start_date") or entities.get("date", "TBD")
+        end: str = entities.get("end_date") or start
         return {
             "user_id": user_id,
-            "start_date": date_val,
-            "end_date": date_val,
-            "days": 1,
+            "start_date": start,
+            "end_date": end,
+            "days": _working_days(start, end),
+            "leave_type": entities.get("leave_type", "annual"),
         }
 
     if intent == "incident_report":
@@ -307,7 +487,9 @@ async def action_node(state: TicketState) -> TicketState:
     # 3. Authorization gate — a ticket that names a *different* identity than the
     #    authenticated submitter is a cross-user request. These require human /
     #    delegated authority; the agent never auto-acts on another account.
-    other_user = _mentioned_other_user(state)
+    other_user = _mentioned_other_user(state) or _third_party_reference(
+        state.get("extracted_text") or state.get("raw_text") or ""
+    )
     if other_user is not None:
         log.warning(
             "action_node.third_party_target",
@@ -324,6 +506,12 @@ async def action_node(state: TicketState) -> TicketState:
             ),
             "status": "escalated",
         }  # type: ignore[return-value]
+
+    # 3a. Leave needs real dates and a sensible length before anything is recorded.
+    if intent == "leave_approval":
+        leave_gate = _leave_gate(state, entities)
+        if leave_gate is not None:
+            return leave_gate
 
     # 3b. Privileged-access gate — admin/production/"every system" access is
     #     approved by its owner, never auto-provisioned.
@@ -365,7 +553,13 @@ async def action_node(state: TicketState) -> TicketState:
 
     # Lead with what was actually done, then add the org's guidance when its
     # knowledge base covered it — the user must always learn what happened.
-    done: str = _STANDARD_REPLY.get(intent, "Your request has been completed.")
+    if intent == "leave_approval":
+        done: str = _leave_reply(entities)
+    elif intent == "access_request" and entities.get("resource"):
+        done = (f"Access to {_join_names(_requested_resources(entities))} has been processed. "
+                "Sign out and back in if it doesn't appear.")
+    else:
+        done = _STANDARD_REPLY.get(intent, "Your request has been completed.")
     guidance: str = (
         _render(state["resolution_template"], fmt)  # type: ignore[arg-type]
         if state.get("kb_grounded") and state.get("resolution_template")
@@ -382,9 +576,15 @@ async def action_node(state: TicketState) -> TicketState:
             base_url = state.get("org_api_url") or os.getenv("ENTERPRISE_API_BASE_URL", "http://localhost:8001")
             secret = os.getenv("ENTERPRISE_API_SECRET", "")
             payload = _build_payload(intent, state)
-            action_result: dict[str, Any] = await _post_enterprise(
-                endpoint, payload, base_url, secret
-            )
+            if intent == "access_request":
+                # One provisioning call per named system.
+                results = [
+                    await _post_enterprise(endpoint, {**payload, "resource": res}, base_url, secret)
+                    for res in _requested_resources(entities)
+                ]
+                action_result = results[0] if len(results) == 1 else {"results": results}
+            else:
+                action_result = await _post_enterprise(endpoint, payload, base_url, secret)
 
         updates: dict = {
             "action_taken": f"{intent}_executed",

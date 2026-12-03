@@ -85,7 +85,9 @@ class TestIntakeNode:
         ):
             result = intake_node(state)
 
-        assert result["extracted_text"] == extracted
+        # The screenshot description is added to what the employee typed, not swapped in.
+        assert extracted in result["extracted_text"]
+        assert "Screenshot showing login error" in result["extracted_text"]
         assert result["category"] == "password_reset"
         assert result["status"] == "retrieving"
 

@@ -251,7 +251,7 @@ def test_actionable_request_prompt_forbids_telling_user_to_file_a_ticket() -> No
     ):
         knowledge_node(state)
     sent = llm.invoke.call_args[0][0][1].content
-    assert "already carrying out this request" in sent and "Do not tell them to submit" in sent
+    assert "NeuraDesk has already" in sent and "do not tell them to" in sent and "submit" in sent
 
 
 def test_policy_question_prompt_has_no_action_framing() -> None:

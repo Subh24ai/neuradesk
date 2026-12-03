@@ -167,6 +167,13 @@ pytest tests/ -k "confirm or otp"     # by keyword
   Postgres or the network is down. (Live-model quality checks live in
   `tests/eval_rag.py`, not pytest.)
 
+**Knowledge coverage (labelled, live LLM)** — 20 questions the sample policies
+answer and 15 they don't; fails if any unanswerable one is answered:
+
+```bash
+python tests/eval_kb_coverage.py
+```
+
 **RAG evaluation (RAGAS)** — needs a real `GROQ_API_KEY`:
 
 ```bash
@@ -214,6 +221,12 @@ RAGAS runs only when a `GROQ_API_KEY` secret is present.
 | `INCLUDE_SAMPLE_KB` | `true` | serve the bundled demo policies to orgs that uploaded none |
 | `KB_SAMPLE_FALLBACK` | `false` | if an org's own docs don't match, answer from the samples instead of escalating |
 | `LANGCHAIN_TRACING_V2` / `LANGCHAIN_API_KEY` / `LANGCHAIN_PROJECT` | `false` / — / `neuradesk-dev` | LangSmith tracing |
+| `TRUSTED_PROXY_HOPS` | `0` | Proxies in front of the app that append to `X-Forwarded-For`; rate limits key on the real client IP. **Set `1` on Cloud Run** |
+| `RATE_LIMIT_STORAGE_URI` | `memory://` | Shared limit store (e.g. `redis://…`) so limits hold across instances |
+| `ENABLE_API_DOCS` | `false` | `/docs` and `/openapi.json` are off in production unless `true` |
+| `MAX_AUTO_LEAVE_DAYS` | `10` | Leave longer than this (working days) goes to a person |
+| `GROQ_VISION_MODEL` | `qwen/qwen3.8-27b` | Screenshot reading model |
+| `RAG_VERIFY_FLOOR` | `-9.0` | Passages between this and `RAG_SCORE_THRESHOLD` are checked by the LLM instead of discarded (see `tests/eval_kb_coverage.py`) |
 
 All tunable constants (timeouts, retry delays, RAG thresholds,
 `escalation_confidence_threshold`) live in `core/config.py` and are overridable

@@ -15,12 +15,13 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from jwt.exceptions import ExpiredSignatureError, InvalidTokenError
 from pydantic import BaseModel, Field
-from slowapi import Limiter
-from slowapi.util import get_remote_address
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from api.email import send_otp_email  # noqa: F401 — re-exported for callers that mock it
+from api.email import (
+    EmailNotConfiguredError,
+    send_otp_email,  # noqa: F401 — re-exported for callers that mock it
+)
 from api.models import (
     ForgotPasswordRequest,
     InviteModel,
@@ -42,6 +43,7 @@ from api.models import (
     get_db,
 )
 from core.config import get_settings
+from core.ratelimit import make_limiter
 
 load_dotenv()
 
@@ -118,10 +120,33 @@ def create_access_token(
     return jwt.encode(payload, _SECRET_KEY, algorithm=_ALGORITHM)
 
 
-def _decode_token(token: str) -> dict[str, Any]:
-    """Decode and validate a JWT; raise 401 HTTPException on any failure."""
+# Lifetime of the single-purpose token that opens the admin live feed. It travels
+# in a URL (EventSource can't send headers) and so lands in access logs — keeping
+# it short-lived and scoped means a logged value is useless almost immediately.
+STREAM_TOKEN_TTL_SECONDS = 60
+STREAM_SCOPE = "admin_stream"
+
+
+def create_stream_token(user_id: str, org_id: str) -> str:
+    """Return a short-lived token that can ONLY open the admin SSE stream."""
+    payload = {
+        "sub": user_id,
+        "org_id": org_id,
+        "scope": STREAM_SCOPE,
+        "exp": datetime.now(UTC) + timedelta(seconds=STREAM_TOKEN_TTL_SECONDS),
+    }
+    return jwt.encode(payload, _SECRET_KEY, algorithm=_ALGORITHM)
+
+
+def _decode_token(token: str, scope: str | None = None) -> dict[str, Any]:
+    """Decode and validate a JWT; raise 401 HTTPException on any failure.
+
+    ``scope`` selects the token kind: None (default) accepts only normal access
+    tokens; a scoped token (e.g. the admin stream token) is rejected everywhere
+    except where that exact scope is requested.
+    """
     try:
-        return jwt.decode(token, _SECRET_KEY, algorithms=[_ALGORITHM])
+        payload: dict[str, Any] = jwt.decode(token, _SECRET_KEY, algorithms=[_ALGORITHM])
     except ExpiredSignatureError as exc:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -132,6 +157,12 @@ def _decode_token(token: str) -> dict[str, Any]:
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail={"error": "Invalid token", "code": "TOKEN_INVALID"},
         ) from exc
+    if payload.get("scope") != scope:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail={"error": "Invalid token", "code": "TOKEN_INVALID"},
+        )
+    return payload
 
 
 # ── Session tracking ─────────────────────────────────────────────────────────
@@ -232,6 +263,15 @@ def _revoke_other_sessions(db: Session, user_id: str, keep_jti: str | None) -> i
     return revoked
 
 
+def _email_not_configured() -> HTTPException:
+    """503 when sign-in codes can't be emailed (production without SMTP)."""
+    return HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail={"error": "Email delivery isn't set up yet, so we can't send your code. "
+                         "Please contact your administrator.", "code": "EMAIL_NOT_CONFIGURED"},
+    )
+
+
 # ── Org utilities ─────────────────────────────────────────────────────────────
 
 def _slugify(name: str) -> str:
@@ -294,8 +334,7 @@ def get_current_user(
 # ── Auth router ───────────────────────────────────────────────────────────────
 
 auth_router = APIRouter(prefix="/auth", tags=["auth"])
-_RATELIMIT_ENABLED = os.environ.get("APP_ENV", "development") == "production"
-_limiter = Limiter(key_func=get_remote_address, enabled=_RATELIMIT_ENABLED)
+_limiter = make_limiter()  # production only; real client IP behind proxies
 
 # If set, new-org creation (becoming admin) requires this token in the request.
 # Joining an existing org via invite_code is always open.
@@ -442,6 +481,9 @@ def register(request: Request, req: RegisterRequest, db: Session = Depends(get_d
         # The user record never lands in the DB if email can't be sent.
         try:
             send_otp_email(req.email, otp)
+        except EmailNotConfiguredError as exc:
+            db.rollback()
+            raise _email_not_configured() from exc
         except Exception as exc:
             db.rollback()
             log.exception("auth.register.email_failed", email=req.email)
@@ -569,6 +611,8 @@ def resend_otp(request: Request, req: OtpResendRequest, db: Session = Depends(ge
 
     try:
         send_otp_email(req.email, otp)
+    except EmailNotConfiguredError as exc:
+        raise _email_not_configured() from exc
     except Exception as exc:
         log.exception("auth.resend_otp.email_failed", email=req.email)
         raise HTTPException(

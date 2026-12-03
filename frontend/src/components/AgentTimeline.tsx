@@ -270,7 +270,8 @@ export default function AgentTimeline({ ticketId, text, token, imageB64, onReset
         headers: { Authorization: `Bearer ${token}` },
       })
       if (res.ok) {
-        setFinalSnapshot((prev) => ({ ...prev, status: 'escalated', escalation_reason: 'Destructive action cancelled by user.' }))
+        const data = await res.json().catch(() => ({}))
+        setFinalSnapshot((prev) => ({ ...prev, status: 'cancelled', escalation_reason: undefined, resolution: data.resolution ?? 'You cancelled this request. Nothing was changed.' }))
         setConfirmStatus('cancelled')
       } else {
         setConfirmStatus('idle')
@@ -284,9 +285,9 @@ export default function AgentTimeline({ ticketId, text, token, imageB64, onReset
   const doneCount = allSteps.filter((s) => s.isDone).length
   const inProgressIdx = isComplete ? -1 : doneCount
   const isAwaiting = finalSnapshot.status === 'awaiting_confirmation' && (confirmStatus === 'idle' || confirmStatus === 'pending')
-  const isEscalated = finalSnapshot.status === 'escalated'
-    || (finalSnapshot.status === 'awaiting_confirmation' && confirmStatus === 'cancelled')
-    || (!isAwaiting && Boolean(finalSnapshot.escalation_reason) && finalSnapshot.status !== 'resolved')
+  const isCancelled = finalSnapshot.status === 'cancelled' || confirmStatus === 'cancelled'
+  const isEscalated = !isCancelled && (finalSnapshot.status === 'escalated'
+    || (!isAwaiting && Boolean(finalSnapshot.escalation_reason) && finalSnapshot.status !== 'resolved'))
   const showHint = !escalationStep && !isComplete
   const displaySteps = [
     ...allSteps.map((s, i) => ({ ...s, isHint: false, displayIdx: i })),
@@ -300,7 +301,9 @@ export default function AgentTimeline({ ticketId, text, token, imageB64, onReset
       <div className="bg-white rounded-2xl shadow-sm border border-slate-200 overflow-hidden">
         {/* Gradient header */}
         <div className={`px-6 py-5 transition-all duration-700 ${
-          isComplete && (isAwaiting || isEscalated)
+          isComplete && isCancelled
+            ? 'bg-gradient-to-r from-slate-500 to-slate-600'
+            : isComplete && (isAwaiting || isEscalated)
             ? 'bg-gradient-to-r from-amber-500 to-orange-500'
             : isComplete
             ? 'bg-gradient-to-r from-emerald-500 to-teal-500'
@@ -309,7 +312,7 @@ export default function AgentTimeline({ ticketId, text, token, imageB64, onReset
           <div className="flex items-start justify-between gap-4">
             <div className="flex-1 min-w-0">
               <p className="text-white/70 text-[11px] font-semibold uppercase tracking-widest mb-1.5">
-                {isComplete ? (isAwaiting ? 'Confirmation Required' : isEscalated ? 'Escalated' : 'Resolved') : 'Processing'}
+                {isComplete ? (isAwaiting ? 'Confirmation Required' : isCancelled ? 'Cancelled' : isEscalated ? 'Escalated' : 'Resolved') : 'Processing'}
               </p>
               <p className="text-white font-semibold text-sm leading-snug line-clamp-2">{text}</p>
             </div>
@@ -419,10 +422,10 @@ export default function AgentTimeline({ ticketId, text, token, imageB64, onReset
               </div>
               <div>
                 <h3 className={`font-semibold text-sm ${isAwaiting || isEscalated ? 'text-amber-900' : 'text-emerald-900'}`}>
-                  {isAwaiting ? 'Confirmation Required' : isEscalated ? 'Escalated to Human Queue' : 'Resolved automatically'}
+                  {isAwaiting ? 'Confirmation Required' : isCancelled ? 'Request cancelled' : isEscalated ? 'Escalated to Human Queue' : 'Resolved automatically'}
                 </h3>
                 <p className={`text-xs mt-0.5 ${isAwaiting || isEscalated ? 'text-amber-600' : 'text-emerald-600'}`}>
-                  {isAwaiting ? 'Please confirm before the action is executed' : isEscalated ? 'A support agent will follow up shortly' : `Completed${elapsedSec != null ? ` in ${elapsedSec}s` : ''}`}
+                  {isAwaiting ? 'Please confirm before the action is executed' : isCancelled ? 'Nothing was changed' : isEscalated ? 'A support agent will follow up shortly' : `Completed${elapsedSec != null ? ` in ${elapsedSec}s` : ''}`}
                 </p>
               </div>
             </div>
@@ -435,7 +438,7 @@ export default function AgentTimeline({ ticketId, text, token, imageB64, onReset
                 <div className="bg-amber-50 border border-amber-200 rounded-xl px-4 py-3 space-y-1.5">
                   <p className="text-sm font-semibold text-amber-800">This action requires your confirmation</p>
                   <p className="text-sm text-amber-700">
-                    {finalSnapshot.escalation_reason ?? 'A destructive operation was requested. Please confirm to proceed or cancel to escalate to a support agent.'}
+                    {finalSnapshot.escalation_reason ?? 'This change needs your OK. Confirm to go ahead, or cancel and nothing will change.'}
                   </p>
                 </div>
                 <div className="flex gap-3 pt-1">

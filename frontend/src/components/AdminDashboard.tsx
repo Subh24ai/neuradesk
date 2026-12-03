@@ -53,6 +53,7 @@ interface Stats {
   processing: number
   failed: number
   awaiting_confirmation: number
+  cancelled: number
 }
 
 interface Comment {
@@ -1323,19 +1324,43 @@ export default function AdminDashboard({ token, currentUserId, onNewTicket, onTo
     }
     load()
 
-    // Live updates. EventSource can't send headers, so the JWT goes in the query string.
-    const sse = new EventSource(`/admin/stream?token=${encodeURIComponent(token)}`)
-    sse.onopen = () => setLive(true)
-    sse.onerror = () => setLive(false)
-    sse.onmessage = (e: MessageEvent) => {
+    // Live updates. EventSource can't send headers, so a token has to go in the URL —
+    // and URLs end up in server logs. We therefore never put the session token there:
+    // each (re)connect first exchanges it for a 60-second, stream-only token.
+    let sse: EventSource | null = null
+    let stopped = false
+    let retry: ReturnType<typeof setTimeout> | undefined
+    async function openStream() {
+      if (stopped) return
       try {
-        const ev = JSON.parse(e.data as string) as Partial<TicketRow>
-        if (ev.status === 'escalated') onToast?.(`New ticket needs review${ev.user_email ? ` — ${ev.user_email}` : ''}`, 'info')
-      } catch { /* ignore malformed events */ }
-      setLive(true)
-      refreshAll()
+        const r = await fetch('/admin/stream-token', { method: 'POST', headers: { Authorization: `Bearer ${token}` } })
+        if (!r.ok) throw new Error(`HTTP ${r.status}`)
+        const { token: streamToken } = await r.json() as { token: string }
+        if (stopped) return
+        const es = new EventSource(`/admin/stream?token=${encodeURIComponent(streamToken)}`)
+        sse = es
+        es.onopen = () => setLive(true)
+        es.onmessage = (e: MessageEvent) => {
+          try {
+            const ev = JSON.parse(e.data as string) as Partial<TicketRow>
+            if (ev.status === 'escalated') onToast?.(`New ticket needs review${ev.user_email ? ` — ${ev.user_email}` : ''}`, 'info')
+          } catch { /* ignore malformed events */ }
+          setLive(true)
+          refreshAll()
+        }
+        // The browser would retry with the same (soon expired) URL; reconnect ourselves.
+        es.onerror = () => {
+          setLive(false)
+          es.close()
+          if (!stopped) retry = setTimeout(openStream, 3000)
+        }
+      } catch {
+        setLive(false)
+        if (!stopped) retry = setTimeout(openStream, 5000)
+      }
     }
-    return () => sse.close()
+    openStream()
+    return () => { stopped = true; clearTimeout(retry); sse?.close() }
   }, [token]) // eslint-disable-line react-hooks/exhaustive-deps
 
   if (loading) {

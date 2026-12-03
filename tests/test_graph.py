@@ -165,11 +165,13 @@ class TestFullGraph:
         assert len(result["retrieved_chunks"]) > 0
 
     @pytest.mark.asyncio
-    async def test_full_graph_user_id_in_resolution(self) -> None:
-        """The authenticated user's ID appears in the resolved ticket."""
+    async def test_full_graph_user_id_not_leaked_in_resolution(self) -> None:
+        """Replies address the employee as 'you' and never echo their email, and no
+        unfilled {placeholder} reaches them (product rule since 7c38138)."""
         result = await run_ticket("I forgot my password", "alice@corp.com", "text")
         if result["status"] == "resolved":
-            assert "alice@corp.com" in result["resolution"]
+            assert "alice@corp.com" not in result["resolution"]
+            assert "{username}" not in result["resolution"]
 
 
 class TestDestructiveGateThroughGraph:
@@ -197,13 +199,27 @@ class TestDestructiveGateThroughGraph:
              patch("agents.knowledge_node.get_llm", return_value=self._fake_llm()), \
              patch("agents.action_node._post_enterprise", new_callable=AsyncMock) as mock_post:
             result = await run_ticket(
-                "Revoke John's VPN access — he left the team", "admin@corp.com", "text"
+                "Please revoke my VPN access, I no longer need it", "admin@corp.com", "text"
             )
 
         assert result["status"] == "awaiting_confirmation"
         assert result["intent"] == "access_revoke"
         assert result["action_confirmed"] is False
         mock_post.assert_not_called()  # the gate fired BEFORE any API call
+
+    @pytest.mark.asyncio
+    async def test_revoking_someone_elses_access_goes_to_a_human(self) -> None:
+        """'Revoke John's access' must not revoke the submitter's own access —
+        with no email to compare, the third-party check escalates it."""
+        with patch("agents.intake_node.classify", return_value=("access_revoke", 0.95)), \
+             patch("agents.knowledge_node.get_llm", return_value=self._fake_llm()), \
+             patch("agents.action_node._post_enterprise", new_callable=AsyncMock) as mock_post:
+            result = await run_ticket(
+                "Revoke John's VPN access — he left the team", "admin@corp.com", "text"
+            )
+
+        assert result["status"] == "escalated"
+        mock_post.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_access_revoke_calls_iam_endpoint_after_confirmation(self) -> None:
@@ -215,7 +231,7 @@ class TestDestructiveGateThroughGraph:
             "result": {"revoked": True, "ref": "REV-ABC123"},
         }
         initial = build_initial_state(
-            "Revoke John's VPN access — he left the team",
+            "Please revoke my VPN access, I no longer need it",
             user_id="admin@corp.com",
             channel="text",
         )

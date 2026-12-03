@@ -6,6 +6,7 @@ import json
 import secrets
 from collections.abc import AsyncGenerator
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import structlog
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
@@ -13,7 +14,13 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
-from api.auth import _decode_token, get_current_user
+from api.auth import (
+    STREAM_SCOPE,
+    STREAM_TOKEN_TTL_SECONDS,
+    _decode_token,
+    create_stream_token,
+    get_current_user,
+)
 from api.models import (
     CommentCreate,
     CommentListResponse,
@@ -31,7 +38,6 @@ from api.models import (
     TicketModel,
     TicketResolveRequest,
     TicketResponse,
-    TokenBlocklistModel,
     UserModel,
     get_db,
 )
@@ -190,6 +196,7 @@ def org_stats(
         "pending": _count("pending"),
         "failed": _count("failed"),
         "awaiting_confirmation": _count("awaiting_confirmation"),
+        "cancelled": _count("cancelled"),
     }
 
 
@@ -368,7 +375,7 @@ def _extract_text(filename: str, raw: bytes) -> str:
         except Exception as exc:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail={"error": f"Failed to parse PDF: {exc}", "code": "PDF_PARSE_ERROR"},
+                detail={"error": "This PDF couldn't be read. It may be damaged or password-protected.", "code": "PDF_PARSE_ERROR"},
             ) from exc
     if ext == ".docx":
         try:
@@ -386,7 +393,7 @@ def _extract_text(filename: str, raw: bytes) -> str:
         except Exception as exc:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail={"error": f"Failed to parse DOCX: {exc}", "code": "DOCX_PARSE_ERROR"},
+                detail={"error": "This Word file couldn't be read. Save it again as .docx and retry.", "code": "DOCX_PARSE_ERROR"},
             ) from exc
     # .txt and .md
     try:
@@ -640,28 +647,44 @@ async def _sse_event_stream(org_id: str, start_after_id: int) -> AsyncGenerator[
         await asyncio.sleep(_SSE_POLL_SECONDS)
 
 
+@admin_router.post(
+    "/stream-token",
+    summary="Exchange an admin session for a 60-second token that opens the live feed",
+)
+def admin_stream_token(current_user: UserModel = Depends(get_current_user)) -> dict[str, Any]:
+    """Issue a short-lived, stream-only token for GET /admin/stream.
+
+    EventSource can't send an Authorization header, so the token goes in the URL
+    and therefore into access logs. Using this token instead of the 8-hour session
+    token means anything logged expires within a minute and can't call the API.
+    """
+    _require_admin(current_user)
+    if not current_user.org_id:
+        raise HTTPException(status_code=404, detail={"code": "NO_ORG"})
+    return {
+        "token": create_stream_token(current_user.id, current_user.org_id),
+        "expires_in": STREAM_TOKEN_TTL_SECONDS,
+    }
+
+
 @admin_router.get(
     "/stream",
     summary="SSE stream of resolved/escalated ticket events for this organisation (admin only)",
 )
 async def admin_stream(
-    token: str = Query(..., description="Bearer JWT — EventSource cannot set custom headers"),
+    token: str = Query(..., description="Stream token from POST /admin/stream-token (EventSource cannot set headers)"),
     db: Session = Depends(get_db),
 ) -> StreamingResponse:
-    # NOTE: JWT passed as query param — EventSource does not support custom headers.
-    # Ensure server access logs filter sensitive query params in production.
+    """Server-Sent Events feed of this org's ticket events (admins only).
 
-    payload = _decode_token(token)  # raises 401 if invalid or expired
+    Accepts only the 60-second stream token, never a session token: this value
+    sits in the URL and so in access logs.
+    """
+    payload = _decode_token(token, scope=STREAM_SCOPE)  # 401 if invalid, expired or wrong kind
 
-    jti: str | None = payload.get("jti")
-    if jti and db.get(TokenBlocklistModel, jti):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail={"error": "Token has been revoked", "code": "TOKEN_REVOKED"},
-        )
     user_id: str | None = payload.get("sub")
     user = db.get(UserModel, user_id) if user_id else None
-    if not user:
+    if not user or not user.is_active:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail={"error": "User not found", "code": "USER_NOT_FOUND"},

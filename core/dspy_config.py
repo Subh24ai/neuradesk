@@ -19,6 +19,7 @@ def configure_dspy() -> None:
     LLM_PROVIDER (default: "groq"):
         - "groq"      → dspy.LM("groq/<GROQ_MODEL>")
         - "anthropic" → dspy.LM("anthropic/claude-sonnet-4-20250514")
+        - "openai"    → dspy.LM("openai/<OPENAI_MODEL>", default gpt-4o-mini)
     """
     if dspy.settings.lm is not None:
         return
@@ -36,11 +37,17 @@ def configure_dspy() -> None:
             _cfg.dspy_model,
             api_key=os.getenv("ANTHROPIC_API_KEY", ""),
         )
+    elif provider == "openai":
+        # Same model as core.llm.get_llm(), so triage and replies use one provider.
+        lm = dspy.LM(
+            f"openai/{_cfg.openai_model}",
+            api_key=os.getenv("OPENAI_API_KEY", ""),
+        )
     else:
         # Fallback: let DSPy raise a clear error rather than silently misconfiguring.
         raise ValueError(
             f"configure_dspy: unsupported LLM_PROVIDER={provider!r}. "
-            "Choose from: groq, anthropic"
+            "Choose from: groq, anthropic, openai"
         )
 
     dspy.configure(lm=lm)

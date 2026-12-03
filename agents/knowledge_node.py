@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import date
+
 import structlog
 from langchain_core.messages import HumanMessage, SystemMessage
 
@@ -30,14 +32,51 @@ _RESOLUTION_SYSTEM_PROMPT: str = (
     "include concrete steps, names of tools and deadlines from the excerpts, and "
     "leave out information they did not ask about. Use at most three short "
     "sentences, address them as 'you', and never mention their name or email. "
-    "If the excerpts don't answer the question, say so in one sentence. "
+    "If the excerpts don't answer the question, reply with exactly NOT_COVERED and nothing else. "
+    "The employee has already sent this request to the helpdesk: never tell them to "
+    "submit, open or raise a ticket with NeuraDesk or the helpdesk. "
     "Never add anything the excerpts don't state — no invented timelines, emails, "
     "contacts, statuses or generic advice."
 )
 
+# Sentinel the model returns when the excerpts don't answer the question at all.
+_NOT_COVERED: str = "NOT_COVERED"
+
 # Sentinel the model returns when the excerpts hold no follow-up guidance for an
 # action NeuraDesk is already performing; the reply then uses the standard text.
 _NO_GUIDANCE: str = "NONE"
+
+
+def _day(iso: str) -> str:
+    """'2026-12-07' → '7 Dec' (raw value if unparseable)."""
+    try:
+        d = date.fromisoformat(iso)
+    except ValueError:
+        return iso
+    return f"{d.day} {d.strftime('%b')}"
+
+
+def _action_summary(category: str, entities: dict[str, str]) -> str:
+    """Plain description of the action NeuraDesk takes for this ticket.
+
+    Given to the LLM so its follow-up guidance can't contradict what happened
+    (e.g. calling bereavement leave 'annual leave', or 'submit it in PeopleHub'
+    for leave that is already recorded).
+    """
+    if category == "leave_approval":
+        start, end = entities.get("start_date", ""), entities.get("end_date") or entities.get("start_date", "")
+        when = f"on {_day(start)}" if start == end else f"from {_day(start)} to {_day(end)}"
+        return f"recorded {entities.get('leave_type', 'annual')} leave {when}"
+    if category == "access_request":
+        return f"requested access to {entities.get('resource') or entities.get('software') or 'the system'}"
+    return {
+        "password_reset": "started a password reset; a temporary password is sent by email",
+        "software_install": "sent the software request to the employee's manager for approval",
+        "incident_report": "opened an incident with the support team",
+        "access_revoke": "prepared the access removal (it runs once the employee confirms)",
+        "account_lock": "prepared the account lock (it runs once the employee confirms)",
+        "account_delete": "prepared the account deletion (it runs once the employee confirms)",
+    }.get(category, f"handled this {category.replace('_', ' ')} request")
 
 
 @traceable(name="knowledge_node", run_type="chain", metadata={"agent": "knowledge", "version": "1.0"})
@@ -59,6 +98,12 @@ def knowledge_node(state: TicketState) -> TicketState:
     Writes: retrieved_chunks, kb_grounded, resolution_template, resolution, status
     """
     category: str = state.get("category") or "unknown"
+    # A leave "request" with no dates is really a question ("Can I take tomorrow
+    # off?", "I'm sick, what do I do?"). No action will run for it, so answer it
+    # from policy instead of writing follow-up text for an action.
+    answering: bool = category == "unknown" or (
+        category == "leave_approval" and not (state.get("entities") or {}).get("start_date")
+    )
     ticket_text: str = (
         state.get("extracted_text") or state.get("raw_text") or ""
     )[:300]
@@ -89,9 +134,12 @@ def knowledge_node(state: TicketState) -> TicketState:
             "status": "acting",
         }  # type: ignore[return-value]
 
-    # Top chunk score below threshold means the KB has no real answer.
+    # Far below the threshold → the KB has nothing on this; don't spend an LLM call.
+    # Between the floor and the threshold → let the LLM check the passages
+    # (it replies NOT_COVERED when they don't answer).
     top_chunk = chunks[0]
-    if top_chunk["score"] < _RAG_SCORE_THRESHOLD:
+    borderline: bool = top_chunk["score"] < _RAG_SCORE_THRESHOLD
+    if top_chunk["score"] < _cfg.rag_verify_floor:
         log.warning(
             "knowledge_node.low_rag_score",
             score=top_chunk["score"],
@@ -114,13 +162,14 @@ def knowledge_node(state: TicketState) -> TicketState:
         # steps the system has already done.
         situation: str = (
             ""
-            if category == "unknown"
+            if answering
             else (
-                f"\n\nNeuraDesk is already carrying out this request ({category.replace('_', ' ')}) "
-                "automatically; it has been submitted. Give only follow-up guidance the employee "
-                "needs afterwards (rules, limits, what to do next) that the excerpts state. Do not "
-                "tell them to submit, open or file a ticket or request, and do not repeat steps "
-                f"the system is doing. If the excerpts contain no such guidance, reply exactly {_NO_GUIDANCE}."
+                f"\n\nNeuraDesk has already {_action_summary(category, state.get('entities') or {})} "
+                "for this employee. Give only follow-up guidance from the excerpts that applies to "
+                "exactly this case (rules, limits, what to do next). It is done: do not tell them to "
+                "submit, request, record or log it anywhere else (no other system, portal or ticket), "
+                "do not restate what was done, and never contradict it. If the excerpts contain no "
+                f"such guidance, reply exactly {_NO_GUIDANCE}."
             )
         )
         response = llm.invoke([
@@ -130,10 +179,14 @@ def knowledge_node(state: TicketState) -> TicketState:
             ),
         ])
         resolution: str = str(response.content).strip()
+        if resolution.strip(" .").upper() == _NOT_COVERED:
+            log.info("knowledge_node.not_covered", ticket_id=state.get("ticket_id"),
+                     score=top_chunk["score"], borderline=borderline)
+            return {**state, "retrieved_chunks": chunks, "kb_grounded": False, "status": "acting"}
         if resolution.strip(" .").upper() == _NO_GUIDANCE:
             # Nothing in the KB adds to the action's own confirmation message.
             log.info("knowledge_node.no_followup_guidance", ticket_id=state.get("ticket_id"))
-            return {**state, "retrieved_chunks": chunks, "kb_grounded": False, "status": "acting"}  # type: ignore[return-value]
+            return {**state, "retrieved_chunks": chunks, "kb_grounded": False, "status": "acting"}
     except Exception as exc:
         log.exception(
             "knowledge_node.llm_error",
@@ -142,6 +195,9 @@ def knowledge_node(state: TicketState) -> TicketState:
             error=str(exc),
             hint="LLM call failed — resolution degraded to raw KB chunk, not a retrieval failure",
         )
+        if borderline:
+            # Unverified low-scoring passage: don't present it as an answer.
+            return {**state, "retrieved_chunks": chunks, "kb_grounded": False, "status": "acting"}
         resolution = top_chunk["content"][:200]
 
     # The reply is shown to the employee as-is (second person, no identifiers).

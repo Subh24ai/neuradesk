@@ -24,9 +24,8 @@ from fastapi import (
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from slowapi import Limiter, _rate_limit_exceeded_handler
+from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
-from slowapi.util import get_remote_address
 from sqlalchemy import func, or_
 from sqlalchemy import text as sa_text
 from sqlalchemy.orm import Session
@@ -58,6 +57,7 @@ from api.models import (
 from api.org import org_router
 from core.config import get_settings
 from core.dspy_config import configure_dspy
+from core.ratelimit import make_limiter
 from storage.gcs import upload_image_b64
 from tracing.langsmith import get_trace_url
 
@@ -75,13 +75,13 @@ _FRONTEND_DIST = os.path.join(
 )
 
 # ── Rate limiter ──────────────────────────────────────────────────────────────
-# Disabled in test/development so the test suite doesn't trip its own limits
-_RATELIMIT_ENABLED = os.getenv("APP_ENV", "development") == "production"
-limiter = Limiter(key_func=get_remote_address, enabled=_RATELIMIT_ENABLED)
+# Production only; keyed on the real client IP behind proxies (core/ratelimit.py).
+limiter = make_limiter()
 
 # Fields forwarded to the client in per-node WebSocket events.
 _STREAM_FIELDS = frozenset(
-    ("category", "confidence", "resolution", "status", "escalation_reason", "action_taken")
+    ("category", "confidence", "resolution", "status", "escalation_reason", "action_taken",
+     "assignee_group", "trace_url")
 )
 
 # Maximum seconds the LangGraph execution may run before the WebSocket is aborted.
@@ -94,26 +94,49 @@ _STALE_TICKET_POLL_SECONDS: int = _cfg.stale_ticket_poll_seconds
 _FAISS_RELOAD_POLL_SECONDS: int = _cfg.faiss_reload_poll_seconds
 
 
-def _recover_stale_tickets() -> None:
-    """Mark tickets stuck in 'pending'/'processing' beyond the graph timeout as failed.
+# Shown to the employee when a run dies, times out or crashes. Technical detail
+# stays in the logs and trace.
+_FAILED_MESSAGE: str = (
+    "We couldn't finish processing this request. Please submit it again — "
+    "if it's urgent, contact your support team."
+)
 
-    'pending'    → no runner ever claimed it (worker down).
-    'processing' → a runner claimed it but died mid-run (crash / instance recycle).
+# Statuses a ticket only holds while a runner is working on it. A ticket left in
+# one of these after its run should have finished belongs to a dead run.
+_IN_FLIGHT_STATUSES: tuple[str, ...] = ("processing", "triaging", "retrieving", "acting")
+
+
+def _recover_stale_tickets() -> None:
+    """Mark tickets whose run died as failed, without touching queued tickets.
+
+    In flight ('processing' or an intermediate graph status) → failed once the run
+    has exceeded the graph timeout, measured from the claim (``updated_at``), not
+    from creation — so a ticket that waited in a queue, or a destructive action
+    confirmed hours later, is never failed for its age alone.
+
+    'pending' → left for the background worker, which processes every queued
+    ticket; only one waiting longer than ``pending_ticket_max_age_seconds`` (no
+    worker alive for a long time) is failed. A burst of tickets therefore queues
+    instead of being failed before it runs.
     """
-    cutoff = datetime.now(UTC) - timedelta(seconds=_GRAPH_EXECUTION_TIMEOUT)
+    now = datetime.now(UTC)
+    run_cutoff = now - timedelta(seconds=_GRAPH_EXECUTION_TIMEOUT)
+    queue_cutoff = now - timedelta(seconds=_cfg.pending_ticket_max_age_seconds)
     db = SessionLocal()
     try:
         stale = (
             db.query(TicketModel)
             .filter(
-                TicketModel.status.in_(["pending", "processing"]),
-                TicketModel.created_at < cutoff,
+                or_(
+                    (TicketModel.status.in_(_IN_FLIGHT_STATUSES)) & (TicketModel.updated_at < run_cutoff),
+                    (TicketModel.status == "pending") & (TicketModel.created_at < queue_cutoff),
+                )
             )
             .all()
         )
         for ticket in stale:
             ticket.status = "failed"
-            ticket.escalation_reason = "Recovered: graph execution did not complete"
+            ticket.escalation_reason = _FAILED_MESSAGE
             log.warning("stale_ticket_recovery.recovered", ticket_id=ticket.id)
         if stale:
             db.commit()
@@ -230,7 +253,22 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
                     await task
 
 
+def _docs_urls(env: str, enabled: bool) -> dict[str, str | None]:
+    """Interactive API docs: on in development, off in production unless enabled.
+
+    Public docs hand an attacker a map of every endpoint; set ENABLE_API_DOCS=true
+    to turn them on in production deliberately.
+    """
+    if env == "production" and not enabled:
+        return {"docs_url": None, "redoc_url": None, "openapi_url": None}
+    return {"docs_url": "/docs", "redoc_url": "/redoc", "openapi_url": "/openapi.json"}
+
+
 app = FastAPI(
+    **_docs_urls(  # type: ignore[arg-type]
+        os.getenv("APP_ENV", "development"),
+        os.getenv("ENABLE_API_DOCS", "").lower() in ("1", "true", "yes"),
+    ),
     title="NeuraDesk API",
     version="0.1.0",
     description="Agentic IT/HR service desk platform powered by LangGraph.",
@@ -251,6 +289,38 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# Browser protections for the web app and API. The CSP allows only this origin,
+# plus Google Fonts (index.html) and WebSockets back to this host.
+_SECURITY_HEADERS: dict[str, str] = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "strict-origin-when-cross-origin",
+    "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
+    "Content-Security-Policy": (
+        "default-src 'self'; script-src 'self'; "
+        "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+        "font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob: https:; "
+        "connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+    ),
+}
+
+
+@app.middleware("http")
+async def _security_headers(request: Request, call_next: Callable[[Request], Awaitable[Any]]) -> Any:
+    """Add browser security headers to every HTTP response (HSTS on HTTPS only)."""
+    response = await call_next(request)
+    # Swagger UI (/docs, /redoc) loads its assets from a CDN; it gets every header
+    # except the CSP, which would blank the page.
+    docs_page = request.url.path in ("/docs", "/redoc", "/docs/oauth2-redirect")
+    for name, value in _SECURITY_HEADERS.items():
+        if docs_page and name == "Content-Security-Policy":
+            continue
+        response.headers.setdefault(name, value)
+    if request.headers.get("x-forwarded-proto", request.url.scheme) == "https":
+        response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+    return response
+
 
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
@@ -322,15 +392,39 @@ def health_deep() -> dict:
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
+# Statuses whose stored reply is meant for the employee. On any other status the
+# stored text is at most an AI draft the system chose not to act on (e.g. "use the
+# temporary password that was issued" on a request that was escalated instead) —
+# admins see it as a draft; employees must not.
+_EMPLOYEE_VISIBLE_REPLY: frozenset[str] = frozenset({"resolved", "cancelled"})
+
+
+def _employee_reply(status: str | None, resolution: str | None) -> str | None:
+    """Return the reply an employee may see for a ticket in this status."""
+    return resolution if status in _EMPLOYEE_VISIBLE_REPLY else None
+
+
+def _public_node_output(node_output: dict[str, Any]) -> dict[str, str]:
+    """Fields of a graph node's output that may be streamed to the employee."""
+    out = {
+        k: str(v)
+        for k, v in node_output.items()
+        if k in _STREAM_FIELDS and v is not None
+    }
+    if "resolution" in out and node_output.get("status") not in _EMPLOYEE_VISIBLE_REPLY:
+        del out["resolution"]
+    return out
+
+
 def _orm_to_response(ticket: TicketModel) -> TicketResponse:
-    """Map a TicketModel ORM row to the Pydantic response schema."""
+    """Map a TicketModel ORM row to the employee-facing response schema."""
     return TicketResponse(
         ticket_id=ticket.id,
         status=ticket.status,
         raw_text=ticket.raw_text,
         category=ticket.category,
         confidence=ticket.confidence,
-        resolution=ticket.resolution,
+        resolution=_employee_reply(ticket.status, ticket.resolution),
         escalation_reason=ticket.escalation_reason,
         image_url=ticket.image_url,
         trace_url=ticket.trace_url,
@@ -571,8 +665,10 @@ def cancel_action(
             detail={"error": "Ticket is not awaiting confirmation", "code": "INVALID_TICKET_STATUS"},
         )
 
-    ticket.status = "escalated"
-    ticket.escalation_reason = "Destructive action cancelled by user."
+    # The employee changed their mind: the ticket is closed, not handed to a person.
+    ticket.status = "cancelled"
+    ticket.escalation_reason = None
+    ticket.resolution = "You cancelled this request. Nothing was changed."
     db.commit()
     db.refresh(ticket)
 
@@ -621,8 +717,10 @@ def get_ticket_comments(
 # processed exactly once regardless of whether a client is watching.
 
 _TERMINAL_STATUSES: frozenset[str] = frozenset(
-    {"resolved", "escalated", "failed", "awaiting_confirmation"}
+    {"resolved", "escalated", "failed", "awaiting_confirmation", "cancelled"}
 )
+# Statuses the agent graph itself ends in (everything else means it stopped early).
+_GRAPH_END_STATUSES: frozenset[str] = frozenset({"resolved", "escalated", "awaiting_confirmation"})
 
 
 def _load_org_context(db: Session, ticket: TicketModel) -> dict:
@@ -650,6 +748,27 @@ def _load_org_context(db: Session, ticket: TicketModel) -> dict:
     return ctx
 
 
+def _queue_extra_requests(db: Session, ticket: TicketModel, extra: list[str]) -> str:
+    """Create a pending ticket for each extra request found in this ticket.
+
+    The background worker picks them up like any other ticket, so each request
+    gets its own triage, safety gates and outcome. Returns the sentence that
+    tells the employee about them ('' when there are none).
+    """
+    texts = [t.strip() for t in extra if t and t.strip()][:3]
+    for text in texts:
+        db.add(TicketModel(
+            id=str(uuid.uuid4()), user_id=ticket.user_id, org_id=ticket.org_id,
+            raw_text=text[:4000], channel="text", status="pending",
+        ))
+    if not texts:
+        return ""
+    log.info("ticket.extra_requests_queued", ticket_id=ticket.id, count=len(texts))
+    quoted = "; ".join(f"“{t}”" for t in texts)
+    noun = "request" if len(texts) == 1 else "requests"
+    return f"Your other {noun} ({quoted}) will be handled separately — see My Tickets."
+
+
 def _claim_ticket(ticket_id: str, from_status: str = "pending") -> bool:
     """Atomically move a ticket from ``from_status`` to 'processing'.
 
@@ -662,7 +781,12 @@ def _claim_ticket(ticket_id: str, from_status: str = "pending") -> bool:
         updated = (
             db.query(TicketModel)
             .filter(TicketModel.id == ticket_id, TicketModel.status == from_status)
-            .update({"status": "processing"}, synchronize_session=False)
+            # updated_at records when the run started; stale-ticket recovery times
+            # the run from here, not from when the ticket was created.
+            .update(
+                {"status": "processing", "updated_at": datetime.now(UTC)},
+                synchronize_session=False,
+            )
         )
         db.commit()
         return updated == 1
@@ -732,9 +856,9 @@ async def _process_ticket(
         except TimeoutError:
             log.error("ticket.process_timeout", ticket_id=ticket_id)
             ticket.status = "failed"
-            ticket.escalation_reason = "Graph execution timed out"
+            ticket.escalation_reason = _FAILED_MESSAGE
             db.commit()
-            return {"status": "failed", "escalation_reason": "Graph execution timed out"}
+            return {"status": "failed", "escalation_reason": _FAILED_MESSAGE}
         except asyncio.CancelledError:
             # Client vanished (WS path) — keep going so results still persist.
             log.info("ticket.process_cancelled", ticket_id=ticket_id)
@@ -742,19 +866,33 @@ async def _process_ticket(
             log.exception("ticket.process_error", ticket_id=ticket_id, error=str(exc))
 
         trace_url: str | None = get_trace_url() or final_state.get("trace_url")
+        final_status = final_state.get("status")
+        # Only a graph that reached an ending may set the ticket's status. A run
+        # that crashed part-way leaves an intermediate status ('retrieving',
+        # 'acting') in final_state — persisting it would strand the ticket.
+        failed_reason: str | None = None
         if not final_state:
-            ticket.status = "failed"
-            ticket.escalation_reason = "Graph execution failed before any node completed"
-        else:
-            ticket.status = final_state.get("status", "failed")
+            failed_reason = _FAILED_MESSAGE
+        elif final_status not in _GRAPH_END_STATUSES:
+            log.error("ticket.incomplete_run", ticket_id=ticket_id, last_status=final_status)
+            failed_reason = _FAILED_MESSAGE
+        ticket.status = "failed" if failed_reason else str(final_status)
         ticket.category = final_state.get("category")
         ticket.intent = final_state.get("intent")
         ticket.confidence = final_state.get("confidence")
-        ticket.resolution = final_state.get("resolution")
-        ticket.escalation_reason = final_state.get("escalation_reason")
+        ticket.resolution = None if failed_reason else final_state.get("resolution")
+        ticket.escalation_reason = failed_reason or final_state.get("escalation_reason")
         ticket.assignee_group = final_state.get("assignee_group")
         ticket.priority = final_state.get("priority")
         ticket.trace_url = trace_url
+        if not failed_reason:
+            note = _queue_extra_requests(db, ticket, final_state.get("extra_requests") or [])
+            if note:
+                # Tell the employee where the rest of their message went.
+                if ticket.status in _EMPLOYEE_VISIBLE_REPLY:
+                    ticket.resolution = f"{ticket.resolution or ''} {note}".strip()
+                else:
+                    ticket.escalation_reason = f"{ticket.escalation_reason or ''} {note}".strip()
         db.commit()
         log.info("ticket.processed", ticket_id=ticket_id, status=ticket.status)
 
@@ -824,7 +962,7 @@ async def _observe_ticket(ticket_id: str, websocket: WebSocket) -> dict:
                 await websocket.send_json({
                     "node": "action_node",
                     "status": "done",
-                    "output": {k: str(v) for k, v in fields.items() if v is not None},
+                    "output": _public_node_output(fields),
                 })
             return fields
         await asyncio.sleep(0.4)
@@ -906,11 +1044,7 @@ async def websocket_ticket(
                 await websocket.send_json({
                     "node": node_name,
                     "status": "done",
-                    "output": {
-                        k: str(v)
-                        for k, v in node_output.items()
-                        if k in _STREAM_FIELDS and v is not None
-                    },
+                    "output": _public_node_output(node_output),
                 })
 
         if _claim_ticket(ticket_id):
@@ -928,7 +1062,7 @@ async def websocket_ticket(
                 await websocket.send_json({
                     "node": "graph",
                     "status": "complete",
-                    "resolution": result.get("resolution"),
+                    "resolution": _employee_reply(result.get("status"), result.get("resolution")),
                     "trace_url": result.get("trace_url"),
                 })
             log.info("ws.complete", ticket_id=ticket_id, status=result.get("status"))

@@ -160,6 +160,23 @@ def _run_knowledge_query(query: str) -> tuple[str, list[dict[str, Any]]]:
     return answer, chunks
 
 
+async def _json_body(request: Request) -> dict[str, Any]:
+    """Parse the request body as a JSON object, or raise 400 (a client error, not a crash)."""
+    try:
+        body = await request.json()
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"error": "Request body must be valid JSON", "code": "INVALID_JSON"},
+        ) from exc
+    if not isinstance(body, dict):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"error": "Request body must be a JSON object", "code": "INVALID_JSON"},
+        )
+    return body
+
+
 def _now_iso() -> str:
     """Return current UTC time as ISO 8601 string."""
     return datetime.now(UTC).isoformat()
@@ -198,7 +215,7 @@ async def task_send(
 
     Returns a completed Task with a resolution artifact and source metadata.
     """
-    body: dict[str, Any] = await request.json()
+    body = await _json_body(request)
     task_id: str = body.get("id") or str(uuid.uuid4())
     session_id: str = body.get("sessionId") or str(uuid.uuid4())
     message: dict[str, Any] = body.get("message") or {}
@@ -275,7 +292,7 @@ async def task_send_subscribe(
     Each event is a JSON object on a ``data:`` line, separated by blank lines.
     Returns 503 immediately when the concurrent subscription limit is reached.
     """
-    body: dict[str, Any] = await request.json()
+    body = await _json_body(request)
     task_id: str = body.get("id") or str(uuid.uuid4())
     message: dict[str, Any] = body.get("message") or {}
     query: str = _extract_query(message)

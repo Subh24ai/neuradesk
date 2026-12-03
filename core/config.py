@@ -17,8 +17,12 @@ class Settings(BaseSettings):
 
     # ── LLM models ────────────────────────────────────────────────────────
     claude_model: str = "claude-sonnet-4-20250514"
-    groq_vision_model: str = "meta-llama/llama-4-scout-17b-16e-instruct"
+    # Groq retired Llama-4 Scout (404 "model does not exist"); Qwen reads screenshots
+    # and is available on the free tier. Override with GROQ_VISION_MODEL.
+    groq_vision_model: str = "qwen/qwen3.8-27b"
     dspy_model: str = "anthropic/claude-sonnet-4-20250514"
+    # Used for both triage (DSPy) and replies when LLM_PROVIDER=openai.
+    openai_model: str = "gpt-4o-mini"
 
     # ── Timeouts (seconds) ────────────────────────────────────────────────
     enterprise_api_timeout: float = 10.0
@@ -43,6 +47,13 @@ class Settings(BaseSettings):
     # ms-marco cross-encoder returns raw logits (roughly -10..+10), not 0–1
     # probabilities — on-topic passages typically score > 1.
     rag_score_threshold: float = 0.35
+    # Passages scoring between this floor and rag_score_threshold are not thrown
+    # away: the reranker scores conversational questions ("I'm sick today, what do
+    # I do?") low even when the passage answers them. The LLM checks those and
+    # answers NOT_COVERED when they don't. On the labelled sample set, every
+    # unanswerable question scored at or below -8.55 and 19/20 answerable ones
+    # above -9 (tests/eval_kb_coverage.py).
+    rag_verify_floor: float = -9.0
     # Bundled demo policies in rag/data/. Organisations upload their own policies;
     # the samples are only used for orgs that have uploaded nothing (demo mode).
     include_sample_kb: bool = True
@@ -59,6 +70,9 @@ class Settings(BaseSettings):
     # enterprise API — the action node escalates them to a human instead. Kept
     # in sync with the graph's post-action escalation router.
     escalation_confidence_threshold: float = 0.6
+    # Leave requests longer than this many working days are routed to a person
+    # instead of being recorded automatically (company leave allowances vary).
+    max_auto_leave_days: int = 10
 
     # ── Auth ──────────────────────────────────────────────────────────────
     token_expire_minutes: int = 480
@@ -72,6 +86,10 @@ class Settings(BaseSettings):
 
     # ── Background jobs (also readable as env vars independently) ─────────
     stale_ticket_poll_seconds: int = 300
+    # A ticket still queued ('pending') after this long means no worker has been
+    # alive to run it; only then is it failed. Queued tickets are otherwise left
+    # for the worker, however long a burst takes to drain.
+    pending_ticket_max_age_seconds: int = 3600
     faiss_reload_poll_seconds: int = 30
 
 

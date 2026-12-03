@@ -108,6 +108,9 @@ class TestActionNode:
             intent="leave_approval",
             category="leave_approval",
             action_confirmed=None,
+            raw_text="Annual leave from 22 December to 24 December please",
+            entities={"date": "22 December to 24 December",
+                      "start_date": "2026-12-22", "end_date": "2026-12-24"},
         )
 
         with patch(

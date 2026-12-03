@@ -35,6 +35,7 @@ class TicketState(TypedDict):
     priority: str | None                 # "LOW" | "MEDIUM" | "HIGH" | "CRITICAL"
     confidence: float | None             # triage confidence 0.0–1.0
     entities: dict[str, str] | None      # {"username": "jdoe", ...}
+    extra_requests: list[str] | None     # other requests in the same ticket, queued as their own tickets
 
     # ── Knowledge node output ─────────────────────────────────────────────
     retrieved_chunks: list[RetrievedChunk] | None

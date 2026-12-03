@@ -1,3 +1,14 @@
+# ── Stage 0: frontend ─────────────────────────────────────────────────────────
+# Builds the React SPA. frontend/dist is excluded from the build context
+# (.dockerignore), so it must be built here or the image ships without the UI.
+FROM node:20-alpine AS frontend
+
+WORKDIR /frontend
+COPY frontend/package.json frontend/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+COPY frontend/ ./
+RUN npm run build
+
 # ── Stage 1: builder ──────────────────────────────────────────────────────────
 # Installs all Python dependencies into /install so the runtime image
 # can copy them without needing build tools.
@@ -40,10 +51,16 @@ WORKDIR /app
 
 # Non-root user — principle of least privilege
 RUN groupadd --gid 1000 appgroup \
-    && useradd --uid 1000 --gid appgroup --no-create-home appuser
+    && useradd --uid 1000 --gid appgroup --no-create-home appuser \
+    && chown appuser:appgroup /app
+# /app itself must be writable: with no DATABASE_URL the app creates its SQLite
+# file here, and the FAISS index + reload sentinel are written to the working dir.
+# (COPY --chown only owns the copied files, not the WORKDIR, which root creates.)
 
 # Copy source (invalidates only this layer on code changes)
 COPY --chown=appuser:appgroup . .
+# Built SPA from stage 0 — FastAPI serves it from /app/frontend/dist.
+COPY --from=frontend --chown=appuser:appgroup /frontend/dist ./frontend/dist
 
 USER appuser
 

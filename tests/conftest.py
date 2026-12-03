@@ -25,20 +25,43 @@ os.environ["ORG_CREATION_SECRET"] = ""
 # make tests rate-limit-dependent). load_dotenv() never overrides a set variable.
 # Live-model checks belong in tests/eval_rag.py, not pytest.
 os.environ["GROQ_API_KEY"] = ""
+# DSPy keeps an on-disk cache of LLM answers (~/.dspy_cache). Without this, a
+# developer's earlier live runs would be replayed here and tests would silently
+# depend on real model output. Each test run gets its own empty cache.
+os.environ["DSPY_CACHEDIR"] = tempfile.mkdtemp(prefix="neuradesk-dspy-cache-")
 os.environ["ANTHROPIC_API_KEY"] = ""
 os.environ["OPENAI_API_KEY"] = ""
 
 from unittest.mock import patch
 
+import dspy
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
-from api.auth import hash_password
-from api.main import app
-from api.models import Base, OrganizationModel, UserModel, get_db
-from api.models import engine as _app_engine
+
+class _OfflineLM(dspy.LM):
+    """Default DSPy LM for tests: fails instantly instead of reaching the network.
+
+    The triage classifier then takes its documented fallback (unknown, 0.5) — the
+    same outcome as an outage — without retrying against a real provider. Tests
+    that need classifier output patch classify() or install a DummyLM.
+    """
+
+    def __init__(self) -> None:
+        super().__init__("offline/disabled-in-tests")
+
+    def __call__(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+        raise RuntimeError("LLM calls are disabled in the test suite")
+
+
+dspy.configure(lm=_OfflineLM())  # configure_dspy() keeps an LM that is already set
+
+from api.auth import hash_password  # noqa: E402
+from api.main import app  # noqa: E402
+from api.models import Base, OrganizationModel, UserModel, get_db  # noqa: E402
+from api.models import engine as _app_engine  # noqa: E402
 
 # Tables for the module-level engine (used outside request-scoped DI).
 Base.metadata.create_all(bind=_app_engine)

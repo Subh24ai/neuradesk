@@ -98,3 +98,77 @@ async def test_process_ticket_resolves_without_websocket(processing_db) -> None:
         assert t.resolution is not None
     finally:
         db.close()
+
+
+# ── Regression: crashes and bursts must never leave tickets in a wrong state ──
+
+
+def _seed(session_factory, ticket_id: str, status: str, created_ago_s: int, updated_ago_s: int) -> None:
+    """Insert a ticket for the seeded user with explicit created/updated ages."""
+    from datetime import timedelta
+
+    db = session_factory()
+    try:
+        user = db.query(UserModel).first()
+        now = datetime.now(UTC)
+        db.add(TicketModel(
+            id=ticket_id, user_id=user.id, org_id=user.org_id, raw_text="help",
+            channel="text", status=status,
+            created_at=now - timedelta(seconds=created_ago_s),
+            updated_at=now - timedelta(seconds=updated_ago_s),
+        ))
+        db.commit()
+    finally:
+        db.close()
+
+
+def _status(session_factory, ticket_id: str) -> str:
+    """Return the persisted status of a ticket."""
+    db = session_factory()
+    try:
+        return db.get(TicketModel, ticket_id).status
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_crash_mid_graph_marks_ticket_failed(processing_db) -> None:
+    """A node raising after intake must end in 'failed', not a stuck 'retrieving'."""
+    assert _claim_ticket("tkt-proc-001") is True
+    with patch("agents.intake_node.classify", return_value=("password_reset", 0.95)), \
+         patch("agents.knowledge_node.get_retriever", side_effect=RuntimeError("index down")):
+        result = await _process_ticket("tkt-proc-001")
+
+    assert result["status"] == "failed"
+    assert _status(processing_db, "tkt-proc-001") == "failed"
+
+
+def test_recovery_leaves_queued_tickets_for_the_worker(processing_db) -> None:
+    """A burst backlog: a ticket still 'pending' after the graph timeout is not failed."""
+    _seed(processing_db, "tkt-queued", "pending", created_ago_s=600, updated_ago_s=600)
+    main_mod._recover_stale_tickets()
+    assert _status(processing_db, "tkt-queued") == "pending"
+
+
+def test_recovery_times_out_from_claim_not_creation(processing_db) -> None:
+    """A ticket claimed just now (e.g. a late confirm) is not failed for being old."""
+    _seed(processing_db, "tkt-just-claimed", "processing", created_ago_s=900, updated_ago_s=5)
+    _seed(processing_db, "tkt-dead-run", "processing", created_ago_s=900, updated_ago_s=900)
+    main_mod._recover_stale_tickets()
+    assert _status(processing_db, "tkt-just-claimed") == "processing"
+    assert _status(processing_db, "tkt-dead-run") == "failed"
+
+
+def test_recovery_fails_tickets_stuck_mid_graph(processing_db) -> None:
+    """Legacy rows left in an intermediate graph status are recovered too."""
+    _seed(processing_db, "tkt-stuck", "retrieving", created_ago_s=900, updated_ago_s=900)
+    main_mod._recover_stale_tickets()
+    assert _status(processing_db, "tkt-stuck") == "failed"
+
+
+def test_claim_records_claim_time(processing_db) -> None:
+    """The claim stamps updated_at so recovery measures time since the run started."""
+    _seed(processing_db, "tkt-old", "pending", created_ago_s=900, updated_ago_s=900)
+    assert _claim_ticket("tkt-old") is True
+    main_mod._recover_stale_tickets()
+    assert _status(processing_db, "tkt-old") == "processing"

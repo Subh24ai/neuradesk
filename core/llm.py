@@ -40,7 +40,7 @@ def get_llm() -> BaseChatModel:
         from langchain_openai import ChatOpenAI  # type: ignore[import-untyped]
 
         return ChatOpenAI(
-            model="gpt-4o-mini",
+            model=_cfg.openai_model,
             api_key=os.getenv("OPENAI_API_KEY", ""),
         )
 
