@@ -346,6 +346,14 @@ The runtime image is built from `infra/Dockerfile` (multi-stage, non-root user).
 `-f infra/Dockerfile`. The Cloud Run demo was taken down (docs/DEPLOY_STATUS.md); the next
 deploy is Phase 2 on k3s.
 
+PyTorch in the image is the **CPU-only build** (P0-C9): a `torch-cpu` stage installs
+`torch==$TORCH_VERSION` from `https://download.pytorch.org/whl/cpu` before the project's
+dependencies, so the NVIDIA CUDA wheels that PyPI's torch pulls on linux (about 2.3–2.6 GB) never
+download. The same Dockerfile builds linux/amd64 and linux/arm64. To bump torch, change
+`ARG TORCH_VERSION` and the torch in your venv together (`tests/test_dockerfile.py` checks they match).
+The pip steps use a BuildKit cache mount, so local rebuilds reuse downloaded wheels (kept by Docker on
+your machine, not in the image; `docker builder prune` clears it).
+
 The image's entrypoint (`infra/docker-entrypoint.sh`) runs `python -m scripts.migrate_db`
 and then the command, so a single container migrates itself. Set `MIGRATE_ON_START=false` when
 something else migrates first (docker-compose's `migrate` service, a Helm pre-upgrade Job).

@@ -15,6 +15,25 @@ docs/V2_ROADMAP.md. Status: PROGRESS.md.
 3. Use plan mode, write the tests first, and have the owner review the diff before committing.
 4. **Before ending every session, update PROGRESS.md**: task log row (with the pytest count from an actual run), Status, Blockers, Next 3 tasks. Tick the task in V2_ROADMAP.md.
 
+## Session protocol (owner commands)
+
+The owner drives work with short slash commands (.claude/commands/). Follow them exactly.
+
+| Command | Meaning |
+|---|---|
+| /next [id] | Sync main, pick next task from PROGRESS.md, branch, plan, stop for approval |
+| /go [answers] | Plan approved; implement, tests first; stop before commit |
+| /pg | Throwaway Postgres on 5433 is up; run Postgres tests |
+| /wrap [msg] | Checks, update PROGRESS + roadmap, commit, push, open PR; stop |
+| /merged [notes] | PR merged; sync, clean up, then /next |
+| /status | Read-only phase dashboard |
+| /decide <text> | Record a decision in PROGRESS + docs |
+
+Always stop and ask (never decide alone): deploys, `terraform apply`, deleting cloud resources,
+dropping data, rewriting git history on main, changing a design decision, adding paid services,
+anything touching .env or real credentials. Never stack branches; one task per branch.
+When unsure whether to stop, stop and ask with a recommendation.
+
 ## Stack
 - Python 3.11, FastAPI, LangGraph, LangChain
 - LLM: Groq `openai/gpt-oss-20b` by default; switch with LLM_PROVIDER (groq | anthropic | openai). v2: LiteLLM gateway (ADR-0004)
