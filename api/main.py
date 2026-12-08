@@ -56,6 +56,7 @@ from api.models import (
 )
 from api.org import org_router
 from core.config import get_settings
+from core.db_url import mask_db_url
 from core.dspy_config import configure_dspy
 from core.ratelimit import make_limiter
 from storage.gcs import upload_image_b64
@@ -236,9 +237,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         if checkpointer is not None:
             await checkpointer.setup()
             langgraph_graph = build_graph(checkpointer)
-            log.info("app.startup", db_url=str(engine.url), checkpointer="postgres")
+            log.info("app.startup", db_url=mask_db_url(engine.url), checkpointer="postgres")
         else:
-            log.info("app.startup", db_url=str(engine.url), checkpointer="none")
+            log.info("app.startup", db_url=mask_db_url(engine.url), checkpointer="none")
 
         recovery_task = asyncio.create_task(_stale_ticket_recovery_loop())
         faiss_reload_task = asyncio.create_task(_faiss_reload_loop())

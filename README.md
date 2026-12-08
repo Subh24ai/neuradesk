@@ -78,7 +78,7 @@ graph TD
 - ✅ Auto-escalation with complete agent state forwarded to the human queue
 - ✅ LangSmith tracing on every node — no silent agent execution
 - ✅ JWT auth + session management (GET /auth/sessions, remote revocation), OTP brute-force lockout, JSON-lines audit log, structured errors
-- ✅ RAGAS evaluation suite with CI enforcement on faithfulness and answer relevance
+- ✅ RAGAS evaluation suite (faithfulness ≥ 0.8 gate in `tests/eval_rag.py`; answer relevancy is reported, not gated)
 - ✅ Prompt injection guard — detects `system:`, role-override, and jailbreak patterns; caps confidence to 0.3, which the pre-action gate converts into a safe escalation before any action runs
 
 ## Quickstart
