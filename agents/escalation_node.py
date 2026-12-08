@@ -122,11 +122,13 @@ def _send_escalation_notifications(
     except Exception as exc:
         log.warning("escalation_node.user_email_failed", ticket_id=ticket_id, error=str(exc))
 
-    slack_webhook_url: str = state.get("slack_webhook_url") or ""
+    # The webhook is a credential: only the org id travels in state; the
+    # notifier looks the URL up at send time (B20).
+    org_id: str = state.get("org_id") or ""
     try:
-        if slack_webhook_url:
+        if org_id:
             send_slack_escalation(
-                webhook_url=slack_webhook_url,
+                org_id=org_id,
                 ticket_id=ticket_id,
                 reason=reason,
                 assignee_group=assignee,
@@ -134,4 +136,5 @@ def _send_escalation_notifications(
                 org_name=org_name,
             )
     except Exception as exc:
-        log.warning("escalation_node.slack_failed", ticket_id=ticket_id, error=str(exc))
+        log.warning("escalation_node.slack_failed", ticket_id=ticket_id,
+                    error_type=type(exc).__name__)

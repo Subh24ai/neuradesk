@@ -60,7 +60,8 @@ class TicketState(TypedDict):
     org_api_url: str | None          # per-org enterprise API base URL override
     support_email: str | None        # support team email for escalation alerts
     user_email: str | None           # submitting user's email for notifications
-    slack_webhook_url: str | None    # org Slack webhook URL for escalation alerts
+    # No credentials in state: it is traced to LangSmith and checkpointed. Secrets
+    # (e.g. the org Slack webhook) are looked up from org_id at use time (B20).
 
     # ── Graph control ─────────────────────────────────────────────────────
     status: Literal["triaging", "retrieving", "acting", "resolved", "escalated", "awaiting_confirmation"]

@@ -178,3 +178,191 @@ def test_migrate_db_stamps_existing_create_all_db(tmp_path: Path) -> None:
         assert names == ["Acme"]
     finally:
         engine.dispose()
+
+
+# ── P0-S1: encrypt org_configs secrets at rest ────────────────────────────────
+
+_PRE_ENCRYPTION_REVISION: str = "n4h5i6j7k8l9"
+_PLAINTEXT: dict[str, str] = {
+    "smtp_user": "mailer@acme.test",
+    "smtp_pass": "pw-123",
+    "slack_webhook_url": "https://hooks.slack.com/services/T0/B0/XYZ",
+}
+
+
+@pytest.fixture
+def encryption_key(monkeypatch: pytest.MonkeyPatch) -> str:
+    """Set a fresh NEURADESK_ENCRYPTION_KEY and return it."""
+    from cryptography.fernet import Fernet
+
+    from core.crypto import ENCRYPTION_KEY_ENV
+
+    value = Fernet.generate_key().decode()
+    monkeypatch.setenv(ENCRYPTION_KEY_ENV, value)
+    return value
+
+
+def _insert_plaintext_config(engine: Engine) -> None:
+    """Insert an organization and an org_configs row with plaintext secrets (raw SQL)."""
+    with engine.begin() as conn:
+        conn.execute(
+            OrganizationModel.__table__.insert().values(
+                id="org-1", name="Acme", slug="acme", invite_code="INV1",
+                created_at=datetime(2026, 1, 1, tzinfo=UTC),
+            )
+        )
+        conn.execute(
+            text("INSERT INTO org_configs (org_id, smtp_user, smtp_pass, slack_webhook_url) "
+                 "VALUES ('org-1', :smtp_user, :smtp_pass, :slack_webhook_url)"),
+            _PLAINTEXT,
+        )
+
+
+def _raw_secrets(engine: Engine) -> dict[str, str | None]:
+    """Return the stored (not decrypted) secret columns of org-1."""
+    with engine.connect() as conn:
+        row = conn.execute(
+            text("SELECT smtp_user, smtp_pass, slack_webhook_url FROM org_configs "
+                 "WHERE org_id = 'org-1'")
+        ).mappings().one()
+    return dict(row)
+
+
+def _column_lengths(engine: Engine) -> dict[str, int | None]:
+    """Return the declared string length of each secret column (None for TEXT)."""
+    cols = {c["name"]: c["type"] for c in inspect(engine).get_columns("org_configs")}
+    return {name: getattr(cols[name], "length", None) for name in _PLAINTEXT}
+
+
+def test_encrypt_migration_round_trip(empty_engine: Engine, encryption_key: str) -> None:
+    """Upgrade encrypts plaintext secrets; ORM reads plaintext; downgrade restores plaintext."""
+    from sqlalchemy.orm import Session
+
+    from api.models import OrgConfigModel
+    from core.crypto import decrypt
+
+    _run(empty_engine, "upgrade", _PRE_ENCRYPTION_REVISION)
+    _insert_plaintext_config(empty_engine)
+
+    _run(empty_engine, "upgrade", "head")
+    raw = _raw_secrets(empty_engine)
+    for name, plain in _PLAINTEXT.items():
+        assert raw[name] is not None and raw[name] != plain, f"{name} still plaintext"
+        assert decrypt(raw[name]) == plain
+    assert _column_lengths(empty_engine) == dict.fromkeys(_PLAINTEXT)
+    with Session(empty_engine) as s:
+        cfg = s.get(OrgConfigModel, "org-1")
+        assert cfg is not None
+        assert {n: getattr(cfg, n) for n in _PLAINTEXT} == _PLAINTEXT
+
+    _run(empty_engine, "downgrade", _PRE_ENCRYPTION_REVISION)
+    assert _raw_secrets(empty_engine) == _PLAINTEXT
+    assert _column_lengths(empty_engine) == {
+        "smtp_user": 255, "smtp_pass": 255, "slack_webhook_url": 500,
+    }
+
+
+def test_encrypt_migration_needs_key_when_secrets_exist(
+    empty_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without the key, the upgrade stops with a clear error and changes nothing."""
+    from core.crypto import ENCRYPTION_KEY_ENV, EncryptionKeyError
+
+    monkeypatch.delenv(ENCRYPTION_KEY_ENV, raising=False)
+    _run(empty_engine, "upgrade", _PRE_ENCRYPTION_REVISION)
+    _insert_plaintext_config(empty_engine)
+
+    with pytest.raises(EncryptionKeyError, match=ENCRYPTION_KEY_ENV):
+        _run(empty_engine, "upgrade", "head")
+    assert _current_revision(empty_engine) == _PRE_ENCRYPTION_REVISION
+    assert _raw_secrets(empty_engine) == _PLAINTEXT
+
+
+def test_encrypt_migration_needs_no_key_without_secrets(
+    empty_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With no stored secrets, upgrade and downgrade work without a key."""
+    from core.crypto import ENCRYPTION_KEY_ENV
+
+    monkeypatch.delenv(ENCRYPTION_KEY_ENV, raising=False)
+    _run(empty_engine, "upgrade", "head")
+    _run(empty_engine, "downgrade", _PRE_ENCRYPTION_REVISION)
+    _run(empty_engine, "upgrade", "head")
+    assert _current_revision(empty_engine) == _head_revision()
+
+
+def test_encrypt_migration_skips_already_encrypted_values(
+    empty_engine: Engine, encryption_key: str
+) -> None:
+    """A value that is already a valid token for the key is not encrypted twice."""
+    from core.crypto import decrypt, encrypt
+
+    _run(empty_engine, "upgrade", _PRE_ENCRYPTION_REVISION)
+    _insert_plaintext_config(empty_engine)
+    token = encrypt("already-encrypted")
+    with empty_engine.begin() as conn:
+        conn.execute(text("UPDATE org_configs SET smtp_pass = :t"), {"t": token})
+
+    _run(empty_engine, "upgrade", "head")
+    assert _raw_secrets(empty_engine)["smtp_pass"] == token
+    assert decrypt(token) == "already-encrypted"
+
+
+def test_migrate_db_encrypts_unversioned_plaintext_db(
+    tmp_path: Path, encryption_key: str
+) -> None:
+    """An unversioned DB from before P0-S1 gets its plaintext secrets encrypted, not just stamped."""
+    from core.crypto import decrypt
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'old-unversioned.db'}")
+    try:
+        _run(engine, "upgrade", _PRE_ENCRYPTION_REVISION)
+        with engine.begin() as conn:
+            conn.execute(text("DROP TABLE alembic_version"))
+        _insert_plaintext_config(engine)
+
+        assert migrate(engine) == 0
+
+        assert _current_revision(engine) == _head_revision()
+        raw = _raw_secrets(engine)
+        for name, plain in _PLAINTEXT.items():
+            assert raw[name] is not None and decrypt(raw[name]) == plain
+    finally:
+        engine.dispose()
+
+
+def test_migrate_db_keeps_orm_encrypted_values_in_create_all_db(
+    tmp_path: Path, encryption_key: str
+) -> None:
+    """An unversioned DB built by today's create_all keeps its (already encrypted) secrets."""
+    from sqlalchemy.orm import Session
+
+    from api.models import OrgConfigModel
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'new-unversioned.db'}")
+    try:
+        Base.metadata.create_all(bind=engine)
+        with Session(engine) as s:
+            s.add(OrganizationModel(id="org-1", name="Acme", slug="acme", invite_code="INV1",
+                                    created_at=datetime(2026, 1, 1, tzinfo=UTC)))
+            s.add(OrgConfigModel(org_id="org-1", **_PLAINTEXT))
+            s.commit()
+
+        assert migrate(engine) == 0
+
+        with Session(engine) as s:
+            cfg = s.get(OrgConfigModel, "org-1")
+            assert cfg is not None
+            assert {n: getattr(cfg, n) for n in _PLAINTEXT} == _PLAINTEXT
+    finally:
+        engine.dispose()
+
+
+def test_migrate_db_data_migrations_match_chain() -> None:
+    """Each (before, revision) pair in migrate_db._DATA_MIGRATIONS is a real parent/child link."""
+    from scripts.migrate_db import _DATA_MIGRATIONS
+
+    script = ScriptDirectory.from_config(_alembic_config())
+    assert _DATA_MIGRATIONS, "the P0-S1 encryption revision must be listed"
+    for before, data_revision in _DATA_MIGRATIONS:
+        assert script.get_revision(data_revision).down_revision == before

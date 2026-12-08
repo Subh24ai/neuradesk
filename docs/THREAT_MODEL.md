@@ -8,7 +8,7 @@
 | Asset | Why it matters |
 |---|---|
 | Ability to execute actions (IAM changes today; kubectl/Ansible/pwsh in v2) | Highest impact: misuse = outage or unauthorised access |
-| Credentials: JWT signing key, enterprise secret, LLM keys, ServiceNow creds, SMTP passwords | Takeover / spend |
+| Credentials: JWT signing key, enterprise secret, LLM keys, ServiceNow creds, SMTP passwords, Slack webhook URLs, the field-encryption key (`NEURADESK_ENCRYPTION_KEY`) | Takeover / spend / spam to org channels |
 | Tenant data: tickets, KB documents, vendor documents (possibly confidential SOC 2 reports) | Confidentiality, cross-tenant leak |
 | Audit trail | Accountability; must be tamper-evident |
 | LLM budget | Denial-of-wallet via public demo |
@@ -67,9 +67,10 @@ Retrieved text (KB, runbooks, vendor documents) is **untrusted** even though it'
 |---|---|---|
 | Account takeover | bcrypt (`api/auth.py:93`); OTP lockout after 5 tries; JWT revocation (`token_blocklist`); session list + revoke | OTP stored in plaintext in `users.otp` → hash it (P1) |
 | Dev-only OTP exposure | OTP returned and logged only when `APP_ENV != production` and SMTP is unset (`api/auth.py:510-512`) | A misconfigured `APP_ENV` in a deployed env would leak OTPs → startup check that refuses dev mode on a public host (P0/P1) |
-| Plaintext integration secrets | — | `org_configs.smtp_pass` (`api/models.py:73`) → encrypted at rest with an env/Secret Manager key + migration (**P0-S1, high priority**) |
+| Plaintext integration secrets | P0-S1: `org_configs.smtp_user`, `smtp_pass`, `slack_webhook_url` are Fernet-encrypted at rest (`EncryptedString`, `core/db_types.py`; migration `o5i6j7k8l9m0` encrypts existing values). Key `NEURADESK_ENCRYPTION_KEY` from env, never logged; startup fails closed on a missing/wrong key (`api/main.py:237`); encrypted columns are write-only (`tests/test_secrets_not_exposed.py`) | A DB dump alone no longer reveals them, but an attacker with the DB **and** the app env does. Key to Secret Manager (Phase 2, INFRA.md §6); rotation script (later) |
 | Token in URL | SSE uses a 60 s stream-scoped token, not the session JWT (`api/admin.py:650`) | Keep; same pattern for incident SSE |
 | CSRF / CORS | Bearer tokens (not cookies); CORS allow-list from `ALLOWED_ORIGINS` (`api/main.py:280`) | Sandbox anonymous cookie must be `SameSite=Strict` |
+| Credentials in traces / agent state | B20 (P0-S1 branch): no credential in `TicketState` (the Slack webhook is resolved from `org_id` at send time, `notifications/slack.py`); `_post_enterprise` reads the enterprise bearer secret itself instead of taking it as a traced argument; enterprise API results are redacted (`core/redact.py`) before they enter state and in the traced output; Slack failures log status/type only (httpx errors embed the URL). `tests/test_trace_secrets.py` runs the full graph with tracing captured | Key-name redaction is a heuristic: a credential under an innocuous key would pass. Free text (`raw_text`, `extracted_text`) can still contain what a user types, e.g. a password; LangSmith input redaction for PII is a later task. Credentials that were traced before B20 must be rotated (PROGRESS.md Ops notes) |
 | Webhook spoofing | — | Alertmanager webhook in-cluster only + shared secret/HMAC (P1) |
 | Audit tampering | Local file, mode 0600 | `audit_chain` + daily hash anchor (ADR-0009) |
 | Malicious uploads | Extension allow-list (`api/admin.py:355`), size limit | Content-type sniffing, parser sandboxing/timeouts, malware scan (optional) |

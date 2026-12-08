@@ -12,8 +12,9 @@ correct path for each state:
 * **Alembic-versioned database** → ``alembic upgrade head`` (recent revisions
   are idempotent, so drift from the app's startup ``create_all`` is tolerated).
 * **Unversioned database with tables** (the app ran but migrations never did)
-  → create any missing tables; if every model column already exists, stamp
-  ``head`` so existing data is kept, never re-created; otherwise stop and list
+  → create any missing tables; if every model column already exists, run the
+  data migrations in ``_DATA_MIGRATIONS`` (P0-S1 secret encryption) and stamp
+  ``head``, so existing data is kept, never re-created; otherwise stop and list
   the missing columns instead of guessing.
 
 Exit code is non-zero if the schema cannot be brought to head safely.
@@ -31,6 +32,13 @@ from alembic.config import Config
 from api.models import Base, engine
 
 _ALEMBIC_INI: Path = Path(__file__).resolve().parent.parent / "alembic.ini"
+
+# Data migrations an unversioned (``create_all``) database must still run, as
+# (revision before it, revision). ``create_all`` builds the schema but cannot
+# transform rows the app wrote earlier, so each one runs on its own before the
+# final stamp at head. Each must be safe on a create_all database:
+# o5i6j7k8l9m0 (P0-S1) skips values that are already encrypted.
+_DATA_MIGRATIONS: tuple[tuple[str, str], ...] = (("n4h5i6j7k8l9", "o5i6j7k8l9m0"),)
 
 
 def _missing_columns(db_engine: Engine) -> list[str]:
@@ -80,8 +88,11 @@ def migrate(db_engine: Engine = engine) -> int:
             file=sys.stderr,
         )
         return 1
+    for before, data_revision in _DATA_MIGRATIONS:
+        _alembic(db_engine, "stamp", before)
+        _alembic(db_engine, "upgrade", data_revision)
     _alembic(db_engine, "stamp", "head")
-    print("migrate_db: unversioned database matches models — stamped head")
+    print("migrate_db: unversioned database matches models — ran data migrations, stamped head")
     return 0
 
 

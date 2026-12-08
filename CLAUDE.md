@@ -11,7 +11,7 @@ docs/V2_ROADMAP.md. Status: PROGRESS.md.
 
 ## Session start (every session)
 1. Read PROGRESS.md (Status, Blockers, Next 3 tasks) and the relevant task in docs/V2_ROADMAP.md.
-2. Work on exactly **one roadmap task per session, on its own branch** (`p<phase>/<task-id>-<slug>`).
+2. Work on exactly **one roadmap task per session, on its own branch** (`feat/<task-id-lowercase>-<slug>`, e.g. `feat/p0-s1-smtp-credentials`).
 3. Use plan mode, write the tests first, and have the owner review the diff before committing.
 4. **Before ending every session, update PROGRESS.md**: task log row (with the pytest count from an actual run), Status, Blockers, Next 3 tasks. Tick the task in V2_ROADMAP.md.
 

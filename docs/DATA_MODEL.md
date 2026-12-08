@@ -70,11 +70,11 @@ erDiagram
     string hr_url
     string iam_url
     string smtp_host
-    string smtp_user
-    string smtp_pass "plaintext today; Fernet-encrypted after P0-S1"
+    text smtp_user "Fernet-encrypted (P0-S1)"
+    text smtp_pass "Fernet-encrypted (P0-S1)"
     int smtp_port
     text custom_categories
-    string slack_webhook_url
+    text slack_webhook_url "Fernet-encrypted (P0-S1)"
   }
   users {
     string id PK
@@ -339,7 +339,8 @@ flowchart LR
   r5 --> r6[f6a7b8c9d0e1<br/>status width 30] --> r7[g7a8b9c0d1e2<br/>token_blocklist]
   r7 --> r8[h8b9c0d1e2f3<br/>tickets.image_url] --> r9[i9c0d1e2f3g4<br/>org slack webhook]
   r9 --> r10[j0d1e2f3g4h5<br/>user_sessions] --> r11[k1e2f3g4h5i6<br/>otp_attempts, admin_events]
-  r11 --> r12[l2f3g4h5i6j7<br/>session device info] --> r13[m3g4h5i6j7k8<br/>users.is_active] --> r14[n4h5i6j7k8l9<br/>drop redundant invites_code_key = head]
+  r11 --> r12[l2f3g4h5i6j7<br/>session device info] --> r13[m3g4h5i6j7k8<br/>users.is_active] --> r14[n4h5i6j7k8l9<br/>drop redundant invites_code_key]
+  r14 --> r15[o5i6j7k8l9m0<br/>encrypt org_configs secrets = head]
 ```
 
 **Baseline (P0-M1).** `alembic/versions/0a0b0c0d0e0f_baseline_core_tables.py` is the root of the chain. It creates
@@ -354,11 +355,21 @@ constraint (`invites_code_key`) next to the model's unique index `ix_invites_cod
 databases and `n4h5i6j7k8l9` drops the constraint from Postgres databases that already have it (downgrade is a
 no-op: the index still enforces uniqueness).
 
+**Secrets encrypted at rest (P0-S1).** `o5i6j7k8l9m0` turns `org_configs.smtp_user`, `smtp_pass` (VARCHAR 255)
+and `slack_webhook_url` (VARCHAR 500) into TEXT, because a Fernet token is about 1.4× the plaintext plus ~100
+characters, and encrypts every non-null value that is not already a valid token. The ORM type is the generic
+`EncryptedString` (`core/db_types.py`): the database holds ciphertext, Python code sees plaintext, and NULL stays
+NULL. The upgrade stops before any change when values need encrypting and `NEURADESK_ENCRYPTION_KEY` is unset; the
+downgrade decrypts, checks the old widths and narrows the columns back. `tests/test_migrations.py` covers plaintext
+row → ciphertext → ORM plaintext → downgrade → plaintext, the missing-key error, and no double encryption.
+
 **Existing databases are stamped, never re-created.** A database stamped at any revision never runs the
 baseline (it is an ancestor of every existing revision). `scripts/migrate_db.py` handles three states:
 empty → `alembic upgrade head`; versioned → `alembic upgrade head`; unversioned with tables (built by the
-app's startup `create_all`, `api/main.py:231`) → create missing tables, then stamp head if every model column
-exists, otherwise stop and list the missing columns.
+app's startup `create_all`, `api/main.py:234`) → create missing tables; if every model column exists, run the data
+migrations listed in `_DATA_MIGRATIONS` (stamp the revision before each one, upgrade to it; today only the P0-S1
+encryption) and stamp head, otherwise stop and list the missing columns. Stamping straight to head would have left
+plaintext secrets in place.
 
 ## 2. Neo4j graph (planned, Vendor pack, ADR-0010)
 
@@ -410,7 +421,7 @@ Redis holds no data of record: losing it loses in-flight events only. Events are
 | OTP code | `users.otp` | secret | 10 min validity, 5 tries | Stored plain today; hash it (planned) |
 | Ticket text | `tickets.raw_text` | yes | org-defined (planned default 365 d) | Redacted in audit (`services/audit_log.py:28`) |
 | Screenshot | `tickets.raw_image_b64`, GCS | yes | 30 d (planned) | Move out of the DB row once GCS is required |
-| SMTP password | `org_configs.smtp_pass` | secret | config life | Plaintext today (column unused by code); encrypted at rest with a key from env / Secret Manager + data migration (P0-S1) |
+| SMTP user / password, Slack webhook URL | `org_configs.smtp_user`, `smtp_pass`, `slack_webhook_url` | secret | config life | Fernet-encrypted at rest (`EncryptedString`, P0-S1); key `NEURADESK_ENCRYPTION_KEY` from env (Secret Manager in Phase 2); write-only: never in an API response. SMTP columns are not yet used by code (mail uses `SMTP_*` env vars) |
 | Session IP / UA | `user_sessions` | yes | until expiry + 30 d | Purge job (planned) |
 | Audit entries | `services/audit.jsonl` → `audit_chain` | redacted | 1 year min (planned) | Hashed token, PII fields redacted (`services/audit_log.py:39-48`) |
 | Public vendor uploads | `documents`, `chunks`, GCS | maybe | `retain_until` set at upload (period shown at sign-up) | Hard-delete job cascades to chunks + graph |
