@@ -18,20 +18,32 @@ correct path for each state:
   the missing columns instead of guessing.
 
 Exit code is non-zero if the schema cannot be brought to head safely.
+
+The app itself never creates or alters tables (P0-M2) and refuses to start
+unless the database is at head, so run this before every app start
+(docker-compose ``migrate`` service, the image entrypoint, or by hand). On
+Postgres the run holds an advisory lock, so parallel runs are safe.
 """
 
 from __future__ import annotations
 
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
-from sqlalchemy import Engine, inspect
+from sqlalchemy import Engine, inspect, text
 
 from alembic import command
 from alembic.config import Config
 from api.models import Base, engine
+from core.db_url import mask_db_url
 
 _ALEMBIC_INI: Path = Path(__file__).resolve().parent.parent / "alembic.ini"
+
+# Fixed key for pg_advisory_lock: one NeuraDesk migration at a time per database.
+# ASCII "ND_MIGRT" as a signed 64-bit integer; any app sharing the database must not reuse it.
+MIGRATION_LOCK_KEY: int = 0x4E445F4D49475254
 
 # Data migrations an unversioned (``create_all``) database must still run, as
 # (revision before it, revision). ``create_all`` builds the schema but cannot
@@ -62,8 +74,40 @@ def _alembic(db_engine: Engine, action: str, target: str) -> None:
         getattr(command, action)(cfg, target)
 
 
+@contextmanager
+def _migration_lock(db_engine: Engine) -> Iterator[None]:
+    """Hold a Postgres session-level advisory lock for the whole migration; no-op elsewhere.
+
+    Parallel containers (several replicas starting at once, or an entrypoint plus a
+    Helm pre-upgrade Job) then run one after the other: the second waits, sees a
+    versioned database at head and does nothing. SQLite has no concurrent
+    deployments here, so it skips the lock.
+    """
+    if db_engine.dialect.name != "postgresql":
+        yield
+        return
+    with db_engine.connect().execution_options(isolation_level="AUTOCOMMIT") as lock_conn:
+        print(f"migrate_db: waiting for migration lock on {mask_db_url(db_engine.url)}")
+        lock_conn.execute(text("SELECT pg_advisory_lock(:key)"), {"key": MIGRATION_LOCK_KEY})
+        print("migrate_db: migration lock acquired")
+        try:
+            yield
+        finally:
+            lock_conn.execute(text("SELECT pg_advisory_unlock(:key)"), {"key": MIGRATION_LOCK_KEY})
+
+
 def migrate(db_engine: Engine = engine) -> int:
-    """Bring ``db_engine`` (default: the app's database) to Alembic head. Returns an exit code."""
+    """Bring ``db_engine`` (default: the app's database) to Alembic head. Returns an exit code.
+
+    On Postgres the whole run holds an advisory lock (``MIGRATION_LOCK_KEY``), so
+    concurrent runs can't race.
+    """
+    with _migration_lock(db_engine):
+        return _migrate_locked(db_engine)
+
+
+def _migrate_locked(db_engine: Engine) -> int:
+    """Detect the database state and migrate it; the caller holds the migration lock."""
     tables = set(inspect(db_engine).get_table_names())
     app_tables = tables - {"alembic_version"}
 

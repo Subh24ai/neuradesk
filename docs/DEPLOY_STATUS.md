@@ -52,7 +52,7 @@ All responses arrive in under 0.4 s, from Google's front end. No request reached
 | Item | Value |
 |---|---|
 | Services | `neuradesk` (app + SPA) and `neuradesk-enterprise` (mock enterprise API), region `us-central1` |
-| Deploy method | `gcloud run deploy --source .` (image repo `cloud-run-source-deploy`; `cloudbuild.yaml` removed in `f8dcece`). Builds the root `Dockerfile`, identical to `infra/Dockerfile` |
+| Deploy method | `gcloud run deploy --source .` (image repo `cloud-run-source-deploy`; `cloudbuild.yaml` removed in `f8dcece`). Built the root `Dockerfile`, identical to `infra/Dockerfile` (the root copy was removed in P0-M2; `--source .` would now need `gcloud builds submit` with `-f infra/Dockerfile` and `--image`) |
 | Image (`neuradesk`) | `us-central1-docker.pkg.dev/<project>/cloud-run-source-deploy/neuradesk@sha256:e6246e33…ae1f` |
 | Image (`neuradesk-enterprise`) | `…/neuradesk-enterprise@sha256:792ec6c0…b3b` |
 | Revisions | 9; `00006`–`00009` share the same image (env-only redeploys, 2026-06-02 → 06-05) |

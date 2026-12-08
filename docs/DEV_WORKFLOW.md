@@ -15,9 +15,16 @@ pip install --upgrade pip && pip install -e ".[dev]"
 cp .env.example .env            # then fill GROQ_API_KEY, ENTERPRISE_API_SECRET, API_SECRET_KEY
 # Database: either SQLite (add DATABASE_URL=sqlite:///./neuradesk_local.db to .env)
 # or Postgres: docker-compose up -d db
-python -m scripts.migrate_db
+python -m scripts.migrate_db    # required: the app never creates tables (P0-M2)
 pytest tests/ -q                # hermetic: throwaway SQLite, offline LLM
 ```
+
+**Schema = migrations only (P0-M2).** The app refuses to start unless the database is at Alembic
+head, and the message says `run: python -m scripts.migrate_db`. Every way of running it migrates
+first: the command above (SQLite or Postgres); `docker compose up --build`, where a one-shot
+`migrate` service completes before `backend` starts; and the image entrypoint
+(`infra/docker-entrypoint.sh`, skipped with `MIGRATE_ON_START=false`). Tests build their databases
+from the migrations too: `tests/_db.py` migrates a SQLite template once per run and copies it per test.
 
 Run (three terminals): `uvicorn services.enterprise_api:app --port 8001`,
 `uvicorn api.main:app --reload --port 8000`, `cd frontend && npm run dev` → http://localhost:3000.

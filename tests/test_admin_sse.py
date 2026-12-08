@@ -5,19 +5,18 @@ from __future__ import annotations
 import json
 
 import pytest
-from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 import api.models as models
 from api.admin import _publish_sse, _sse_event_stream
-from api.models import AdminEventModel, Base
+from api.models import AdminEventModel
+from tests._db import migrated_sqlite_engine
 
 
 @pytest.fixture()
 def sse_session(monkeypatch, tmp_path):
     """Point the module-level SessionLocal at an isolated DB with admin_events."""
-    engine = create_engine(f"sqlite:///{tmp_path / 'sse.db'}", connect_args={"check_same_thread": False})
-    Base.metadata.create_all(bind=engine)
+    engine = migrated_sqlite_engine(tmp_path / "sse.db")
     TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
     # _publish_sse / _sse_event_stream import SessionLocal from api.models at call time.
     monkeypatch.setattr(models, "SessionLocal", TestingSessionLocal)

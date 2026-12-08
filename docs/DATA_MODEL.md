@@ -366,10 +366,19 @@ row → ciphertext → ORM plaintext → downgrade → plaintext, the missing-ke
 **Existing databases are stamped, never re-created.** A database stamped at any revision never runs the
 baseline (it is an ancestor of every existing revision). `scripts/migrate_db.py` handles three states:
 empty → `alembic upgrade head`; versioned → `alembic upgrade head`; unversioned with tables (built by the
-app's startup `create_all`, `api/main.py:234`) → create missing tables; if every model column exists, run the data
+app's startup `create_all` before P0-M2) → create missing tables; if every model column exists, run the data
 migrations listed in `_DATA_MIGRATIONS` (stamp the revision before each one, upgrade to it; today only the P0-S1
 encryption) and stamp head, otherwise stop and list the missing columns. Stamping straight to head would have left
-plaintext secrets in place.
+plaintext secrets in place. On Postgres the whole run holds an advisory lock (`MIGRATION_LOCK_KEY`), so parallel runs
+are serialised (`tests/test_startup_schema.py::test_concurrent_migrate_db_runs_on_postgres`).
+
+**Migrations are the only schema source (P0-M2).** The app no longer runs `create_all`. At startup,
+`core/db_schema.assert_schema_at_head` refuses an empty, unversioned, behind-head or unknown-revision database with a
+message naming the fix (`python -m scripts.migrate_db`) and a masked URL. The tests build every database from the
+migrations: `tests/_db.py` upgrades a SQLite template once per session and copies it per test, so tests run on the
+production schema at about the cost of `create_all`. `create_all` remains only in `scripts/migrate_db.py` (unversioned
+legacy databases) and in migration tests that build such databases on purpose; `tests/test_startup_schema.py` fails if
+it appears in app code.
 
 ## 2. Neo4j graph (planned, Vendor pack, ADR-0010)
 

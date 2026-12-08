@@ -76,13 +76,14 @@ neuradesk/
 ## Key commands
 - Run mock enterprise API: uvicorn services.enterprise_api:app --port 8001
 - Migrate DB: python -m scripts.migrate_db
-- Run backend: uvicorn api.main:app --reload --port 8000
+- Run backend: python -m scripts.migrate_db && uvicorn api.main:app --reload --port 8000
+  (the app never creates tables and refuses to start unless the DB is at Alembic head)
 - Run frontend: cd frontend && npm run dev
 - Run tests: pytest tests/ -v
 - Run RAGAS eval: python tests/eval_rag.py   (live LLM, ask first)
 - Run KB coverage eval: python tests/eval_kb_coverage.py   (live LLM, ask first)
 - Run load test: python tests/load_test.py   (needs backend + mock API; throwaway SQLite only; broken until G4)
-- Build docker: docker-compose up --build
+- Build docker: docker-compose up --build   (a one-shot `migrate` service runs before `backend`; image: infra/Dockerfile only)
 - Lint: ruff check . && mypy .   (mypy currently fails on config; see docs/V2_ROADMAP.md G1)
 - Frontend type check: cd frontend && npx tsc --noEmit
 

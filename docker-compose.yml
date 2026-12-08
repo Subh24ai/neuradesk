@@ -29,14 +29,36 @@ services:
       timeout: 5s
       retries: 10
 
+  # ── Schema migrations (one-shot, P0-M2) ───────────────────────────────────
+  # The app never creates tables and refuses to start unless the DB is at
+  # Alembic head, so this runs to completion before the backend starts.
+  migrate:
+    build:
+      context: .
+      dockerfile: infra/Dockerfile
+    restart: "no"
+    command: python -m scripts.migrate_db
+    volumes:
+      - .:/app
+      - /app/frontend/node_modules
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql://neuradesk:neuradesk@db:5432/neuradesk
+      MIGRATE_ON_START: "false"   # the command itself migrates; don't run it twice
+    networks:
+      - neuradesk-net
+    depends_on:
+      db:
+        condition: service_healthy
+
   # ── Main FastAPI backend (port 8000) ──────────────────────────────────────
   backend:
     build:
       context: .
       dockerfile: infra/Dockerfile
     restart: unless-stopped
-    # Bring the schema to head (idempotent) before serving.
-    command: sh -c "python -m scripts.migrate_db && uvicorn api.main:app --host 0.0.0.0 --port 8000 --reload"
+    command: uvicorn api.main:app --host 0.0.0.0 --port 8000 --reload
     volumes:
       - .:/app
       - /app/frontend/node_modules
@@ -45,6 +67,7 @@ services:
     environment:
       DATABASE_URL: postgresql://neuradesk:neuradesk@db:5432/neuradesk
       ENTERPRISE_API_BASE_URL: http://enterprise-api:8001
+      MIGRATE_ON_START: "false"   # the migrate service already did it
     ports:
       - "8000:8000"
     networks:
@@ -52,6 +75,8 @@ services:
     depends_on:
       db:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
 
   # ── Mock enterprise API (port 8001) ───────────────────────────────────────
   enterprise-api:
@@ -65,6 +90,8 @@ services:
       - ./services:/app/services
     env_file:
       - .env
+    environment:
+      MIGRATE_ON_START: "false"   # the mock API has no database
     ports:
       - "8001:8001"
     networks:
