@@ -332,20 +332,33 @@ Also planned (small, from the event model): `processed_events(idempotency_key PK
 
 ```mermaid
 flowchart LR
-  r0[98496fd33522<br/>initial: indexes only] --> r1[a1b2c3d4e5f6<br/>tickets.raw_image_b64]
+  rb[0a0b0c0d0e0f<br/>baseline: 6 core tables] --> r0[98496fd33522<br/>initial: indexes only]
+  r0 --> r1[a1b2c3d4e5f6<br/>tickets.raw_image_b64]
   r1 --> r2[b2c3d4e5f6a7<br/>users names] --> r3[c3d4e5f6a7b8<br/>invites]
   r3 --> r4[847b88985b83<br/>kb source_type, file_name] --> r5[e5f6a7b8c9d0<br/>tickets assignee, priority]
   r5 --> r6[f6a7b8c9d0e1<br/>status width 30] --> r7[g7a8b9c0d1e2<br/>token_blocklist]
   r7 --> r8[h8b9c0d1e2f3<br/>tickets.image_url] --> r9[i9c0d1e2f3g4<br/>org slack webhook]
   r9 --> r10[j0d1e2f3g4h5<br/>user_sessions] --> r11[k1e2f3g4h5i6<br/>otp_attempts, admin_events]
-  r11 --> r12[l2f3g4h5i6j7<br/>session device info] --> r13[m3g4h5i6j7k8<br/>users.is_active = head]
+  r11 --> r12[l2f3g4h5i6j7<br/>session device info] --> r13[m3g4h5i6j7k8<br/>users.is_active] --> r14[n4h5i6j7k8l9<br/>drop redundant invites_code_key = head]
 ```
 
-**Gap (blocker for "reversible migrations"):** no revision creates `organizations`, `org_configs`,
-`users`, `tickets`, `org_knowledge_docs` or `ticket_comments`. The initial revision only adds two indexes
-(`alembic/versions/98496fd33522_initial_schema.py`). On an empty database, `scripts/migrate_db.py`
-runs `Base.metadata.create_all` and then stamps head, so `alembic upgrade head` alone cannot build the schema
-and `alembic downgrade base` cannot remove it. Phase 0 task P0-M1 adds a baseline revision.
+**Baseline (P0-M1).** `alembic/versions/0a0b0c0d0e0f_baseline_core_tables.py` is the root of the chain. It creates
+`organizations`, `users`, `org_configs`, `tickets`, `org_knowledge_docs` and `ticket_comments` in their shape
+*before* `98496fd33522`: the columns and indexes later revisions add are left out, so nothing is created twice
+(the revision's docstring lists each one). `alembic upgrade head` builds the full schema on an empty database,
+and `alembic downgrade base` removes it. `tests/test_migrations.py` checks upgrade → schema equals
+`Base.metadata` (tables, columns, indexes, types via `compare_metadata`) → downgrade → empty → upgrade again,
+on SQLite (and on Postgres when `TEST_POSTGRES_URL` is set). `f6a7b8c9d0e1` uses `batch_alter_table`, because
+SQLite has no `ALTER COLUMN TYPE`. The Postgres run found that `c3d4e5f6a7b8` gave `invites.code` an extra unique
+constraint (`invites_code_key`) next to the model's unique index `ix_invites_code`; `c3d4…` is fixed for fresh
+databases and `n4h5i6j7k8l9` drops the constraint from Postgres databases that already have it (downgrade is a
+no-op: the index still enforces uniqueness).
+
+**Existing databases are stamped, never re-created.** A database stamped at any revision never runs the
+baseline (it is an ancestor of every existing revision). `scripts/migrate_db.py` handles three states:
+empty → `alembic upgrade head`; versioned → `alembic upgrade head`; unversioned with tables (built by the
+app's startup `create_all`, `api/main.py:231`) → create missing tables, then stamp head if every model column
+exists, otherwise stop and list the missing columns.
 
 ## 2. Neo4j graph (planned, Vendor pack, ADR-0010)
 
