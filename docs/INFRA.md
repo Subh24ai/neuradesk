@@ -9,7 +9,7 @@
 
 - Image: `infra/Dockerfile` (multi-stage: `node:20-alpine` builds the SPA, `python:3.11-slim` runtime, non-root). A byte-identical root `Dockerfile` exists and is removed in P0-C1.
 - Local: `docker-compose.yml` (services `db` Postgres 16 `:13`, `backend` `:33`, `enterprise-api` `:57`, `frontend` `:74`).
-- Cloud: Cloud Run service (URL in README), deployed by hand with `.gcloudignore`. The public URL is reported returning 500/503 (NEURADESK_NOTES; PROGRESS.md Blockers). Phase 0 fixes it or takes it down.
+- Cloud: Cloud Run services `neuradesk` + `neuradesk-enterprise` (URL in README), deployed by hand with `gcloud run deploy --source .` and `.gcloudignore`. **Taken down (P0-D2, 2026-12-08)**: down since 2026-11-14 because billing is disabled on the GCP project, which stays disabled; the owner deletes the services and images ([DEPLOY_STATUS.md](DEPLOY_STATUS.md) §7). No cloud deploy until Phase 2 (k3s). The old `ENTERPRISE_API_SECRET` is compromised and must not be reused.
 
 ## 2. Target topology
 

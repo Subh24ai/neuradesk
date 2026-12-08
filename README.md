@@ -7,9 +7,9 @@
 [![Tests](https://img.shields.io/badge/tests-250%20passing-brightgreen)](tests/)
 
 ## Live Demo
-- **App**: https://neuradesk-112430812621.us-central1.run.app
-- **A2A Agent Card**: https://neuradesk-112430812621.us-central1.run.app/.well-known/agent.json
-- **API Docs**: https://neuradesk-112430812621.us-central1.run.app/docs
+Live demo: offline while v2 is built; returns in Phase 2.
+
+Run it locally in a few minutes: see [Quickstart](#quickstart).
 
 ---
 
@@ -369,7 +369,7 @@ Figures above were measured with Groq `llama-3.3-70b-versatile` / `llama-3.1-8b-
 | ✅ RAG threshold disabled (0.0) | Threshold set to 0.35; off-topic tickets now escalate instead of hallucinating |
 | ✅ Mock sessions in Account panel | Real `GET /auth/sessions` + `DELETE /auth/sessions/{jti}` endpoints wired to UI |
 | ✅ Docker inter-container env var mismatch | `ENTERPRISE_API_URL` → `ENTERPRISE_API_BASE_URL` across codebase |
-| ✅ GCP deployment live | Cloud Run URL — see Live Demo above |
+| ✅ GCP deployment | Deployed to Cloud Run in v1.2; that demo was taken offline in December 2026 (see [docs/DEPLOY_STATUS.md](docs/DEPLOY_STATUS.md)) |
 
 ### Fixed in v1.3 (security & correctness hardening)
 
