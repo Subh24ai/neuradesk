@@ -1,7 +1,10 @@
-# Environment
+# Environment (secrets): never commit. .env.example is the documented template.
 .env
-.env.local
-.env.*.local
+.env.*
+!.env.example
+
+# Claude Code: personal settings stay local; shared settings (.claude/settings.json) are tracked
+.claude/settings.local.json
 
 # Python
 __pycache__/
@@ -67,8 +70,10 @@ frontend/build/
 *.json.key
 gcp-service-account.json
 *.db
-CLAUDE.md
+
+# Private notes, kept outside the public repo
 interview.md
+NEURADESK_NOTES.md
 
 # Local data backups & runtime artifacts — contain PII, never commit
 registration_wipe_backup_*.json
