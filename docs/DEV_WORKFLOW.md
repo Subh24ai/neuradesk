@@ -28,7 +28,7 @@ type check). The gate is that both work on a clean clone.
 
 ## 2. Branches, commits, PRs
 
-- One roadmap task per branch: `p<phase>/<task-id>-<slug>`, e.g. `p0/G1-mypy-runnable`, `p1/P1-17-approval-pause-resume`.
+- One roadmap task per branch: `feat/<task-id-lowercase>-<slug>`, e.g. `feat/p0-s1-smtp-credentials`, `feat/g1-mypy-runnable`, `feat/p1-17-approval-pause-resume`.
 - Conventional commits: `feat:`, `fix:`, `chore:`, `docs:`, `test:`, `refactor:`, with the task id in the body.
 - `main` is protected (planned, GOVERNANCE.md): PR + green CI + review. Claude Code can review; the owner merges.
 - No Claude co-author trailer in commits (owner preference).
@@ -40,7 +40,7 @@ flowchart TD
   A[Read PROGRESS.md: Status + Next 3 tasks] --> B[Read the task in docs/V2_ROADMAP.md<br/>goal, files, tests, done-when, depends-on]
   B --> C{Dependencies done?}
   C -- no --> A
-  C -- yes --> D[git switch -c p1/TASK-slug]
+  C -- yes --> D[git switch -c feat/task-id-slug]
   D --> E[Plan mode: plan, owner reviews]
   E --> F[Write failing tests first]
   F --> G[Implement smallest change]

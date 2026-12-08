@@ -13,6 +13,7 @@ import structlog
 
 from agents.state import TicketState
 from core.config import get_settings
+from core.redact import redact_secrets
 from tracing.langsmith import traceable
 
 _cfg = get_settings()
@@ -84,19 +85,26 @@ _RETRY_DELAYS: list[float] = _cfg.action_retry_delays
 _CONFIDENCE_THRESHOLD: float = _cfg.escalation_confidence_threshold
 
 
-@traceable(name="_post_enterprise", run_type="tool", metadata={"layer": "enterprise_api"})
+@traceable(
+    name="_post_enterprise", run_type="tool", metadata={"layer": "enterprise_api"},
+    process_outputs=redact_secrets,
+)
 async def _post_enterprise(
     endpoint: str,
     payload: dict[str, Any],
     base_url: str,
-    secret: str,
 ) -> dict[str, Any]:
     """POST payload to the enterprise API with exponential-backoff retry.
+
+    The bearer secret is read here, not passed in: traced arguments are sent to
+    LangSmith (B20). The trace output is redacted (``redact_secrets``); the caller
+    still receives the raw response and must redact it before it enters state.
 
     Makes up to 4 attempts (1 initial + 3 retries) on transient
     network/timeout errors.
     4xx client errors are not retried.
     """
+    secret = os.getenv("ENTERPRISE_API_SECRET", "")
     last_exc: Exception | None = None
     for attempt, delay in enumerate([(0.0)] + _RETRY_DELAYS, start=1):
         if delay:
@@ -574,21 +582,21 @@ async def action_node(state: TicketState) -> TicketState:
     try:
         if endpoint:
             base_url = state.get("org_api_url") or os.getenv("ENTERPRISE_API_BASE_URL", "http://localhost:8001")
-            secret = os.getenv("ENTERPRISE_API_SECRET", "")
             payload = _build_payload(intent, state)
             if intent == "access_request":
                 # One provisioning call per named system.
                 results = [
-                    await _post_enterprise(endpoint, {**payload, "resource": res}, base_url, secret)
+                    await _post_enterprise(endpoint, {**payload, "resource": res}, base_url)
                     for res in _requested_resources(entities)
                 ]
                 action_result = results[0] if len(results) == 1 else {"results": results}
             else:
-                action_result = await _post_enterprise(endpoint, payload, base_url, secret)
+                action_result = await _post_enterprise(endpoint, payload, base_url)
 
         updates: dict = {
             "action_taken": f"{intent}_executed",
-            "action_result": action_result,
+            # Redacted: e.g. a reset's temp_password must not sit in traced state (B20).
+            "action_result": redact_secrets(action_result),
             "action_confirmed": True,
             "resolution": resolution,
             "status": "resolved",

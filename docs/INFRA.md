@@ -127,7 +127,13 @@ sequenceDiagram
 
 - Local dev keeps `.env` (gitignored; `.env.example` documents the keys). CI uses GitHub encrypted secrets and Workload Identity Federation instead of a JSON key.
 - gitleaks runs in pre-commit and CI (planned).
-- Per-org integration secrets (SMTP, later ServiceNow) are encrypted at rest in Postgres with a key (`FIELD_ENCRYPTION_KEY`) from `.env` locally and Secret Manager → ESO in k3s, replacing plaintext `org_configs.smtp_pass` (`api/models.py:73`, P0-S1, DATA_MODEL.md §4). Key rotation: MultiFernet with old + new key, then re-encrypt.
+- Per-org integration secrets are encrypted at rest (P0-S1, DATA_MODEL.md §4): `org_configs.smtp_user`, `smtp_pass` and `slack_webhook_url` use the generic `EncryptedString` column type (`core/db_types.py`) with Fernet (`core/crypto.py`); per-org ServiceNow credentials will reuse it. The key is **`NEURADESK_ENCRYPTION_KEY`**:
+  - **Generate:** `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`
+  - **Local:** `.env` (name documented in `.env.example`, never a value).
+  - **Phase 2:** Secret Manager secret → ESO → k8s Secret → env var in the pod, like the other secrets above. Losing the key makes the stored secrets unreadable; keep the Secret Manager version history.
+  - **Rotation:** set `NEW_KEY,OLD_KEY` (the first encrypts, all decrypt, `MultiFernet`), re-encrypt the rows with `core.crypto.rotate` (a script is a later task), then drop the old key.
+  - **Fail closed:** the app refuses to start when stored secrets exist and the key is missing or cannot decrypt them (`verify_encrypted_columns`, `api/main.py:237`); the migration refuses to run without a key when there are values to encrypt.
+  - **Never logged:** errors name the env var and the column, never the key or a value (`tests/test_crypto.py::test_key_never_logged_or_in_errors`).
 
 ## 7. Networking
 

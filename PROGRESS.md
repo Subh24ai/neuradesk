@@ -8,8 +8,8 @@
 | | |
 |---|---|
 | Current phase | **Phase 0 — audit and foundation** |
-| Current task | **P0-M1** done on branch `feat/p0-m1-alembic-baseline` (stacked on `chore/v2-docs`), waiting for the owner's "commit". P0-A, P0-B, P0-C6 committed in `6a5786c`. |
-| Last updated | 2026-12-08 (P0-M1), working tree on `6a5786c`, not yet committed |
+| Current task | **P0-S1** (with the B20 fix) committed on branch `feat/p0-s1-smtp-credentials`, not pushed. Postgres run done (454 passed). P0-M1 merged in `71b9eb4` (PR #1). |
+| Last updated | 2026-12-08 (P0-S1), working tree on `71b9eb4`, not yet committed |
 
 ## Phase board
 
@@ -33,7 +33,8 @@ flowchart LR
 
 | Date | Task ID | What changed | Tests (pytest) | Commit |
 |---|---|---|---|---|
-| 2026-12-08 | P0-M1 | Baseline Alembic revision `0a0b0c0d0e0f` creates the 6 core tables in their pre-`98496fd33522` shape and becomes the chain root (`98496…` now revises it). `f6a7b8c9d0e1` uses `batch_alter_table` (it failed on SQLite). `alembic/env.py` accepts a caller-supplied connection and keeps existing loggers. `scripts/migrate_db.py`: empty DB → `alembic upgrade head` (no more `create_all` + stamp); unversioned DB still stamped. New `tests/test_migrations.py`. `docs/DATA_MODEL.md` §1c updated. B19 fixed: new `core/db_url.py` masks DB URLs in `alembic/env.py` and the startup log; `tests/test_db_url.py`. Roadmap: G13, P0-M2 added; P0-C6 ticked. Postgres run (throwaway `postgres:16` on :5433) found `invites_code_key` drift from `c3d4e5f6a7b8`: fixed in `c3d4…` and dropped by new head `n4h5i6j7k8l9`; test now also compares unique constraints. CLI round trip on Postgres: upgrade → downgrade (only `alembic_version`) → upgrade = `n4h5i6j7k8l9` | 409 passed with `TEST_POSTGRES_URL` set (69.18 s); 406 passed, 3 skipped without (69.47 s) | pending owner "commit" on `feat/p0-m1-alembic-baseline` |
+| 2026-12-08 | P0-S1 | Option b (owner): secrets stay a per-org feature, encrypted at rest. New `core/crypto.py` (Fernet/MultiFernet, key `NEURADESK_ENCRYPTION_KEY`, comma-separated for rotation; errors fail closed and never contain a key or value) and `core/db_types.py` (generic `EncryptedString` TypeDecorator, `encrypted_columns`, `verify_encrypted_columns`). `org_configs.smtp_user`, `smtp_pass`, `slack_webhook_url` use it. New head `o5i6j7k8l9m0`: widen to TEXT, encrypt existing values (skips values already encrypted; stops before any change if values exist and the key is missing); downgrade decrypts and narrows. App startup refuses to start if stored secrets can't be decrypted (`api/main.py:237`). `scripts/migrate_db.py`: unversioned DBs run the data migrations in `_DATA_MIGRATIONS` before stamping head (stamping straight to head would have kept plaintext). `cryptography` declared in `pyproject.toml`; key documented in `.env.example` and INFRA.md §6. New tests: `tests/test_crypto.py`, `tests/test_secrets_not_exposed.py` (OpenAPI response schemas + WebSocket stream allow-list), 7 migration tests (4 also run on Postgres). Branch convention changed to `feat/<task-id-lowercase>-<slug>` (CLAUDE.md, DEV_WORKFLOW.md). Docs: DATA_MODEL, THREAT_MODEL, GOVERNANCE, INFRA, roadmap. **B20 fixed in the same branch (owner):** `slack_webhook_url` removed from `TicketState`, `build_initial_state` and `_load_org_context`; `notifications/slack.py` resolves the webhook from `org_configs` by `org_id` at send time and logs failures without the URL; `_post_enterprise` reads `ENTERPRISE_API_SECRET` itself (it was a traced argument) and redacts its traced output; `action_result` is redacted before entering state (new `core/redact.py`). New `tests/test_trace_secrets.py`: full graph run with a fake webhook and tracing captured via a fake LangSmith client | 454 passed, 0 skipped with `TEST_POSTGRES_URL` = throwaway `postgres:16` on :5433 (71.45 s); 447 passed, 7 skipped without (69.81 s) | this branch's commit `feat(security): encrypt org integration secrets at rest (P0-S1)`, not pushed |
+| 2026-12-08 | P0-M1 | Baseline Alembic revision `0a0b0c0d0e0f` creates the 6 core tables in their pre-`98496fd33522` shape and becomes the chain root (`98496…` now revises it). `f6a7b8c9d0e1` uses `batch_alter_table` (it failed on SQLite). `alembic/env.py` accepts a caller-supplied connection and keeps existing loggers. `scripts/migrate_db.py`: empty DB → `alembic upgrade head` (no more `create_all` + stamp); unversioned DB still stamped. New `tests/test_migrations.py`. `docs/DATA_MODEL.md` §1c updated. B19 fixed: new `core/db_url.py` masks DB URLs in `alembic/env.py` and the startup log; `tests/test_db_url.py`. Roadmap: G13, P0-M2 added; P0-C6 ticked. Postgres run (throwaway `postgres:16` on :5433) found `invites_code_key` drift from `c3d4e5f6a7b8`: fixed in `c3d4…` and dropped by new head `n4h5i6j7k8l9`; test now also compares unique constraints. CLI round trip on Postgres: upgrade → downgrade (only `alembic_version`) → upgrade = `n4h5i6j7k8l9` | 409 passed with `TEST_POSTGRES_URL` set (69.18 s); 406 passed, 3 skipped without (69.47 s) | `72b9a0b`, merged in `71b9eb4` (PR #1) |
 | 2026-12-08 | Audit | `docs/V2_ROADMAP.md` first version: current-state map, number check, groundwork tasks G1–G12 | 393 passed | `6a5786c` |
 | 2026-12-08 | P0-B | Decisions recorded (below). `.gitignore`: `CLAUDE.md` tracked; `.env`, `.env.*` (except `.env.example`) and `.claude/settings.local.json` ignored; `NEURADESK_NOTES.md` ignored. Added MIT `LICENSE`. README: relevance-gate claim removed. V2_DESIGN.md amended (5 roles, conditional keyword search, k3s). ADR-0003 rewritten as conditional. New tasks P0-S1, P1-37a, P1-56, P1-57. Phase 1 re-scoped (21 MVP / 38 LATER). Public-repo scrub: personal planning framing and a private link removed from the docs. No code changed. | not re-run (docs only; last run 393 passed) | `6a5786c` (with P0-A and P0-C6; GIF removal in `889f16b`) |
 | 2026-12-08 | P0-A | Docs only. New: `docs/PRD.md`, `docs/DATA_MODEL.md`, `docs/TECH_STACK.md`, `docs/adr/0001–0010` + index, `docs/USER_WORKFLOWS.md`, `docs/API.md`, `docs/DEV_WORKFLOW.md`, `docs/INFRA.md`, `docs/GOVERNANCE.md`, `docs/THREAT_MODEL.md`, `docs/EVALS.md`, `PROGRESS.md`. Rewritten: `docs/ARCHITECTURE.md`, `docs/V2_ROADMAP.md` (gap table, core-vs-pack, Phase 0/1 tasks), `CLAUDE.md` (gitignored, see B2). No code changed. | 393 passed, 11 warnings, 67.19 s | `6a5786c` |
@@ -79,6 +80,11 @@ flowchart LR
 | 2026-12-08 | CI runs the migration tests against a Postgres service container (G13) | owner, P0-M1 review; V2_ROADMAP.md G13 |
 | 2026-12-08 | `invites_code_key` drift: fix `c3d4e5f6a7b8` for fresh DBs and add head revision `n4h5i6j7k8l9` that drops the constraint where it exists (no-op downgrade). Existing Postgres DBs (e.g. local compose `neuradesk-db-1`, any deployed DB) lose it at their next `upgrade head` | P0-M1 Postgres run (owner asked to fix failures); DATA_MODEL.md §1c |
 | 2026-12-08 | Public repo: docs describe product goals only; no personal planning framing and no private links | owner, Phase 0-B |
+| 2026-12-08 | P0-S1 option b: keep per-org SMTP as a feature, encrypted at rest (not drop the column). `slack_webhook_url` encrypted in the same task and migration | owner, P0-S1 plan review |
+| 2026-12-08 | Encryption key env var is `NEURADESK_ENCRYPTION_KEY` (roadmap said `FIELD_ENCRYPTION_KEY`; roadmap and INFRA.md updated). Moves to Secret Manager in Phase 2; never logged | owner, P0-S1 plan review |
+| 2026-12-08 | `EncryptedString` is a generic core column type (`core/db_types.py`) so per-org ServiceNow credentials reuse it; encrypted columns are write-only in the API | owner, P0-S1 plan review |
+| 2026-12-08 | B20 fixed in the P0-S1 branch: no credential in LangGraph state; secrets are resolved by id at use time; traced tool calls never take a secret argument; tool results are redacted before state/trace | owner, P0-S1 review |
+| 2026-12-08 | Branch convention: `feat/<task-id-lowercase>-<slug>` (was `p<phase>/<task-id>-<slug>`, never used) | owner, P0-S1 plan review; CLAUDE.md, DEV_WORKFLOW.md |
 
 ## Blockers / open questions
 
@@ -95,7 +101,7 @@ Conflicts between V2_DESIGN.md, the brief and the repo. None were silently resol
 | B7 | ✅ Resolved Phase 0-B (ADR-0003 conditional, P1-57). Was: design: BM25-style search via Postgres full-text. Old CLAUDE.md: "use FAISS + BM25 pattern from rag/retriever.py". CLAUDE.md now says "use the hybrid retriever interface" | Retrieval quality could change | Owner sign-off on ADR-0003 lexical part; shadow-mode comparison before the switch | owner |
 | B8 | Scheduled: P0-C7 (Phase 0). Design's Phase 0 gate needs `make dev` / `make test`; no Makefile exists | Gate can't be checked | P0-C7 | Claude |
 | B9 | Scheduled: Phase 1 (P1-44, Phase 1.5). Design lists Vitest + shadcn/ui; `frontend/package.json` has neither, and there are no frontend tests | Testing standard not met | P1-44 | Claude |
-| B10 | Scheduled: **P0-S1 (high priority)**. `org_configs.smtp_pass` is stored in plaintext (`api/models.py:73`) vs the secrets standard (design §6). No code reads or writes it today (mail uses `SMTP_*` env vars) | Secret at rest in DB | P0-S1: encrypt at rest + migration | Claude |
+| B10 | ✅ Resolved in P0-S1 (`o5i6j7k8l9m0`, `EncryptedString`). Was: `org_configs.smtp_pass` stored in plaintext vs the secrets standard (design §6). The SMTP columns are still not used by code (mail uses `SMTP_*` env vars); `PUT /admin/integrations/{kind}` (API.md) will be the first writer | — | — | — |
 | B11 | Design says the existing MCP server "becomes `knowledge`"; it's `mcp_server.py` at the root and imports `api.models` | Layering | P1-28 | Claude |
 | B12 | Live Cloud Run demo reported returning 500/503 (private notes, 3 Dec 2026); current state not verified this session | Broken public link | P0-D1 check → P0-D2 fix or take down | owner deploys |
 | B13 | `mypy .` fails before checking anything (duplicate module `test_api`), but CLAUDE.md lists it as the lint command | Lint not enforceable | G1 | Claude |
@@ -104,7 +110,44 @@ Conflicts between V2_DESIGN.md, the brief and the repo. None were silently resol
 | B17 | No secret scanner installed (gitleaks, trufflehog and detect-secrets not found); the Phase 0-B secret check was a manual grep | Weaker check | Install gitleaks; add it to pre-commit and CI (P1-55) | owner |
 | B18 | ✅ Closed as a decision (2026-12-08): new task **P0-M2** (startup no longer creates tables; deploy runs `alembic upgrade head`), scheduled after P0-D1 because the current Cloud Run deploy may rely on `create_all`. Was: the app runs `Base.metadata.create_all` at startup (`api/main.py:231`), so there are two ways to build a schema | — | P0-M2 | — |
 | B19 | ✅ Resolved in P0-M1: `alembic/env.py` printed the first 40 characters of `DATABASE_URL` (user and part of the password for Postgres). It now prints `core.db_url.mask_db_url` output (`postgresql://***@host:port/db`, query dropped); the app startup log (`api/main.py:240,242`) uses the same helper. `tests/test_db_url.py` checks the password never appears in Alembic's output | — | — | — |
+| B20 | ✅ Resolved in the P0-S1 branch (owner asked to fix it there). Was: `slack_webhook_url` copied into LangGraph state, so LangSmith traces (and a future Postgres checkpointer) held it in plaintext. The same review found `ENTERPRISE_API_SECRET` passed as an argument to the `@traceable` `_post_enterprise` (traced on every enterprise call when `LANGCHAIN_TRACING_V2=true`) and the mock reset's `temp_password` in `action_result`; both fixed. See Ops notes | — | — | — |
+| B24 | TicketState scan (P0-S1/B20), remaining items that are not credentials but worth watching: `org_api_url` is a base URL, but nothing stops a future admin API from storing one with `user:pass@` or a `?token=` (validate on write when `PUT /admin/integrations` lands); `raw_text` / `extracted_text` / `raw_image_b64` / `user_email` / `entities` are PII and go to LangSmith as-is | PII in traces | LangSmith input/output redaction for PII (a later task, with P1-55 or the audit work) | owner to schedule |
+| B21 | ✅ Resolved (owner, P0-S1): roadmap/INFRA.md named the key `FIELD_ENCRYPTION_KEY`, the owner's brief `NEURADESK_ENCRYPTION_KEY`; the latter kept, docs updated | — | — | — |
+| B22 | ✅ Resolved (owner, P0-S1): CLAUDE.md/DEV_WORKFLOW.md branch convention `p<phase>/<task-id>-<slug>` didn't match the branches actually used; now `feat/<task-id-lowercase>-<slug>` | — | — | — |
+| B23 | ✅ Resolved: PROGRESS.md still said P0-M1 was "pending owner commit" after it merged in `71b9eb4` (PR #1) | — | — | — |
 | B15 | The two private notes files are **no longer in the repo root** at the end of Phase 0-A (present at the start of the audit; not removed by this session). They were likely moved by the owner per answer 8 | P0-C5 may already be done; the docs still need to stay accurate | Owner confirms the new location; P0-C5 then only adds `NEURADESK_NOTES.md` to `.gitignore` | owner |
+
+## Ops notes
+
+- **Rotate the Slack webhook if it was ever traced.** Before B20 (fixed on `feat/p0-s1-smtp-credentials`), an org's
+  `slack_webhook_url` was part of LangGraph state, so every traced run (`LANGCHAIN_TRACING_V2=true`) sent it to
+  LangSmith. For any org that had a webhook configured while tracing was on: regenerate the incoming webhook in Slack,
+  store the new URL, and delete or restrict the old traces in the LangSmith project.
+- **Rotate `ENTERPRISE_API_SECRET` if tracing was ever on.** The same review found it passed as a traced argument to
+  `_post_enterprise`. Tracing is on by default in `.env.example`, so treat the secret as exposed to anyone with
+  access to the LangSmith project. The mock API's `temp_password` values were traced too (mock data, no rotation needed).
+
+## Debugging stories
+
+### `invites_code_key`: a unique constraint the models didn't have (P0-M1, 2026-12-08)
+
+- **Symptom.** The P0-M1 migration tests passed on SQLite but failed on a throwaway Postgres 16 (port 5433):
+  after `alembic upgrade head`, the `invites` table did not match `Base.metadata`. It had an extra unique
+  constraint `invites_code_key` next to the model's unique index `ix_invites_code`. (The exact failing assertion
+  text was not recorded in the log; this summary comes from the P0-M1 Decisions row and the `n4h5i6j7k8l9` docstring.)
+- **How it was found.** Running `tests/test_migrations.py` with `TEST_POSTGRES_URL` set. This was the first time the
+  chain had been checked against the models on Postgres. The check was then extended to compare unique
+  constraints too (`_assert_schema_matches_models`).
+- **Root cause.** Revision `c3d4e5f6a7b8` declared `sa.Column('code', ..., unique=True)` *and* created
+  `ix_invites_code` with `unique=True`, while the model only defines the unique index. Postgres turns column-level
+  `unique=True` into a named constraint (`<table>_<column>_key`), so the column ended up with two uniqueness
+  guarantees. SQLite creates an unnamed constraint that the inspector doesn't report by name, so SQLite runs looked clean.
+- **Fix.** `c3d4e5f6a7b8` no longer passes `unique=True` on the column, so fresh databases are correct. New revision
+  `n4h5i6j7k8l9` runs `ALTER TABLE invites DROP CONSTRAINT IF EXISTS invites_code_key` on Postgres for databases
+  that already ran the old version. Its downgrade is a no-op, because the index still enforces uniqueness. Committed in `72b9a0b`.
+- **Prevention.** (1) The schema-equality test compares tables, columns, indexes, **unique constraints** and types.
+  (2) Run it on Postgres, not only SQLite: in CI via G13 (Postgres service container), locally via `TEST_POSTGRES_URL`.
+  (3) Rule for new revisions: declare uniqueness exactly as the model does, either an index or a constraint, never both.
 
 ## Metrics snapshot
 
@@ -112,13 +155,14 @@ Only values produced by a command are listed. Everything else is "not re-measure
 
 | Metric | Value | Command | Date | Model | Commit |
 |---|---|---|---|---|---|
-| Backend tests | 406 passed, 3 skipped (Postgres-only migration tests), 0 failed | `pytest tests/ -q -p no:warnings` | 2026-12-08 | n/a (offline) | `6a5786c` + P0-M1 working tree |
-| Test suite runtime | 69.47 s | `pytest tests/ -q -p no:warnings` | 2026-12-08 | n/a | `6a5786c` + P0-M1 working tree |
-| Backend tests incl. Postgres migrations | 409 passed, 0 skipped, 0 failed | `TEST_POSTGRES_URL=… pytest tests/ -q -p no:warnings` (throwaway `postgres:16`) | 2026-12-08 | n/a (offline) | `6a5786c` + P0-M1 working tree |
-| Alembic round trip (empty SQLite) | upgrade head → downgrade base (only `alembic_version` left) → upgrade head = `n4h5i6j7k8l9` | `alembic upgrade head && alembic downgrade base && alembic upgrade head` (scratch `DATABASE_URL`) | 2026-12-08 | n/a | `6a5786c` + P0-M1 working tree |
-| Alembic round trip (empty Postgres 16) | upgrade head → downgrade base (only `alembic_version` left) → upgrade head = `n4h5i6j7k8l9`, twice | same, `DATABASE_URL` = throwaway container | 2026-12-08 | n/a | `6a5786c` + P0-M1 working tree |
+| Backend tests | 447 passed, 7 skipped (Postgres-only migration tests), 0 failed | `pytest tests/ -q -p no:warnings` | 2026-12-08 | n/a (offline) | `71b9eb4` + P0-S1 working tree |
+| Test suite runtime | 69.81 s | `pytest tests/ -q -p no:warnings` | 2026-12-08 | n/a | `71b9eb4` + P0-S1 working tree |
+| Backend tests incl. Postgres migrations | 454 passed, 0 skipped, 0 failed (71.45 s) | `TEST_POSTGRES_URL=… pytest tests/ -q -p no:warnings` (throwaway `postgres:16` on :5433) | 2026-12-08 | n/a (offline) | `71b9eb4` + P0-S1 working tree |
+| Alembic round trip (empty SQLite) | upgrade head → downgrade base (only `alembic_version` left) → upgrade head = `o5i6j7k8l9m0` | `alembic upgrade head && alembic downgrade base && alembic upgrade head` (scratch `DATABASE_URL`) | 2026-12-08 | n/a | `71b9eb4` + P0-S1 working tree |
+| Alembic round trip (empty Postgres 16) | upgrade head → downgrade base (only `alembic_version` left) → upgrade head = `o5i6j7k8l9m0`, twice | same, `DATABASE_URL` = throwaway container on :5433 | 2026-12-08 | n/a | `71b9eb4` + P0-S1 working tree |
 | Tests collected | 393 | `pytest tests/ --collect-only -q` | 2026-12-08 | n/a | `1bcb516` |
-| Ruff | 0 findings | `ruff check .` | 2026-12-08 | n/a | `6a5786c` + P0-M1 working tree |
+| Ruff | 0 findings | `ruff check .` | 2026-12-08 | n/a | `71b9eb4` + P0-S1 working tree |
+| mypy (new P0-S1 modules only) | 0 issues in 3 files | `mypy core/crypto.py core/db_types.py core/redact.py` | 2026-12-08 | n/a | `71b9eb4` + P0-S1 working tree |
 | mypy | not runnable (config error) | `mypy .` | 2026-12-08 | n/a | `1bcb516` |
 | Injection patterns | 10 | `grep -c "re.compile" core/security.py` (patterns block) | 2026-12-08 | n/a | `1bcb516` |
 | Sample corpus | 10 docs, 50 chunks | `python -c "from rag.loader import load_documents as l; d=l(); print(len({x['source'] for x in d}), len(d))"` | 2026-12-08 | n/a | `1bcb516` |
@@ -133,10 +177,10 @@ them under "Historical (retired models)". They are not current.
 
 ## Next 3 tasks
 
-(After the owner's "commit" closes P0-M1 on `feat/p0-m1-alembic-baseline`.)
+(After the owner pushes `feat/p0-s1-smtp-credentials` and merges the PR.)
 
-1. **P0-S1** (high priority) — Encrypt `org_configs` SMTP credentials at rest (`FIELD_ENCRYPTION_KEY`, Fernet `TypeDecorator`, data migration with downgrade). P0-M1 has landed, so the migration can be tested on an empty DB with `tests/test_migrations.py` helpers.
-2. **P0-D1** — Check the live Cloud Run demo with read-only curls and owner-provided logs; then P0-D2 fixes it or takes it down. No code.
-3. **G1** — Make `mypy .` runnable (duplicate module `test_api`), so the lint command in CLAUDE.md works.
+1. **P0-D1** — Check the live Cloud Run demo with read-only curls and owner-provided logs; then P0-D2 fixes it or takes it down. No code. Before any redeploy, `NEURADESK_ENCRYPTION_KEY` must exist in the deploy env only if the deployed DB holds org secrets (startup fails closed otherwise).
+2. **G1** — Make `mypy .` runnable (duplicate module `test_api`), so the lint command in CLAUDE.md works.
+3. **Ops** — rotate the Slack webhook(s) and `ENTERPRISE_API_SECRET` if they were ever traced (Ops notes). Owner action, no code.
 
 Then: P0-M2 (after P0-D1) → G13 → G3 → P0-C7 (Makefile) on the way to the Phase 0 gate.

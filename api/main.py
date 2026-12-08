@@ -56,6 +56,7 @@ from api.models import (
 )
 from api.org import org_router
 from core.config import get_settings
+from core.db_types import verify_encrypted_columns
 from core.db_url import mask_db_url
 from core.dspy_config import configure_dspy
 from core.ratelimit import make_limiter
@@ -225,11 +226,15 @@ async def _pending_ticket_worker() -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
-    """Startup: create DB tables, configure DSPy, init checkpointer, start recovery loop.
+    """Startup: create DB tables, check the encryption key, configure DSPy, init
+    checkpointer, start recovery loop.
     Shutdown: cancel recovery loop, release checkpointer connection.
     """
     global langgraph_graph
     Base.metadata.create_all(bind=engine)
+    # Refuse to start if stored secrets can't be decrypted (missing/wrong
+    # NEURADESK_ENCRYPTION_KEY, or plaintext left behind). P0-S1.
+    verify_encrypted_columns(engine, Base.metadata)
     configure_dspy()
 
     checkpointer_cm = get_checkpointer()
@@ -725,13 +730,16 @@ _GRAPH_END_STATUSES: frozenset[str] = frozenset({"resolved", "escalated", "await
 
 
 def _load_org_context(db: Session, ticket: TicketModel) -> dict:
-    """Return org-scoped runtime context (KB docs, API/SMTP/Slack overrides)."""
+    """Return org-scoped runtime context (KB docs, API URL override).
+
+    Never put a credential here: this dict becomes LangGraph state, which is
+    traced and checkpointed. Slack is resolved from org_id at send time (B20).
+    """
     ctx: dict = {
         "org_name": "",
         "org_kb_docs": [],
         "org_api_url": None,
         "support_email": os.getenv("SUPPORT_EMAIL", ""),
-        "slack_webhook_url": None,
     }
     if ticket.org_id:
         kb_rows = (
@@ -743,7 +751,6 @@ def _load_org_context(db: Session, ticket: TicketModel) -> dict:
         org_cfg = db.get(OrgConfigModel, ticket.org_id)
         if org_cfg:
             ctx["org_api_url"] = org_cfg.itsm_url or None
-            ctx["slack_webhook_url"] = org_cfg.slack_webhook_url or None
         org_obj = db.get(OrganizationModel, ticket.org_id)
         ctx["org_name"] = org_obj.name if org_obj else ""
     return ctx

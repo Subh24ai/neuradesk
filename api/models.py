@@ -12,6 +12,8 @@ from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, String, Te
 from sqlalchemy import true as sa_true
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 
+from core.db_types import EncryptedString
+
 load_dotenv()
 
 _DATABASE_URL: str = os.getenv("DATABASE_URL", "sqlite:///./neuradesk.db")
@@ -69,11 +71,12 @@ class OrgConfigModel(Base):
     hr_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
     iam_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
     smtp_host: Mapped[str | None] = mapped_column(String(255), nullable=True)
-    smtp_user: Mapped[str | None] = mapped_column(String(255), nullable=True)
-    smtp_pass: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    # Secrets: encrypted at rest (core/db_types.EncryptedString, P0-S1); never in a response.
+    smtp_user: Mapped[str | None] = mapped_column(EncryptedString(), nullable=True)
+    smtp_pass: Mapped[str | None] = mapped_column(EncryptedString(), nullable=True)
     smtp_port: Mapped[int | None] = mapped_column(Integer, nullable=True)
     custom_categories: Mapped[str | None] = mapped_column(Text, nullable=True)
-    slack_webhook_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    slack_webhook_url: Mapped[str | None] = mapped_column(EncryptedString(), nullable=True)
 
 
 class UserModel(Base):
