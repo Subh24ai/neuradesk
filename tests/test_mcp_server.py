@@ -9,12 +9,12 @@ import json
 
 import pytest
 from mcp.shared.memory import create_connected_server_and_client_session as connect
-from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 import mcp_server
-from api.models import Base, TicketModel
+from api.models import TicketModel
 from dspy_modules.triage import VALID_CATEGORIES
+from tests._db import migrated_sqlite_engine
 
 
 async def _call(client, name: str, args: dict) -> dict:
@@ -27,11 +27,7 @@ async def _call(client, name: str, args: dict) -> dict:
 @pytest.fixture()
 def seeded_db(monkeypatch, tmp_path):
     """Point mcp_server at an isolated sqlite DB seeded with one ticket."""
-    engine = create_engine(
-        f"sqlite:///{tmp_path / 'mcp_test.db'}",
-        connect_args={"check_same_thread": False},
-    )
-    Base.metadata.create_all(bind=engine)
+    engine = migrated_sqlite_engine(tmp_path / "mcp_test.db")
     TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
     db = TestingSessionLocal()
@@ -54,7 +50,6 @@ def seeded_db(monkeypatch, tmp_path):
 
     monkeypatch.setattr(mcp_server, "_session_factory", TestingSessionLocal)
     yield
-    Base.metadata.drop_all(bind=engine)
     engine.dispose()
 
 

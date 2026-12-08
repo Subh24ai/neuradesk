@@ -7,7 +7,8 @@
 
 ## 1. Today
 
-- Image: `infra/Dockerfile` (multi-stage: `node:20-alpine` builds the SPA, `python:3.11-slim` runtime, non-root). A byte-identical root `Dockerfile` exists and is removed in P0-C1.
+- Image: `infra/Dockerfile` (multi-stage: `node:20-alpine` builds the SPA, `python:3.11-slim` runtime, non-root); the only Dockerfile (root copy removed in P0-M2). Entrypoint `infra/docker-entrypoint.sh` runs `python -m scripts.migrate_db` and then the command, unless `MIGRATE_ON_START=false`. The app never creates tables and refuses to start unless the DB is at Alembic head (P0-M2).
+- Local compose: one-shot `migrate` service → `backend` waits for `service_completed_successfully`.
 - Local: `docker-compose.yml` (services `db` Postgres 16 `:13`, `backend` `:33`, `enterprise-api` `:57`, `frontend` `:74`).
 - Cloud: Cloud Run services `neuradesk` + `neuradesk-enterprise` (URL in README), deployed by hand with `gcloud run deploy --source .` and `.gcloudignore`. **Taken down (P0-D2, 2026-12-08)**: down since 2026-11-14 because billing is disabled on the GCP project, which stays disabled; the owner deletes the services and images ([DEPLOY_STATUS.md](DEPLOY_STATUS.md) §7). No cloud deploy until Phase 2 (k3s). The old `ENTERPRISE_API_SECRET` is compromised and must not be reused.
 
@@ -108,6 +109,7 @@ infra/helm/
 - NetworkPolicies: sandbox can't reach prod namespaces; only the worker can reach Postgres and Redis.
 - Resource requests/limits and PodDisruptionBudgets are set; one replica each on a single node.
 - Deploy: `helm upgrade --install --atomic --timeout <t>`; rollback with `helm rollback`.
+- Migrations (P0-M2): a Helm **pre-upgrade/pre-install Job** runs `python -m scripts.migrate_db` with the release image; app pods set `MIGRATE_ON_START=false` and refuse to start until the DB is at head, so a failed migration fails the release and `--atomic` rolls it back. `scripts/migrate_db.py` holds a **Postgres advisory lock** (`pg_advisory_lock`, key `MIGRATION_LOCK_KEY`) for the whole run, so a Job and a pod entrypoint, or several replicas, can't race: the second waits, then finds the DB at head and does nothing. A migration must stay compatible with the previous app version while pods roll (expand → migrate → contract, DEV_WORKFLOW.md §8).
 
 ## 6. Secrets flow
 

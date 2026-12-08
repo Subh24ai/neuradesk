@@ -119,7 +119,8 @@ cp .env.example .env
 source .venv/bin/activate
 uvicorn services.enterprise_api:app --port 8001
 
-# Terminal 2 — backend (port 8000). The migrate step is safe to run every time.
+# Terminal 2 — backend (port 8000). Migrate first: the app never creates tables and
+# refuses to start unless the database is at the latest migration. Safe to run every time.
 source .venv/bin/activate
 python -m scripts.migrate_db && uvicorn api.main:app --reload --port 8000
 
@@ -242,7 +243,7 @@ neuradesk/
 ├── dspy_modules/        # DSPy signatures and compiled classifiers
 ├── tracing/             # LangSmith @traceable helpers, trace URL utilities
 ├── tests/               # pytest suite — agents, API, RAG, security
-├── infra/               # Dockerfile, GCP Cloud Run config
+├── infra/               # Dockerfile + entrypoint (migrates, then starts the app)
 └── docker-compose.yml   # PostgreSQL · backend · enterprise mock API
 ```
 
