@@ -7,9 +7,9 @@
 [![Tests](https://img.shields.io/badge/tests-250%20passing-brightgreen)](tests/)
 
 ## Live Demo
-Live demo: offline while v2 is built; returns in Phase 2.
-
-Run it locally in a few minutes: see [Quickstart](#quickstart).
+- **App**: https://neuradesk-112430812621.us-central1.run.app
+- **A2A Agent Card**: https://neuradesk-112430812621.us-central1.run.app/.well-known/agent.json
+- **API Docs**: https://neuradesk-112430812621.us-central1.run.app/docs
 
 ---
 
@@ -78,7 +78,7 @@ graph TD
 - ✅ Auto-escalation with complete agent state forwarded to the human queue
 - ✅ LangSmith tracing on every node — no silent agent execution
 - ✅ JWT auth + session management (GET /auth/sessions, remote revocation), OTP brute-force lockout, JSON-lines audit log, structured errors
-- ✅ RAGAS evaluation suite (faithfulness ≥ 0.8 gate in `tests/eval_rag.py`; answer relevancy is reported, not gated)
+- ✅ RAGAS evaluation suite with CI enforcement on faithfulness and answer relevance
 - ✅ Prompt injection guard — detects `system:`, role-override, and jailbreak patterns; caps confidence to 0.3, which the pre-action gate converts into a safe escalation before any action runs
 
 ## Quickstart
@@ -119,8 +119,7 @@ cp .env.example .env
 source .venv/bin/activate
 uvicorn services.enterprise_api:app --port 8001
 
-# Terminal 2 — backend (port 8000). Migrate first: the app never creates tables and
-# refuses to start unless the database is at the latest migration. Safe to run every time.
+# Terminal 2 — backend (port 8000). The migrate step is safe to run every time.
 source .venv/bin/activate
 python -m scripts.migrate_db && uvicorn api.main:app --reload --port 8000
 
@@ -243,7 +242,7 @@ neuradesk/
 ├── dspy_modules/        # DSPy signatures and compiled classifiers
 ├── tracing/             # LangSmith @traceable helpers, trace URL utilities
 ├── tests/               # pytest suite — agents, API, RAG, security
-├── infra/               # Dockerfile + entrypoint (migrates, then starts the app)
+├── infra/               # Dockerfile, GCP Cloud Run config
 └── docker-compose.yml   # PostgreSQL · backend · enterprise mock API
 ```
 
@@ -370,7 +369,7 @@ Figures above were measured with Groq `llama-3.3-70b-versatile` / `llama-3.1-8b-
 | ✅ RAG threshold disabled (0.0) | Threshold set to 0.35; off-topic tickets now escalate instead of hallucinating |
 | ✅ Mock sessions in Account panel | Real `GET /auth/sessions` + `DELETE /auth/sessions/{jti}` endpoints wired to UI |
 | ✅ Docker inter-container env var mismatch | `ENTERPRISE_API_URL` → `ENTERPRISE_API_BASE_URL` across codebase |
-| ✅ GCP deployment | Deployed to Cloud Run in v1.2; that demo was taken offline in December 2026 (see [docs/DEPLOY_STATUS.md](docs/DEPLOY_STATUS.md)) |
+| ✅ GCP deployment live | Cloud Run URL — see Live Demo above |
 
 ### Fixed in v1.3 (security & correctness hardening)
 

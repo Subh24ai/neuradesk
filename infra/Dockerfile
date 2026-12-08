@@ -66,7 +66,4 @@ USER appuser
 
 EXPOSE 8000
 
-# Migrate to Alembic head, then run CMD (P0-M2). MIGRATE_ON_START=false skips the
-# migration when a separate step already ran it (compose `migrate`, Helm Job).
-ENTRYPOINT ["sh", "/app/infra/docker-entrypoint.sh"]
 CMD ["uvicorn", "api.main:app", "--host", "0.0.0.0", "--port", "8000"]

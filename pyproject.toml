@@ -43,8 +43,6 @@ dependencies = [
     "PyJWT==2.9.0",
     "bcrypt==4.2.0",
     "email-validator==2.2.0",
-    # Field encryption at rest (core/crypto.py, P0-S1); was only a transitive dep of google-auth.
-    "cryptography>=43.0.0",
 
     # Document parsing (KB file upload)
     "pypdf>=4.0.0",
@@ -85,7 +83,6 @@ dev = [
     "ruff==0.8.6",
     "mypy==1.13.0",
     "types-psycopg2==2.9.21.20241019",
-    "pyyaml>=6.0",  # tests/test_startup_schema.py reads docker-compose.yml
 ]
 
 [tool.hatch.build.targets.wheel]

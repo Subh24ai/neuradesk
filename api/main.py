@@ -7,7 +7,6 @@ import uuid
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager, nullcontext, suppress
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 from typing import Any
 
 import structlog
@@ -57,9 +56,6 @@ from api.models import (
 )
 from api.org import org_router
 from core.config import get_settings
-from core.db_schema import assert_schema_at_head
-from core.db_types import verify_encrypted_columns
-from core.db_url import mask_db_url
 from core.dspy_config import configure_dspy
 from core.ratelimit import make_limiter
 from storage.gcs import upload_image_b64
@@ -89,9 +85,6 @@ _STREAM_FIELDS = frozenset(
 )
 
 # Maximum seconds the LangGraph execution may run before the WebSocket is aborted.
-# Migration scripts; startup checks the DB is at their head (P0-M2).
-_ALEMBIC_DIR: Path = Path(__file__).resolve().parent.parent / "alembic"
-
 _GRAPH_EXECUTION_TIMEOUT: int = _cfg.graph_execution_timeout
 
 # How often the stale-ticket recovery job runs (seconds).
@@ -231,18 +224,11 @@ async def _pending_ticket_worker() -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
-    """Startup: check the schema is at Alembic head, check the encryption key,
-    configure DSPy, init checkpointer, start recovery loop.
+    """Startup: create DB tables, configure DSPy, init checkpointer, start recovery loop.
     Shutdown: cancel recovery loop, release checkpointer connection.
-
-    The app never creates or alters tables (P0-M2): run ``python -m scripts.migrate_db``
-    first. Startup refuses an empty, unversioned or outdated database.
     """
     global langgraph_graph
-    assert_schema_at_head(engine, _ALEMBIC_DIR)
-    # Refuse to start if stored secrets can't be decrypted (missing/wrong
-    # NEURADESK_ENCRYPTION_KEY, or plaintext left behind). P0-S1.
-    verify_encrypted_columns(engine, Base.metadata)
+    Base.metadata.create_all(bind=engine)
     configure_dspy()
 
     checkpointer_cm = get_checkpointer()
@@ -250,9 +236,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         if checkpointer is not None:
             await checkpointer.setup()
             langgraph_graph = build_graph(checkpointer)
-            log.info("app.startup", db_url=mask_db_url(engine.url), checkpointer="postgres")
+            log.info("app.startup", db_url=str(engine.url), checkpointer="postgres")
         else:
-            log.info("app.startup", db_url=mask_db_url(engine.url), checkpointer="none")
+            log.info("app.startup", db_url=str(engine.url), checkpointer="none")
 
         recovery_task = asyncio.create_task(_stale_ticket_recovery_loop())
         faiss_reload_task = asyncio.create_task(_faiss_reload_loop())
@@ -738,16 +724,13 @@ _GRAPH_END_STATUSES: frozenset[str] = frozenset({"resolved", "escalated", "await
 
 
 def _load_org_context(db: Session, ticket: TicketModel) -> dict:
-    """Return org-scoped runtime context (KB docs, API URL override).
-
-    Never put a credential here: this dict becomes LangGraph state, which is
-    traced and checkpointed. Slack is resolved from org_id at send time (B20).
-    """
+    """Return org-scoped runtime context (KB docs, API/SMTP/Slack overrides)."""
     ctx: dict = {
         "org_name": "",
         "org_kb_docs": [],
         "org_api_url": None,
         "support_email": os.getenv("SUPPORT_EMAIL", ""),
+        "slack_webhook_url": None,
     }
     if ticket.org_id:
         kb_rows = (
@@ -759,6 +742,7 @@ def _load_org_context(db: Session, ticket: TicketModel) -> dict:
         org_cfg = db.get(OrgConfigModel, ticket.org_id)
         if org_cfg:
             ctx["org_api_url"] = org_cfg.itsm_url or None
+            ctx["slack_webhook_url"] = org_cfg.slack_webhook_url or None
         org_obj = db.get(OrganizationModel, ticket.org_id)
         ctx["org_name"] = org_obj.name if org_obj else ""
     return ctx

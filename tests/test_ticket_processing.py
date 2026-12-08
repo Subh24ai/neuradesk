@@ -10,19 +10,22 @@ from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 import api.main as main_mod
 import api.models as models_mod
 from api.main import _claim_ticket, _process_ticket
-from api.models import OrganizationModel, TicketModel, UserModel
-from tests._db import migrated_sqlite_engine
+from api.models import Base, OrganizationModel, TicketModel, UserModel
 
 
 @pytest.fixture()
 def processing_db(monkeypatch, tmp_path):
     """Point the module-level SessionLocal(s) at an isolated DB and seed a ticket."""
-    engine = migrated_sqlite_engine(tmp_path / "proc.db")
+    engine = create_engine(
+        f"sqlite:///{tmp_path / 'proc.db'}", connect_args={"check_same_thread": False}
+    )
+    Base.metadata.create_all(bind=engine)
     TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
     monkeypatch.setattr(main_mod, "SessionLocal", TestingSessionLocal)
     monkeypatch.setattr(models_mod, "SessionLocal", TestingSessionLocal)

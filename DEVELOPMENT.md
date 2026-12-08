@@ -243,18 +243,19 @@ python -m scripts.migrate_db
 ```
 
 It handles all three cases (see `scripts/migrate_db.py`): an **empty** database
-is built by the migration chain (`alembic upgrade head`; the baseline revision
-creates the core tables); an **Alembic-versioned** database is upgraded; an
-**unversioned** database that an older app version built is checked against the
-models, its data migrations run, and it is stamped at head, or the script stops
-and lists missing columns instead of guessing. On Postgres it holds an advisory
-lock, so two runs at once are safe.
+gets the full schema created from the models and is stamped at head; an
+**Alembic-versioned** database is upgraded (`alembic upgrade head`); an
+**unversioned** database that the app already created is stamped if it matches
+the models, or the script stops and lists missing columns instead of guessing.
 
-**The app never creates or alters tables (P0-M2).** At startup it checks that the
-database is exactly at Alembic head and otherwise refuses to start, e.g.
-`database sqlite:///neuradesk_local.db has no schema … run: python -m scripts.migrate_db`.
-So run the migrate step after every pull. Lower-level Alembic commands (they read
-`DATABASE_URL` from the env):
+> Why not plain `alembic upgrade head`? The first revision in the chain only adds
+> indexes (it was generated against tables `create_all` had already built), so
+> Alembic alone cannot build a schema from an empty database.
+
+App startup still runs `Base.metadata.create_all`, which adds missing *tables*
+but never missing *columns* — so skipping the migrate step after pulling new
+code can leave the app failing with errors like `column users.otp_attempts does
+not exist`. Lower-level Alembic commands (they read `DATABASE_URL` from the env):
 
 ```bash
 alembic current               # revision the database is at
@@ -342,17 +343,12 @@ new knowledge lookup — don't hand-roll a second retrieval path.
 
 The runtime image is built from `infra/Dockerfile` (multi-stage, non-root user).
 `.dockerignore` keeps secrets, the DB, PII backups, and the venv out of the image
-— **keep it tracked**. There is no root `Dockerfile` (removed in P0-M2), so always pass
-`-f infra/Dockerfile`. The Cloud Run demo was taken down (docs/DEPLOY_STATUS.md); the next
-deploy is Phase 2 on k3s.
-
-The image's entrypoint (`infra/docker-entrypoint.sh`) runs `python -m scripts.migrate_db`
-and then the command, so a single container migrates itself. Set `MIGRATE_ON_START=false` when
-something else migrates first (docker-compose's `migrate` service, a Helm pre-upgrade Job).
+— **keep it tracked**. The app is deployed on GCP Cloud Run; `.gcloudignore`
+controls the source upload.
 
 ```bash
 docker build -f infra/Dockerfile -t neuradesk .
-docker run -p 8000:8000 --env-file .env neuradesk   # migrates, then starts uvicorn
+docker run -p 8000:8000 --env-file .env neuradesk
 ```
 
 Before shipping an image, confirm no secret is in it:
@@ -378,7 +374,7 @@ neuradesk/
 ├── tracing/         # LangSmith helpers
 ├── alembic/         # DB migrations
 ├── frontend/        # React + TypeScript + Vite SPA
-├── infra/           # Dockerfile + docker-entrypoint.sh (migrates, then starts)
+├── infra/           # Dockerfile, Cloud Run config
 ├── tests/           # pytest suite + RAGAS eval + load test
 ├── mcp_server.py    # MCP stdio tool server (Claude Desktop, etc.)
 └── docker-compose.yml

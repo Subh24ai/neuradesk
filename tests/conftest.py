@@ -37,6 +37,7 @@ from unittest.mock import patch
 import dspy
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 
@@ -59,21 +60,25 @@ dspy.configure(lm=_OfflineLM())  # configure_dspy() keeps an LM that is already 
 
 from api.auth import hash_password  # noqa: E402
 from api.main import app  # noqa: E402
-from api.models import OrganizationModel, UserModel, get_db  # noqa: E402
+from api.models import Base, OrganizationModel, UserModel, get_db  # noqa: E402
 from api.models import engine as _app_engine  # noqa: E402
-from tests._db import migrated_sqlite_engine, run_alembic  # noqa: E402
 
-# Schema for the module-level engine (used outside request-scoped DI and by the
-# app's startup check) comes from the migrations, as in production (P0-M2).
-run_alembic(_app_engine, "upgrade", "head")
+# Tables for the module-level engine (used outside request-scoped DI).
+Base.metadata.create_all(bind=_app_engine)
 
 # ── Database fixtures ─────────────────────────────────────────────────────────
 
 @pytest.fixture(scope="function")
 def db_engine(tmp_path):
-    """Fresh SQLite DB at Alembic head (a copy of the migrated template), per test."""
-    engine = migrated_sqlite_engine(tmp_path / "neuradesk_test.db")
+    """Fresh SQLite engine + all tables, dropped and disposed after each test."""
+    db_file = tmp_path / "neuradesk_test.db"
+    engine = create_engine(
+        f"sqlite:///{db_file}",
+        connect_args={"check_same_thread": False},
+    )
+    Base.metadata.create_all(bind=engine)
     yield engine
+    Base.metadata.drop_all(bind=engine)
     engine.dispose()
 
 
