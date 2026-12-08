@@ -27,16 +27,24 @@ git clone https://github.com/Subh24ai/neuradesk.git
 cd neuradesk
 
 python3.11 -m venv .venv && source .venv/bin/activate
-pip install --upgrade pip && pip install -e ".[dev]"
+pip install --upgrade pip
+pip install --index-url https://download.pytorch.org/whl/cpu -r constraints/torch.txt   # CPU torch, pinned
+pip install -c constraints/torch.txt -e ".[dev]"
 
 cp .env.example .env     # then fill in the required keys (see §6)
 ```
 
-Optional LLM providers are extras:
+torch is installed first from the PyTorch CPU index, pinned by `constraints/torch.txt`, the
+single source of truth shared with `infra/Dockerfile` and CI (P0-C9). The plain
+`pip install -e ".[dev]"` would take whatever torch PyPI has (on Linux, with ~2.3 GB of
+NVIDIA CUDA wheels), and `tests/test_dockerfile.py` fails if your torch differs from the pin.
+To bump torch, edit only `constraints/torch.txt`, then re-run the two install lines.
+
+Optional LLM providers are extras (keep the constraint):
 
 ```bash
-pip install -e ".[dev,anthropic]"   # langchain-anthropic + anthropic
-pip install -e ".[dev,openai]"      # langchain-openai + openai
+pip install -c constraints/torch.txt -e ".[dev,anthropic]"   # langchain-anthropic + anthropic
+pip install -c constraints/torch.txt -e ".[dev,openai]"      # langchain-openai + openai
 ```
 
 ---
@@ -347,10 +355,10 @@ The runtime image is built from `infra/Dockerfile` (multi-stage, non-root user).
 deploy is Phase 2 on k3s.
 
 PyTorch in the image is the **CPU-only build** (P0-C9): a `torch-cpu` stage installs
-`torch==$TORCH_VERSION` from `https://download.pytorch.org/whl/cpu` before the project's
+the pin in `constraints/torch.txt` from `https://download.pytorch.org/whl/cpu` before the project's
 dependencies, so the NVIDIA CUDA wheels that PyPI's torch pulls on linux (about 2.3–2.6 GB) never
-download. The same Dockerfile builds linux/amd64 and linux/arm64. To bump torch, change
-`ARG TORCH_VERSION` and the torch in your venv together (`tests/test_dockerfile.py` checks they match).
+download. The same Dockerfile builds linux/amd64 and linux/arm64. CI and the local install (§2)
+use the same file, so the image, CI and your venv run one torch (`tests/test_dockerfile.py` checks it).
 The pip steps use a BuildKit cache mount, so local rebuilds reuse downloaded wheels (kept by Docker on
 your machine, not in the image; `docker builder prune` clears it).
 

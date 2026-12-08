@@ -1,0 +1,8 @@
+# The torch pin: single source of truth (P0-C9).
+# Install torch from the PyTorch CPU index, https://download.pytorch.org/whl/cpu
+# (PyPI's torch pulls ~2.3–2.6 GB of NVIDIA CUDA wheels on linux; the app runs on CPU):
+#   pip install --index-url https://download.pytorch.org/whl/cpu -r constraints/torch.txt
+#   pip install -c constraints/torch.txt -e ".[dev]"
+# Used by infra/Dockerfile, .github/workflows/ci.yml and the local install (DEVELOPMENT.md §2).
+# To bump torch, change only this line (tests/test_dockerfile.py checks every user reads it).
+torch==2.12.0

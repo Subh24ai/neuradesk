@@ -1,5 +1,5 @@
-# Build arguments shared by stages (P0-C9). Override with --build-arg.
-ARG TORCH_VERSION=2.12.0
+# Build argument shared by stages (P0-C9). Override with --build-arg.
+# The torch version itself lives only in constraints/torch.txt.
 ARG TORCH_INDEX_URL=https://download.pytorch.org/whl/cpu
 
 # ── Stage 0: frontend ─────────────────────────────────────────────────────────
@@ -17,12 +17,10 @@ RUN npm run build
 # sentence-transformers needs torch. From PyPI, torch on linux pulls ~2.3–2.6 GB of
 # NVIDIA CUDA wheels the app never uses (it runs on CPU). Install the CPU build
 # from the PyTorch index first, in its own layer: it stays cached until
-# TORCH_VERSION changes. The CPU index has wheels for linux/amd64 and linux/arm64.
-# Bump TORCH_VERSION together with the torch in the dev venv
-# (tests/test_dockerfile.py checks they match).
+# constraints/torch.txt changes. The CPU index has wheels for linux/amd64 and linux/arm64.
+# The pin is constraints/torch.txt, shared with CI and the local install.
 FROM python:3.11-slim AS torch-cpu
 
-ARG TORCH_VERSION
 ARG TORCH_INDEX_URL
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -30,14 +28,15 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /build
 
+COPY constraints/torch.txt /build/constraints/torch.txt
+
 # The BuildKit cache mount keeps downloaded wheels on the build host between
 # builds (never in an image layer), so a rebuild after a pyproject.toml change
 # doesn't download everything again. CI runners start empty (INFRA.md §1).
 RUN --mount=type=cache,id=pip,target=/root/.cache/pip,sharing=locked \
     pip install --upgrade pip \
     && pip install --prefix=/install \
-        --index-url "${TORCH_INDEX_URL}" "torch==${TORCH_VERSION}" \
-    && echo "torch==${TORCH_VERSION}" > /tmp/torch-constraint.txt
+        --index-url "${TORCH_INDEX_URL}" -r /build/constraints/torch.txt
 
 # ── Stage 1b: builder ─────────────────────────────────────────────────────────
 # Installs the remaining Python dependencies into /install so the runtime image
@@ -58,7 +57,7 @@ COPY pyproject.toml .
 RUN --mount=type=cache,id=pip,target=/root/.cache/pip,sharing=locked \
     PYTHONPATH=/install/lib/python3.11/site-packages \
         pip install --prefix=/install \
-        -c /tmp/torch-constraint.txt ".[dev]"
+        -c /build/constraints/torch.txt ".[dev]"
 
 # ── Stage 2: runtime ──────────────────────────────────────────────────────────
 # Lean image: no build tools, non-root user, source copied last.

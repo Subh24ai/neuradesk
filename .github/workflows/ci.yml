@@ -26,9 +26,17 @@ jobs:
         with:
           python-version: "3.11"
           cache: pip
+          cache-dependency-path: |
+            pyproject.toml
+            constraints/torch.txt
+
+      # CPU-only torch from the PyTorch index, pinned by constraints/torch.txt (P0-C9):
+      # the same torch the image ships, without PyPI's ~2.3 GB of NVIDIA CUDA wheels.
+      - name: Install CPU torch
+        run: pip install --index-url https://download.pytorch.org/whl/cpu -r constraints/torch.txt
 
       - name: Install dependencies
-        run: pip install -e ".[dev]"
+        run: pip install -c constraints/torch.txt -e ".[dev]"
 
       # ── Unit + integration tests ──────────────────────────────────────────
       - name: pytest

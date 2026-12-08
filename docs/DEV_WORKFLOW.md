@@ -10,7 +10,9 @@ Prerequisites: Python 3.11, Node 20+, a Groq API key (only for live LLM runs; te
 ```bash
 git clone https://github.com/Subh24ai/neuradesk.git && cd neuradesk
 python3.11 -m venv .venv && source .venv/bin/activate
-pip install --upgrade pip && pip install -e ".[dev]"
+pip install --upgrade pip
+pip install --index-url https://download.pytorch.org/whl/cpu -r constraints/torch.txt   # CPU torch, pinned
+pip install -c constraints/torch.txt -e ".[dev]"
 (cd frontend && npm install)
 cp .env.example .env            # then fill GROQ_API_KEY, ENTERPRISE_API_SECRET, API_SECRET_KEY
 # Database: either SQLite (add DATABASE_URL=sqlite:///./neuradesk_local.db to .env)
