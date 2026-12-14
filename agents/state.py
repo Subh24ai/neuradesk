@@ -17,6 +17,8 @@ class RetrievedChunk(TypedDict):
 
 
 class TicketState(TypedDict):
+    """State of one ticket run. It is traced and checkpointed, so it never holds a secret."""
+
     # ── Identity ──────────────────────────────────────────────────────────
     ticket_id: str                          # UUID, generated at intake
     user_id: str
@@ -44,7 +46,7 @@ class TicketState(TypedDict):
 
     # ── Action node output ────────────────────────────────────────────────
     action_taken: str | None             # e.g. "password_reset_executed"
-    action_result: dict[str, Any] | None # raw API response
+    action_result: dict[str, Any] | None # API response, passwords removed
     action_confirmed: bool | None        # explicit confirmation for destructive ops
     resolution: str | None              # human-readable resolution summary
 
@@ -60,7 +62,6 @@ class TicketState(TypedDict):
     org_api_url: str | None          # per-org enterprise API base URL override
     support_email: str | None        # support team email for escalation alerts
     user_email: str | None           # submitting user's email for notifications
-    slack_webhook_url: str | None    # org Slack webhook URL for escalation alerts
 
     # ── Graph control ─────────────────────────────────────────────────────
     status: Literal["triaging", "retrieving", "acting", "resolved", "escalated", "awaiting_confirmation"]

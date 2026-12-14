@@ -728,13 +728,12 @@ _GRAPH_END_STATUSES: frozenset[str] = frozenset({"resolved", "escalated", "await
 
 
 def _load_org_context(db: Session, ticket: TicketModel) -> dict:
-    """Return org-scoped runtime context (KB docs, API/SMTP/Slack overrides)."""
+    """Return org-scoped runtime context (KB docs, API override). Never a secret: it goes into agent state."""
     ctx: dict = {
         "org_name": "",
         "org_kb_docs": [],
         "org_api_url": None,
         "support_email": os.getenv("SUPPORT_EMAIL", ""),
-        "slack_webhook_url": None,
     }
     if ticket.org_id:
         kb_rows = (
@@ -746,7 +745,6 @@ def _load_org_context(db: Session, ticket: TicketModel) -> dict:
         org_cfg = db.get(OrgConfigModel, ticket.org_id)
         if org_cfg:
             ctx["org_api_url"] = org_cfg.itsm_url or None
-            ctx["slack_webhook_url"] = org_cfg.slack_webhook_url or None
         org_obj = db.get(OrganizationModel, ticket.org_id)
         ctx["org_name"] = org_obj.name if org_obj else ""
     return ctx

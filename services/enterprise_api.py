@@ -22,6 +22,7 @@ from fastapi import Depends, FastAPI, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel
 
+import core.logging  # noqa: F401 — log lines without secrets
 from services.audit_log import log_audit
 from services.iam_api import router as iam_router
 

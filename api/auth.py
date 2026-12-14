@@ -585,7 +585,7 @@ def register(request: Request, req: RegisterRequest, db: Session = Depends(get_d
     dev_otp_hint: str | None = None
     if is_development() and not _smtp_configured():
         dev_otp_hint = otp
-        log.warning("auth.register.dev_otp", email=req.email, otp=otp,
+        log.warning("auth.register.dev_otp", email=req.email,
                     hint="SMTP not configured — OTP shown in response (dev only)")
     return OtpSentResponse(message="OTP sent", email=req.email, dev_otp=dev_otp_hint)
 
@@ -687,7 +687,7 @@ def resend_otp(request: Request, req: OtpResendRequest, db: Session = Depends(ge
     log.info("auth.resend_otp", email=req.email)
     dev_otp_hint: str | None = otp if is_development() and not _smtp_configured() else None
     if dev_otp_hint:
-        log.warning("auth.resend_otp.dev_otp", email=req.email, otp=otp)
+        log.warning("auth.resend_otp.dev_otp", email=req.email)
     return OtpSentResponse(message="OTP sent", email=req.email, dev_otp=dev_otp_hint)
 
 
@@ -712,7 +712,7 @@ def forgot_password(request: Request, req: ForgotPasswordRequest, db: Session = 
             log.exception("auth.forgot_password.email_failed", email=req.email)
         if is_development() and not _smtp_configured():
             dev_otp_hint = otp
-            log.warning("auth.forgot_password.dev_otp", email=req.email, otp=otp)
+            log.warning("auth.forgot_password.dev_otp", email=req.email)
     # Always succeed — don't reveal whether the email exists
     return OtpSentResponse(message="OTP sent", email=req.email, dev_otp=dev_otp_hint)
 

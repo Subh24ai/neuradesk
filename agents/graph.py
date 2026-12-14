@@ -118,7 +118,6 @@ def build_initial_state(
     raw_image_b64: str | None = None,
     support_email: str | None = None,
     user_email: str | None = None,
-    slack_webhook_url: str | None = None,
 ) -> TicketState:
     """Construct a blank TicketState ready to be fed into the graph."""
     return {  # type: ignore[return-value]
@@ -152,7 +151,6 @@ def build_initial_state(
         "org_api_url": org_api_url,
         "support_email": support_email,
         "user_email": user_email,
-        "slack_webhook_url": slack_webhook_url,
         "status": "triaging",
         "error": None,
         "trace_url": None,
