@@ -513,7 +513,7 @@ async def upload_kb_doc(
             detail={"error": "Uploaded file is empty", "code": "EMPTY_FILE"},
         )
 
-    content = _extract_text(filename, raw)
+    content = await asyncio.to_thread(_extract_text, filename, raw)
     doc_title = (title.strip() if title and title.strip() else filename.rsplit(".", 1)[0])[:255]
 
     doc = OrgKnowledgeDocModel(

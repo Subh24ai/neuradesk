@@ -49,11 +49,14 @@ class Desk:
         """Claim and process a ticket (after the owner confirmed it, when ``confirmed``)."""
         retriever = MagicMock()
         retriever.search.return_value = []
-        assert main_mod._claim_ticket(tid, "awaiting_confirmation" if confirmed else "pending")
+        if confirmed:
+            with self.session() as db:
+                assert main_mod._queue_confirmed(db, tid, db.get(TicketModel, tid).user_id)
+        assert main_mod._claim_ticket(tid)
         with patch("agents.intake_node.classify", return_value=(category, 0.95)), \
              patch("agents.knowledge_node.get_retriever", return_value=retriever), \
              patch("agents.action_node._post_enterprise", new=REAL_POST if self.real_http else AsyncMock(side_effect=self._post)):
-            await main_mod._process_ticket(tid, resume_confirmed=confirmed)
+            await main_mod._process_ticket(tid)
         return self.ticket(tid)
 
     def ticket(self, tid: str) -> TicketModel:

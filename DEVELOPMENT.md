@@ -87,8 +87,15 @@ run `python -m scripts.migrate_db` after pulling new code (see §7).
 
 ```
 POST /tickets                      → persists a "pending" ticket, returns 201
-open  /ws/{ticket_id} (WebSocket)  → runs the LangGraph graph, streams per-node events
+background worker (each process)   → claims queued tickets and runs the LangGraph graph
+open  /ws/{ticket_id} (WebSocket)  → watches the ticket, streams per-node events
 ```
+
+The graph runs **only** in the background worker (`_pending_ticket_worker` in
+`api/main.py`), at most `WORKER_CONCURRENCY` tickets at a time and always fewer than
+`DB_POOL_SIZE`. Requests queue work and return: confirming or approving an action sets
+the ticket back to `pending`. No database connection is held while an agent waits for
+an LLM.
 
 The graph (`agents/graph.py`) is:
 
@@ -119,14 +126,20 @@ if all pass:
    coverage deliberately does **not** lower it — `knowledge_node` reports
    `kb_grounded` instead, so a missing article never blocks a well-understood
    action (the reply then uses a standard per-action message).
-3. **Cross-user request** → escalate. The action target is **always the
-   authenticated submitter** (`state["user_id"]`, from the JWT). A different
-   identity named in the ticket text is an untrusted hint, never the target.
-   `_mentioned_other_user` detects this and routes to a human.
-4. **Destructive intent** (`access_revoke`, `account_lock`, `account_delete`)
-   without `action_confirmed=True` → `awaiting_confirmation` (halts the graph).
-5. Otherwise → call the mapped enterprise endpoint with a payload whose
-   `user_id` is the authenticated submitter.
+3. **Elevated access** ("admin", "every system") → escalate.
+4. **Whose account** (`agents/targets.py`) → the action target is **always the
+   authenticated submitter** (`state["user_id"]`, from the JWT). A ticket that names
+   anyone else escalates, and so does one where that can't be ruled out.
+5. **Which system** → names must match `RESOURCE_CATALOG`. Nothing is guessed: without
+   a clear system the ticket escalates and asks which one.
+6. **Access is default-deny** → unless every requested system is in
+   `AUTO_GRANT_RESOURCES`, the ticket halts at `awaiting_approval` until another org
+   admin calls `POST /admin/tickets/{id}/approve` (or `/reject`).
+7. **Destructive intent** (`access_revoke`, `account_lock`, `account_delete`)
+   not yet confirmed → `awaiting_confirmation` (halts the graph).
+8. Otherwise → call the mapped enterprise endpoint. Each call carries an
+   `Idempotency-Key` (ticket id + action) and is recorded in `action_executions`, so a
+   re-run never repeats an action that worked. Only `"success": true` counts as done.
 
 > ⚠️ **Never** set the enterprise `user_id` from `entities` / ticket text. That
 > was the critical authorization bug fixed in v1.3 — regressing it lets any user
@@ -136,12 +149,11 @@ if all pass:
 
 1. Destructive ticket halts at `awaiting_confirmation`; the WS emits the status.
 2. UI shows Confirm / Cancel.
-3. `POST /tickets/{id}/confirm-action` atomically claims the ticket
-   (`awaiting_confirmation → processing`, so a double-click can never execute the
-   action twice), then resumes through the same `_process_ticket` path as every
-   other ticket with the **persisted triage** (`intake_node` short-circuits — no
-   LLM re-classification) and `action_confirmed=True`. `POST /tickets/{id}/cancel`
-   escalates instead.
+3. `POST /tickets/{id}/confirm-action` atomically queues the ticket
+   (`awaiting_confirmation → pending`, so a double-click can never execute the action
+   twice). The worker then runs exactly the calls stored in `tickets.pending_action`
+   when the prompt was shown; the ticket text is not read again.
+   `POST /tickets/{id}/cancel` closes the ticket instead.
 
 ---
 
@@ -207,6 +219,9 @@ RAGAS runs only when a `GROQ_API_KEY` secret is present.
 | `API_SECRET_KEY` | — | **Required in prod** — JWT signing secret |
 | `DATABASE_URL` | `sqlite:///./neuradesk.db` | Postgres in prod (`postgresql://…`) |
 | `DB_POOL_SIZE` / `DB_MAX_OVERFLOW` | 10 / 20 | Postgres pool tuning |
+| `WORKER_CONCURRENCY` | 4 | Tickets each server process runs at once; capped at `DB_POOL_SIZE` − 1 |
+| `RESOURCE_CATALOG` | see `core/config.py` | JSON: systems a ticket may name, with their other names |
+| `AUTO_GRANT_RESOURCES` | see `core/config.py` | JSON list: low-risk systems granted without approval. Everything else waits for an admin |
 | `LLM_PROVIDER` | `groq` | `groq` \| `anthropic` \| `openai` |
 | `GROQ_API_KEY` / `GROQ_MODEL` | — / `openai/gpt-oss-20b` | Groq LLM (Groq retires models — check `GET /openai/v1/models` if calls 404) |
 | `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` | — | alternate providers |

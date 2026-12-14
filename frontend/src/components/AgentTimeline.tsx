@@ -28,6 +28,8 @@ type WsMessage = {
   status: string
   output?: Record<string, string>
   error?: string
+  ticket_status?: string
+  escalation_reason?: string
   resolution?: string
   trace_url?: string
 }
@@ -173,6 +175,8 @@ export default function AgentTimeline({ ticketId, text, token, imageB64, onReset
         setElapsedSec(Math.round((Date.now() - startTimeRef.current) / 100) / 10)
         setFinalSnapshot({
           ...finalRef.current,
+          ...(msg.ticket_status ? { status: msg.ticket_status } : {}),
+          ...(msg.escalation_reason ? { escalation_reason: msg.escalation_reason } : {}),
           ...(msg.resolution ? { resolution: msg.resolution } : {}),
           ...(msg.trace_url ? { trace_url: msg.trace_url } : {}),
         })
@@ -250,12 +254,17 @@ export default function AgentTimeline({ ticketId, text, token, imageB64, onReset
         method: 'POST',
         headers: { Authorization: `Bearer ${token}` },
       })
-      const data = await res.json()
-      if (res.ok) {
-        setFinalSnapshot((prev) => ({ ...prev, status: data.status, resolution: data.resolution }))
+      if (!res.ok) { setConfirmStatus('idle'); return }
+      // The server only queued the action: wait until it says how it ended.
+      for (;;) {
+        await new Promise((r) => setTimeout(r, 1000))
+        const r = await fetch(`/tickets/${ticketId}`, { headers: { Authorization: `Bearer ${token}` } }).catch(() => null)
+        if (!r?.ok) continue
+        const data = await r.json() as FinalResult
+        if (data.status === 'pending' || data.status === 'processing') continue
+        setFinalSnapshot((prev) => ({ ...prev, status: data.status, resolution: data.resolution, escalation_reason: data.escalation_reason }))
         setConfirmStatus('confirmed')
-      } else {
-        setConfirmStatus('idle')
+        return
       }
     } catch {
       setConfirmStatus('idle')

@@ -105,12 +105,11 @@ class Settings(BaseSettings):
     # ── Admin SSE ─────────────────────────────────────────────────────────
     admin_sse_queue_size: int = 64
 
-    # ── WebSocket ticket poll ─────────────────────────────────────────────
-    ticket_poll_attempts: int = 10
-    ticket_poll_interval: float = 0.2
-
     # ── Background jobs (also readable as env vars independently) ─────────
     stale_ticket_poll_seconds: int = 300
+    # Tickets each server process runs at once. Always kept below the DB pool size
+    # (DB_POOL_SIZE), so the API keeps connections for itself.
+    worker_concurrency: int = 4
     # A ticket still queued ('pending') after this long means no worker has been
     # alive to run it; only then is it failed. Queued tickets are otherwise left
     # for the worker, however long a burst takes to drain.

@@ -98,6 +98,6 @@ The knowledge agent is exposed as a standalone A2A-compatible endpoint (`/tasks/
 
 The API exposes `GET /ws/{ticket_id}` which streams per-node events as each LangGraph node completes. The frontend renders a live timeline without polling.
 
-**Why:** A synchronous `POST /tickets` endpoint (which also exists) blocks the HTTP response for the full graph duration — typically 1–4s. WebSocket streaming makes every node transition visible in real time, giving users confidence the system is working rather than showing a blank spinner.
+**Why:** `POST /tickets` only queues the ticket and returns. WebSocket streaming makes every node transition visible in real time, giving users confidence the system is working rather than showing a blank spinner.
 
-**Implementation detail:** `graph.stream(..., stream_mode="updates")` runs in a background thread (blocking I/O), pushing events onto an `asyncio.Queue`. The async WebSocket handler drains the queue, keeping the event loop free.
+**Implementation detail:** the background worker runs `graph.astream(..., stream_mode="updates")` and records each finished node in memory. The WebSocket handler only watches: it reads those steps when its own process runs the ticket, and polls the database otherwise.

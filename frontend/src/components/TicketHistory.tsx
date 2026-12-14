@@ -325,7 +325,7 @@ export default function TicketHistory({ token, onNewTicket, onRetry, onToast, in
     const err = await decideTicket(ticketId, token, decision)
     setDeciding(null)
     if (err) onToast?.(err, 'error')
-    else onToast?.(decision === 'confirm-action' ? 'Confirmed — action completed.' : 'Cancelled — passed to the support team.', 'success')
+    else onToast?.(decision === 'confirm-action' ? 'Confirmed — we’re carrying it out now.' : 'Cancelled — passed to the support team.', 'success')
     await Promise.all([loadSummary(), loadList(offset, true)])
   }
 
