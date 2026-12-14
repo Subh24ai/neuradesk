@@ -347,9 +347,10 @@ def test_guidance_prompt_states_exactly_what_was_done() -> None:
 ])
 def test_access_request_lists_each_resource(text: str, resources: list[str]) -> None:
     """'Jira and Confluence' is two systems, not one called 'Jira and Confluence'."""
-    from agents.action_node import _requested_resources
+    from agents.targets import resolve_resources
 
-    assert _requested_resources(_extract_entities(text)) == resources
+    found = resolve_resources(text)
+    assert [*found["known"], *found["unknown"]] == resources
 
 
 @pytest.mark.asyncio

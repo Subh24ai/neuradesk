@@ -839,6 +839,7 @@ async def _process_ticket(
             initial_state["intent"] = ticket.intent or ticket.category  # type: ignore[typeddict-item]
             initial_state["priority"] = ticket.priority
             initial_state["confidence"] = ticket.confidence
+            initial_state["pending_action"] = ticket.pending_action  # type: ignore[typeddict-item]
             initial_state["action_confirmed"] = True
         final_state: dict = {}
 
@@ -887,6 +888,9 @@ async def _process_ticket(
         ticket.assignee_group = final_state.get("assignee_group")
         ticket.priority = final_state.get("priority")
         ticket.trace_url = trace_url
+        ticket.pending_action = (
+            final_state.get("pending_action") if ticket.status == "awaiting_confirmation" else None
+        )
         if not failed_reason:
             note = _queue_extra_requests(db, ticket, final_state.get("extra_requests") or [])
             if note:

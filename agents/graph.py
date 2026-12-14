@@ -140,6 +140,7 @@ def build_initial_state(
         "kb_grounded": None,
         "action_taken": None,
         "action_result": None,
+        "pending_action": None,
         "action_confirmed": None,
         "resolution": None,
         "escalated": None,

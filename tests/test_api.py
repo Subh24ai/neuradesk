@@ -679,11 +679,16 @@ class TestConfirmCancel:
         """Give the awaiting ticket the triage an account_delete request would have."""
         from sqlalchemy.orm import sessionmaker
 
-        from api.models import TicketModel
+        from api.models import TicketModel, UserModel
 
         db = sessionmaker(bind=db_engine)()
         t = db.get(TicketModel, ticket_id)
         t.category, t.intent, t.confidence, t.priority = "account_delete", "account_delete", 0.95, "HIGH"
+        email = db.get(UserModel, t.user_id).email
+        t.pending_action = {
+            "intent": "account_delete", "user_id": email, "resources": [],
+            "calls": [{"endpoint": "/iam/delete-account", "payload": {"user_id": email, "confirm": True}}],
+        }
         db.commit()
         db.close()
 

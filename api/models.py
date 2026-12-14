@@ -8,7 +8,17 @@ from typing import Any
 
 from dotenv import load_dotenv
 from pydantic import BaseModel, EmailStr, Field, field_validator
-from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, String, Text, create_engine
+from sqlalchemy import (
+    JSON,
+    Boolean,
+    DateTime,
+    Float,
+    ForeignKey,
+    Integer,
+    String,
+    Text,
+    create_engine,
+)
 from sqlalchemy import true as sa_true
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 
@@ -134,6 +144,8 @@ class TicketModel(Base):
     admin_note: Mapped[str | None] = mapped_column(Text, nullable=True)
     assignee_group: Mapped[str | None] = mapped_column(String(50), nullable=True)
     priority: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    # The exact enterprise calls awaiting confirmation (agents.state.PendingAction).
+    pending_action: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     resolved_by: Mapped[str | None] = mapped_column(String(36), ForeignKey("users.id"), nullable=True)
     image_url: Mapped[str | None] = mapped_column(String(1000), nullable=True)
     trace_url: Mapped[str | None] = mapped_column(String(500), nullable=True)

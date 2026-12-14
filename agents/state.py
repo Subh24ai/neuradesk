@@ -16,6 +16,22 @@ class RetrievedChunk(TypedDict):
     score: float
 
 
+class EnterpriseCall(TypedDict):
+    """One request to the enterprise API."""
+
+    endpoint: str
+    payload: dict[str, Any]
+
+
+class PendingAction(TypedDict):
+    """The exact action a person is asked to confirm. Stored on the ticket and run unchanged."""
+
+    intent: str
+    user_id: str           # the requester it was prepared for
+    resources: list[str]   # catalogue names, as shown in the prompt
+    calls: list[EnterpriseCall]
+
+
 class TicketState(TypedDict):
     """State of one ticket run. It is traced and checkpointed, so it never holds a secret."""
 
@@ -47,6 +63,7 @@ class TicketState(TypedDict):
     # ── Action node output ────────────────────────────────────────────────
     action_taken: str | None             # e.g. "password_reset_executed"
     action_result: dict[str, Any] | None # API response, passwords removed
+    pending_action: PendingAction | None # what the owner was asked to confirm
     action_confirmed: bool | None        # explicit confirmation for destructive ops
     resolution: str | None              # human-readable resolution summary
 

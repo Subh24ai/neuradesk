@@ -88,6 +88,7 @@ class TestActionNode:
         state = _base_state(
             intent="access_request",
             category="access_request",
+            raw_text="I need access to Jira",
         )
 
         with patch(
@@ -140,7 +141,7 @@ class TestActionNode:
     @pytest.mark.asyncio
     async def test_destructive_action_blocked_without_confirmation(self) -> None:
         """Destructive intent without confirmation halts for user confirmation — no API call made."""
-        state = _base_state(intent="access_revoke", action_confirmed=None)
+        state = _base_state(intent="access_revoke", raw_text="Remove my access to Zoom", action_confirmed=None)
 
         with patch("agents.action_node._post_enterprise") as mock_post:
             result = await action_node(state)
@@ -227,7 +228,7 @@ class TestActionNode:
         state = _base_state(
             intent="password_reset",
             user_id="alice@corp.com",
-            entities={"username": "victim@corp.com"},  # someone else
+            raw_text="Reset the password for victim@corp.com",  # someone else
         )
 
         with patch("agents.action_node._post_enterprise") as mock_post:

@@ -76,6 +76,22 @@ class Settings(BaseSettings):
     # instead of being recorded automatically (company leave allowances vary).
     max_auto_leave_days: int = 10
 
+    # Systems a ticket may name: canonical name → other names for it. An action only
+    # ever targets one of these. Override with RESOURCE_CATALOG (JSON).
+    resource_catalog: dict[str, list[str]] = {
+        "Adobe": ["Adobe Creative Cloud"], "Confluence": [], "Docker": [], "Excel": [], "Figma": [],
+        "GitHub": [], "GitLab": [], "IntelliJ": [], "Jira": [], "Notion": [], "Outlook": [],
+        "Postman": [], "Salesforce": [], "Slack": [], "Tableau": [],
+        "Teams": ["Microsoft Teams", "MS Teams"], "VS Code": ["VSCode", "Visual Studio Code"],
+        "Word": [], "Zoom": [], "VPN": ["corporate VPN", "company VPN"],
+        "Finance shared drive": ["Finance drive", "Finance share"],
+        "HR shared drive": ["HR drive"], "Marketing shared drive": ["Marketing drive"],
+        "Production": ["prod", "production database", "prod database", "prod db"],
+        "HR salary database": ["HR salary DB", "salary database", "HR database"],
+        "AWS billing": ["AWS billing account", "AWS billing console"],
+        "AWS": ["Amazon Web Services"], "Payroll": [],
+    }
+
     # ── Auth ──────────────────────────────────────────────────────────────
     token_expire_minutes: int = 480
 
