@@ -203,7 +203,7 @@ RAGAS runs only when a `GROQ_API_KEY` secret is present.
 
 | Var | Default | Purpose |
 |---|---|---|
-| `APP_ENV` | `development` | `production` enables rate limiting + work-email enforcement |
+| `APP_ENV` | production | Only the exact value `development` turns on developer mode: no rate limits, personal emails allowed, API docs on, sign-in codes returned as `dev_otp` when SMTP is unset. Unset or anything else is production and needs `API_SECRET_KEY` |
 | `API_SECRET_KEY` | — | **Required in prod** — JWT signing secret |
 | `DATABASE_URL` | `sqlite:///./neuradesk.db` | Postgres in prod (`postgresql://…`) |
 | `DB_POOL_SIZE` / `DB_MAX_OVERFLOW` | 10 / 20 | Postgres pool tuning |
@@ -213,7 +213,7 @@ RAGAS runs only when a `GROQ_API_KEY` secret is present.
 | `ENTERPRISE_API_BASE_URL` | `http://localhost:8001` | mock enterprise API base |
 | `ENTERPRISE_API_SECRET` | — | bearer secret shared with the mock API |
 | `A2A_API_KEY` | — | **optional** — required only to use the A2A endpoints |
-| `SMTP_HOST` / `SMTP_USER` / `SMTP_PASS` / `SMTP_PORT` / `SMTP_FROM` | — / — / — / 587 / — | OTP + notification email; unset → OTP returned inline as `dev_otp` |
+| `SMTP_HOST` / `SMTP_USER` / `SMTP_PASS` / `SMTP_PORT` / `SMTP_FROM` | — / — / — / 587 / — | OTP + notification email; unset → OTP returned inline as `dev_otp`, only with `APP_ENV=development` |
 | `SUPPORT_EMAIL` | — | escalation alert recipient |
 | `ALLOWED_ORIGINS` | `localhost:5173,4173` | CORS allowlist (comma-separated) |
 | `GCS_BUCKET` | — | screenshot upload target; unset → uploads skipped |

@@ -905,9 +905,9 @@ class TestOtpLockout:
         assert rr.status_code == 429
         assert rr.json()["detail"]["code"] == "OTP_LOCKED"
 
-        # The code is now cleared — even the correct OTP no longer verifies.
+        # The code stays locked — even the correct OTP no longer verifies.
         rr = test_client.post("/auth/verify-otp", json={"email": "lockout@acme.ai", "otp": real_otp})
-        assert rr.status_code == 400
+        assert rr.status_code == 429
 
 
 class TestHealth:

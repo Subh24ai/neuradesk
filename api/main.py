@@ -58,6 +58,7 @@ from api.org import org_router
 from core.config import get_settings
 from core.db_schema import assert_schema_at_head
 from core.dspy_config import configure_dspy
+from core.env import is_development
 from core.ratelimit import make_limiter
 from storage.gcs import upload_image_b64
 from tracing.langsmith import get_trace_url
@@ -76,7 +77,7 @@ _FRONTEND_DIST = os.path.join(
 )
 
 # ── Rate limiter ──────────────────────────────────────────────────────────────
-# Production only; keyed on the real client IP behind proxies (core/ratelimit.py).
+# Off only in development; keyed on the real client IP behind proxies (core/ratelimit.py).
 limiter = make_limiter()
 
 # Fields forwarded to the client in per-node WebSocket events.
@@ -269,7 +270,7 @@ def _docs_urls(env: str, enabled: bool) -> dict[str, str | None]:
 
 app = FastAPI(
     **_docs_urls(  # type: ignore[arg-type]
-        os.getenv("APP_ENV", "development"),
+        "development" if is_development() else "production",
         os.getenv("ENABLE_API_DOCS", "").lower() in ("1", "true", "yes"),
     ),
     title="NeuraDesk API",

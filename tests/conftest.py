@@ -13,6 +13,7 @@ import tempfile
 # at a throwaway SQLite file so tests can never read or write a developer's real
 # database (and never hang when that database is unavailable).
 os.environ["DATABASE_URL"] = f"sqlite:///{tempfile.mkdtemp(prefix='neuradesk-tests-')}/app.db"
+os.environ["APP_ENV"] = "development"  # unset means production (core/env.py)
 os.environ.setdefault("LANGCHAIN_TRACING_V2", "false")
 os.environ.setdefault("ENTERPRISE_API_SECRET", "test-enterprise-secret")
 os.environ.setdefault("API_SECRET_KEY", "test-api-secret-key-32chars!!")
