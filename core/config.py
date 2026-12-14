@@ -92,6 +92,13 @@ class Settings(BaseSettings):
         "AWS": ["Amazon Web Services"], "Payroll": [],
     }
 
+    # Access is default-deny: only these low-risk systems (catalogue names) are granted
+    # without an administrator's approval. Override with AUTO_GRANT_RESOURCES (JSON).
+    auto_grant_resources: list[str] = [
+        "Confluence", "Excel", "Figma", "Jira", "Notion", "Outlook", "Postman", "Slack",
+        "Teams", "Word", "Zoom",
+    ]
+
     # ── Auth ──────────────────────────────────────────────────────────────
     token_expire_minutes: int = 480
 

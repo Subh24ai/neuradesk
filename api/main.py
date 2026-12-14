@@ -120,7 +120,7 @@ def _recover_stale_tickets() -> None:
     confirmed hours later, is never failed for its age alone.
 
     'pending' → left for the background worker, which processes every queued
-    ticket; only one waiting longer than ``pending_ticket_max_age_seconds`` (no
+    ticket (timed from when it was queued, so one approved days later isn't failed); only one waiting longer than ``pending_ticket_max_age_seconds`` (no
     worker alive for a long time) is failed. A burst of tickets therefore queues
     instead of being failed before it runs.
     """
@@ -134,7 +134,7 @@ def _recover_stale_tickets() -> None:
             .filter(
                 or_(
                     (TicketModel.status.in_(_IN_FLIGHT_STATUSES)) & (TicketModel.updated_at < run_cutoff),
-                    (TicketModel.status == "pending") & (TicketModel.created_at < queue_cutoff),
+                    (TicketModel.status == "pending") & (TicketModel.updated_at < queue_cutoff),
                 )
             )
             .all()
@@ -721,10 +721,12 @@ def get_ticket_comments(
 # processed exactly once regardless of whether a client is watching.
 
 _TERMINAL_STATUSES: frozenset[str] = frozenset(
-    {"resolved", "escalated", "failed", "awaiting_confirmation", "cancelled"}
+    {"resolved", "escalated", "failed", "awaiting_confirmation", "awaiting_approval", "cancelled"}
 )
 # Statuses the agent graph itself ends in (everything else means it stopped early).
-_GRAPH_END_STATUSES: frozenset[str] = frozenset({"resolved", "escalated", "awaiting_confirmation"})
+_GRAPH_END_STATUSES: frozenset[str] = frozenset(
+    {"resolved", "escalated", "awaiting_confirmation", "awaiting_approval"}
+)
 
 
 def _load_org_context(db: Session, ticket: TicketModel) -> dict:
@@ -834,13 +836,19 @@ async def _process_ticket(
             user_email=user_email,
             **ctx,
         )
-        if resume_confirmed:
+        # An admin approved a stored access request; the requester can't do that themselves.
+        approved = bool(
+            ticket.pending_action and ticket.authorized_at
+            and ticket.authorized_by not in (None, ticket.user_id)
+        )
+        if resume_confirmed or approved:
             initial_state["category"] = ticket.category  # type: ignore[typeddict-item]
             initial_state["intent"] = ticket.intent or ticket.category  # type: ignore[typeddict-item]
             initial_state["priority"] = ticket.priority
             initial_state["confidence"] = ticket.confidence
             initial_state["pending_action"] = ticket.pending_action  # type: ignore[typeddict-item]
-            initial_state["action_confirmed"] = True
+            initial_state["action_confirmed"] = resume_confirmed
+            initial_state["action_approved"] = approved
         final_state: dict = {}
 
         async def _run() -> None:
@@ -889,7 +897,7 @@ async def _process_ticket(
         ticket.priority = final_state.get("priority")
         ticket.trace_url = trace_url
         ticket.pending_action = (
-            final_state.get("pending_action") if ticket.status == "awaiting_confirmation" else None
+            final_state.get("pending_action") if str(ticket.status).startswith("awaiting_") else None
         )
         if not failed_reason:
             note = _queue_extra_requests(db, ticket, final_state.get("extra_requests") or [])

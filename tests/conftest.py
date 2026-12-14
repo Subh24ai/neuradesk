@@ -64,6 +64,7 @@ from api.main import app  # noqa: E402
 from api.models import Base, OrganizationModel, UserModel, get_db  # noqa: E402
 from api.models import engine as _app_engine  # noqa: E402
 from scripts.migrate_db import migrate  # noqa: E402
+from tests.desk import desk  # noqa: E402, F401 — fixture shared by several files
 
 # Schema for the module-level engine (used outside request-scoped DI and by the
 # startup check) comes from the migrations, as in production.

@@ -162,9 +162,9 @@ async def test_access_payload_uses_requested_resource() -> None:
     st = _state(category="access_request", intent="access_request", status="acting",
                 raw_text="I need access to the Finance shared drive",
                 entities={"resource": "Finance shared drive"})
-    with patch("agents.action_node._post_enterprise", new_callable=AsyncMock, return_value={"success": True}) as post:
-        await action_node(st)  # type: ignore[arg-type]
-    assert post.call_args[0][1]["resource"] == "Finance shared drive"
+    out = await action_node(st)  # type: ignore[arg-type]
+    assert out["status"] == "awaiting_approval"
+    assert out["pending_action"]["calls"][0]["payload"]["resource"] == "Finance shared drive"
 
 
 # ── Several requests in one ticket ───────────────────────────────────────────

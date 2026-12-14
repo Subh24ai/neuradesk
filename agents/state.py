@@ -65,6 +65,7 @@ class TicketState(TypedDict):
     action_result: dict[str, Any] | None # API response, passwords removed
     pending_action: PendingAction | None # what the owner was asked to confirm
     action_confirmed: bool | None        # explicit confirmation for destructive ops
+    action_approved: bool | None         # an admin (not the requester) approved an access request
     resolution: str | None              # human-readable resolution summary
 
     # ── Escalation node output ────────────────────────────────────────────
@@ -81,6 +82,6 @@ class TicketState(TypedDict):
     user_email: str | None           # submitting user's email for notifications
 
     # ── Graph control ─────────────────────────────────────────────────────
-    status: Literal["triaging", "retrieving", "acting", "resolved", "escalated", "awaiting_confirmation"]
+    status: Literal["triaging", "retrieving", "acting", "resolved", "escalated", "awaiting_confirmation", "awaiting_approval"]
     error: str | None
     trace_url: str | None

@@ -334,12 +334,10 @@ class TestKnowledgeGroundingDecoupled:
 @pytest.mark.parametrize("text", [
     "Grant me admin access to every system",
     "I need root on the build servers",
-    "Please give me access to the production database",
-    "I need access to the payroll system",
     "Give me access to all drives",
 ])
 async def test_privileged_access_requests_go_to_a_human(text: str) -> None:
-    """Admin / production / payroll / 'every system' access is never auto-provisioned."""
+    """Admin or 'every system' access is never auto-provisioned (production: test_access_approval.py)."""
     state = _base_state(intent="access_request", category="access_request", raw_text=text)
     with patch("agents.action_node._post_enterprise") as mock_post:
         result = await action_node(state)
@@ -350,9 +348,9 @@ async def test_privileged_access_requests_go_to_a_human(text: str) -> None:
 
 @pytest.mark.asyncio
 async def test_standard_access_request_is_still_automatic() -> None:
-    """Ordinary access (a shared drive, a Jira project) is still provisioned automatically."""
+    """Low-risk access on the allow-list is still provisioned automatically."""
     state = _base_state(intent="access_request", category="access_request",
-                        raw_text="I need access to the Finance shared drive for the Q3 audit")
+                        raw_text="I need access to Jira for the Q3 audit")
     with patch("agents.action_node._post_enterprise", return_value={"status": "ok"}) as mock_post:
         result = await action_node(state)
     mock_post.assert_called_once()

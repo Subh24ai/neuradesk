@@ -127,11 +127,10 @@ async def _post_enterprise(
     raise last_exc  # type: ignore[misc]
 
 
-# Access requests for elevated or sweeping privileges are never auto-provisioned:
-# they need a named owner's approval, so a human handles them.
+# Elevated or sweeping privileges ("admin", "every system") can't be expressed as a
+# request for one system, so a human handles them instead of approving a grant.
 _PRIVILEGED_ACCESS = re.compile(
     r"\b(admin(?:istrator)?s?|root|super\s*-?user|sudo|privileged|domain\s+admin|"
-    r"production|prod\s+(?:db|database|server)s?|payroll|"
     r"(?:all|every|any)\s+(?:the\s+)?(?:systems?|servers?|databases?|drives?|accounts?|repos(?:itories)?))\b",
     re.IGNORECASE,
 )
@@ -315,19 +314,26 @@ def _build_payload(
 def _plan_action(intent: str, state: TicketState, resources: TargetResources) -> PendingAction:
     """The exact enterprise calls for a ticket: one per resource, or one for the intent."""
     endpoint = _ENDPOINT_MAP.get(intent)
-    targets = resources["known"] if intent in _RESOURCE_INTENTS else [""]
+    names = [*resources["known"], *resources["unknown"]]
+    targets = names if intent in _RESOURCE_INTENTS else [""]
     calls: list[EnterpriseCall] = [
         {"endpoint": endpoint, "payload": _build_payload(intent, state, resource)}
         for resource in targets if endpoint
     ]
     return {
         "intent": intent, "user_id": state.get("user_id") or "unknown",
-        "resources": resources["known"], "calls": calls,
+        "resources": names, "calls": calls,
     }
 
 
+def _auto_grantable(names: list[str]) -> bool:
+    """True when every requested system is on the low-risk allow-list."""
+    allowed = {name.lower() for name in get_settings().auto_grant_resources}
+    return bool(names) and all(name.lower() in allowed for name in names)
+
+
 def _confirmed_action(intent: str, state: TicketState) -> PendingAction | None:
-    """The stored action the owner confirmed, or None if it isn't this user's or this intent's."""
+    """The stored action the owner confirmed or an admin approved, or None if it isn't this user's or this intent's."""
     stored = state.get("pending_action")
     user_id = state.get("user_id")
     if (
@@ -414,8 +420,7 @@ async def action_node(state: TicketState) -> TicketState:
             "status": "escalated",
         }  # type: ignore[return-value]
 
-    # 3. Privileged-access gate — admin/production/"every system" access is
-    #     approved by its owner, never auto-provisioned.
+    # 3. Privileged-access gate — admin or "every system" access is handled by a person.
     privileged = _privileged_access_target(state)
     if privileged is not None:
         log.warning("action_node.privileged_access_escalate", ticket_id=state.get("ticket_id"), term=privileged)
@@ -429,16 +434,19 @@ async def action_node(state: TicketState) -> TicketState:
             "status": "escalated",
         }  # type: ignore[return-value]
 
-    confirmed = intent in _DESTRUCTIVE_INTENTS and bool(state.get("action_confirmed"))
+    confirmed = bool(
+        state.get("action_confirmed") if intent in _DESTRUCTIVE_INTENTS
+        else state.get("action_approved") if intent == "access_request" else False
+    )
     text = state.get("extracted_text") or state.get("raw_text") or ""
     resources: TargetResources = {"known": [], "unknown": []}
 
     if confirmed:
-        # Run exactly what the owner was shown. The text is not read again.
+        # Run exactly what the person who confirmed or approved it was shown. The text is not read again.
         stored = _confirmed_action(intent, state)
         if stored is None:
             log.error("action_node.confirmed_action_missing", ticket_id=state.get("ticket_id"), intent=intent)
-            return _escalate(state, "We couldn't match your confirmation to a stored action, so nothing was "
+            return _escalate(state, "We couldn't match the go-ahead to a stored action, so nothing was "
                                     "changed. A support agent will finish it.")
         plan = stored
         resources = {"known": stored["resources"], "unknown": []}
@@ -464,13 +472,30 @@ async def action_node(state: TicketState) -> TicketState:
     if not confirmed:
         if intent in _RESOURCE_INTENTS:
             resources = resolve_resources(text)
-            if resources["unknown"] or not resources["known"]:
+            # An admin can judge an unfamiliar name on an access request; nobody reviews
+            # a removal, so there every name must be known.
+            unclear = resources["unknown"] and intent != "access_request"
+            if unclear or not (resources["known"] or resources["unknown"]):
                 log.warning("action_node.unclear_resource", ticket_id=state.get("ticket_id"),
                             unknown=resources["unknown"])
                 named = f" We don't recognise “{_join_names(resources['unknown'])}”." if resources["unknown"] else ""
                 return _escalate(state, f"Which system do you mean?{named} Nothing was changed; "
                                         "a support agent will check the exact name with you.")
         plan = _plan_action(intent, state, resources)
+
+    # 3d. Access is default-deny: only systems on the low-risk allow-list are granted
+    #     without an administrator.
+    if intent == "access_request" and not confirmed and not _auto_grantable(plan["resources"]):
+        log.warning("action_node.awaiting_approval", ticket_id=state.get("ticket_id"), resources=plan["resources"])
+        return {
+            **state,
+            "pending_action": plan,
+            "status": "awaiting_approval",
+            "escalation_reason": (
+                f"Access to {_join_names(plan['resources'])} needs an administrator's approval. "
+                "Nothing has been granted yet."
+            ),
+        }
 
     # 4. Destructive gate — block until caller sends action_confirmed=True.
     if intent in _DESTRUCTIVE_INTENTS and not confirmed:
@@ -501,7 +526,7 @@ async def action_node(state: TicketState) -> TicketState:
     if intent == "leave_approval":
         done: str = _leave_reply(entities)
     elif intent == "access_request":
-        done = (f"Access to {_join_names(resources['known'])} has been processed. "
+        done = (f"Access to {_join_names(plan['resources'])} has been processed. "
                 "Sign out and back in if it doesn't appear.")
     elif intent == "access_revoke":
         done = f"Your access to {_join_names(resources['known'])} has been removed."

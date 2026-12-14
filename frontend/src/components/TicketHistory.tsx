@@ -30,7 +30,7 @@ const FILTERS: { key: HistoryFilter; label: string; statuses: string[] }[] = [
   { key: 'action', label: 'Needs action', statuses: ['awaiting_confirmation'] },
   { key: 'in_progress', label: 'In progress', statuses: ['pending', 'processing'] },
   { key: 'resolved', label: 'Resolved', statuses: ['resolved'] },
-  { key: 'escalated', label: 'With support', statuses: ['escalated'] },
+  { key: 'escalated', label: 'With support', statuses: ['escalated', 'awaiting_approval'] },
   { key: 'failed', label: 'Failed', statuses: ['failed'] },
 ]
 
@@ -154,6 +154,9 @@ function Outcome({ t, onDecide, deciding, onRetry }: {
       </div>
     )
   }
+  if (t.status === 'awaiting_approval') {
+    return <p className="text-sm text-amber-900">{t.escalation_reason ?? 'This request is waiting for an administrator’s approval.'}</p>
+  }
   if (t.status === 'escalated') {
     return (
       <div>
@@ -214,7 +217,7 @@ function TicketRow({ t, token, isOpen, onToggle, onDecide, deciding, onRetry }: 
     meta.needsAction ? 'border-rose-200 bg-rose-50'
     : meta.inProgress ? 'border-indigo-100 bg-indigo-50'
     : t.status === 'failed' ? 'border-red-100 bg-red-50'
-    : t.status === 'escalated' ? 'border-amber-100 bg-amber-50'
+    : ['escalated', 'awaiting_approval'].includes(t.status) ? 'border-amber-100 bg-amber-50'
     : 'border-emerald-100 bg-emerald-50/60'
 
   return (
