@@ -209,6 +209,21 @@ mypy .                # strict type-check (config in pyproject)
 CI (`.github/workflows/ci.yml`) runs `pytest` (ignoring `eval_rag.py`) and `ruff`;
 RAGAS runs only when a `GROQ_API_KEY` secret is present.
 
+### Manual check: live timeline after a dropped connection
+
+The frontend has no test runner, so check this by hand after changing
+`AgentTimeline.tsx`. The timeline may only show an outcome the server reported.
+
+1. Submit "I forgot my password". While it is processing, set the browser's network
+   tab to **Offline** for a few seconds, then back to **No throttling**.
+2. Expected: "Reconnecting…" and never "Resolved" until `GET /tickets/{id}` returns
+   `resolved`. The outcome then appears without a reload.
+3. Repeat with "Lock my account": the confirm prompt must appear after the reconnect.
+   Confirm it: the timeline goes back to "Processing" until the action has run.
+4. Repeat with "I need access to prod": it must end in "Waiting for approval".
+5. Stop the knowledge base from loading (or make a node raise): the ticket must end in
+   "Not completed", in red.
+
 ---
 
 ## 6. Environment variables

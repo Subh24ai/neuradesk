@@ -51,6 +51,12 @@ export function statusMeta(status: string): StatusMeta {
   return STATUS_META[status as TicketStatus] ?? UNKNOWN_STATUS
 }
 
+/** True once the agents have stopped working on a ticket. A status we don't know counts as unfinished. */
+export function isFinished(status: string | undefined): boolean {
+  const meta = STATUS_META[status as TicketStatus]
+  return meta !== undefined && !meta.inProgress
+}
+
 export const CATEGORY_LABEL: Record<string, string> = {
   password_reset: 'Password reset',
   access_request: 'Access request',

@@ -1,10 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
+import { isFinished } from '../lib/tickets'
 
 interface Props {
   ticketId: string
   text: string
   token: string
-  imageB64: string | null
   onReset: () => void
 }
 
@@ -28,6 +28,7 @@ type WsMessage = {
   status: string
   output?: Record<string, string>
   error?: string
+  code?: string
   ticket_status?: string
   escalation_reason?: string
   resolution?: string
@@ -71,6 +72,12 @@ const BASE_STEPS: { node: string }[] = [
 ]
 
 const MAX_RETRIES = 3
+const POLL_MS = 3000
+
+/** Refusals that trying again can't change. Any other error means: ask the server for the ticket. */
+const FATAL_CODES = ['WS_UNAUTHORIZED', 'WS_FORBIDDEN', 'TICKET_NOT_FOUND']
+
+const newSteps = (): Step[] => BASE_STEPS.map((s) => ({ ...s, ...NODE_META[s.node], isDone: false }))
 
 function CheckIcon() {
   return (
@@ -84,7 +91,7 @@ function StepIcon({ isDone, isActive, nodeKey, paused = false }: { isDone: boole
   const meta = NODE_META[nodeKey]
   if (paused) {
     return (
-      <div className="w-9 h-9 rounded-full bg-amber-400 flex items-center justify-center shadow-sm ring-4 ring-amber-100 flex-shrink-0" aria-label="Waiting for your confirmation">
+      <div className="w-9 h-9 rounded-full bg-amber-400 flex items-center justify-center shadow-sm ring-4 ring-amber-100 flex-shrink-0" aria-label="Waiting">
         <svg className="w-4 h-4 text-white" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
           <path d="M5.75 3a.75.75 0 00-.75.75v12.5c0 .414.336.75.75.75h1.5a.75.75 0 00.75-.75V3.75A.75.75 0 007.25 3h-1.5zM12.75 3a.75.75 0 00-.75.75v12.5c0 .414.336.75.75.75h1.5a.75.75 0 00.75-.75V3.75a.75.75 0 00-.75-.75h-1.5z" />
         </svg>
@@ -138,106 +145,117 @@ function CopyButton({ text }: { text: string }) {
   )
 }
 
-export default function AgentTimeline({ ticketId, text, token, imageB64, onReset }: Props) {
-  const [steps, setSteps] = useState<Step[]>(
-    BASE_STEPS.map((s) => ({ ...s, ...NODE_META[s.node], isDone: false }))
-  )
+export default function AgentTimeline({ ticketId, text, token, onReset }: Props) {
+  const [steps, setSteps] = useState<Step[]>(newSteps)
   const [escalationStep, setEscalationStep] = useState<Step | null>(null)
   const [isComplete, setIsComplete] = useState(false)
   const [wsError, setWsError] = useState<string | null>(null)
   const [isReconnecting, setIsReconnecting] = useState(false)
-  const retryRef = useRef(0)
-  const finalRef = useRef<FinalResult>({})
   const [finalSnapshot, setFinalSnapshot] = useState<FinalResult>({})
-  const resolvedRef = useRef(false)
   const startTimeRef = useRef(Date.now())
   const [elapsedSec, setElapsedSec] = useState<number | null>(null)
   const [liveElapsed, setLiveElapsed] = useState(0)
-  const wsRef = useRef<WebSocket | null>(null)
-  const [confirmStatus, setConfirmStatus] = useState<'idle' | 'pending' | 'confirmed' | 'cancelled'>('idle')
+  const [deciding, setDeciding] = useState(false)
+  // Bumped after a confirmation, to watch the same ticket again.
+  const [watch, setWatch] = useState(0)
 
-  const connect = useCallback(() => {
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-    const ws = new WebSocket(`${proto}//${window.location.host}/ws/${ticketId}`)
-    wsRef.current = ws
+  // Watch the ticket until the server says it is finished. The socket shows the steps;
+  // whenever it drops, GET /tickets/{id} decides, and nothing else ever sets the outcome.
+  useEffect(() => {
+    let over = false
+    let ws: WebSocket | null = null
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let retries = 0
 
-    ws.onopen = () => ws.send(JSON.stringify({ token, text, image_b64: imageB64 }))
+    function finish(result: FinalResult) {
+      if (over) return
+      over = true
+      setElapsedSec(Math.round((Date.now() - startTimeRef.current) / 100) / 10)
+      if (result.status !== 'failed') setSteps((prev) => prev.map((s) => ({ ...s, isDone: true })))
+      setFinalSnapshot((prev) => ({ ...prev, ...result }))
+      setIsReconnecting(false)
+      setIsComplete(true)
+      ws?.close(1000, 'complete')
+    }
 
-    ws.onmessage = (ev: MessageEvent<string>) => {
-      const msg = JSON.parse(ev.data) as WsMessage
-      if (msg.status === 'error') {
-        setWsError(msg.error ?? 'Agent error — check backend logs')
-        setIsComplete(true)
-        return
+    function fail(message: string) {
+      over = true
+      setIsReconnecting(false)
+      setWsError(message)
+      ws?.close()
+    }
+
+    /** Ask the server how the ticket stands; if it isn't finished, keep watching. */
+    async function checkServer() {
+      try {
+        const r = await fetch(`/tickets/${ticketId}`, { headers: { Authorization: `Bearer ${token}` } })
+        if (over) return
+        if (r.status === 401 || r.status === 404) { fail('We couldn’t open this ticket. Look for it in My Tickets.'); return }
+        if (r.ok) {
+          const data = await r.json() as FinalResult
+          if (over) return
+          if (isFinished(data.status)) {
+            finish({
+              status: data.status,
+              resolution: data.resolution ?? undefined,
+              escalation_reason: data.escalation_reason ?? undefined,
+              trace_url: data.trace_url ?? undefined,
+            })
+            return
+          }
+        }
+      } catch { /* offline: try again below */ }
+      if (over) return
+      if (retries < MAX_RETRIES) { retries += 1; connect() }
+      else timer = setTimeout(checkServer, POLL_MS)
+    }
+
+    function connect() {
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
+      ws = new WebSocket(`${proto}//${window.location.host}/ws/${ticketId}`)
+      ws.onopen = () => ws?.send(JSON.stringify({ token }))
+
+      ws.onmessage = (ev: MessageEvent<string>) => {
+        if (over) return
+        const msg = JSON.parse(ev.data) as WsMessage
+        if (msg.error) {
+          if (FATAL_CODES.includes(msg.code ?? '')) fail(msg.error)
+          else ws?.close() // onclose asks the server
+          return
+        }
+        retries = 0
+        setIsReconnecting(false)
+        if (msg.node === 'graph' && msg.status === 'complete') {
+          if (isFinished(msg.ticket_status)) {
+            finish({
+              status: msg.ticket_status,
+              resolution: msg.resolution ?? undefined,
+              escalation_reason: msg.escalation_reason ?? undefined,
+              trace_url: msg.trace_url ?? undefined,
+            })
+          } else ws?.close()
+          return
+        }
+        const out = msg.output ?? {}
+        if (out.assignee_group) setFinalSnapshot((prev) => ({ ...prev, assignee_group: out.assignee_group }))
+        if (msg.node === 'escalation_node') {
+          setEscalationStep({ node: 'escalation_node', ...NODE_META.escalation_node, isDone: true })
+        } else {
+          const outcome = msg.node === 'action_node' ? actionOutcome(out.action_taken) : null
+          setSteps((prev) => prev.map((s) => s.node === msg.node ? { ...s, ...outcome, isDone: true } : s))
+        }
       }
-      if (msg.node === 'graph' && msg.status === 'complete') {
-        resolvedRef.current = true
-        setElapsedSec(Math.round((Date.now() - startTimeRef.current) / 100) / 10)
-        setFinalSnapshot({
-          ...finalRef.current,
-          ...(msg.ticket_status ? { status: msg.ticket_status } : {}),
-          ...(msg.escalation_reason ? { escalation_reason: msg.escalation_reason } : {}),
-          ...(msg.resolution ? { resolution: msg.resolution } : {}),
-          ...(msg.trace_url ? { trace_url: msg.trace_url } : {}),
-        })
-        setIsComplete(true)
-        ws.close(1000, 'complete')
-        return
-      }
-      const out = msg.output ?? {}
-      if (out.resolution) finalRef.current.resolution = out.resolution
-      if (out.status) finalRef.current.status = out.status
-      if (out.escalation_reason) finalRef.current.escalation_reason = out.escalation_reason
-      if (out.assignee_group) finalRef.current.assignee_group = out.assignee_group
-      if (out.trace_url) finalRef.current.trace_url = out.trace_url
-      if (msg.node === 'escalation_node') {
-        setEscalationStep({ node: 'escalation_node', ...NODE_META.escalation_node, isDone: true })
-      } else {
-        const outcome = msg.node === 'action_node' ? actionOutcome(out.action_taken) : null
-        setSteps((prev) => prev.map((s) => s.node === msg.node ? { ...s, ...outcome, isDone: true } : s))
+
+      ws.onclose = () => {
+        if (over) return
+        setIsReconnecting(true)
+        timer = setTimeout(checkServer, 1000 * Math.pow(2, retries)) // 1s → 2s → 4s → 8s
       }
     }
 
-    ws.onerror = () => { if (resolvedRef.current) return }
-
-    ws.onclose = (ev) => {
-      if (resolvedRef.current) return
-      if (ev.code === 1000 || ev.code === 1008) { setWsError('Connection closed unexpectedly.'); return }
-      if (retryRef.current >= MAX_RETRIES) {
-        setWsError('Connection lost — your ticket is still processing. Check back in ticket history.')
-        return
-      }
-      const delay = 1000 * Math.pow(2, retryRef.current)  // 1s → 2s → 4s
-      retryRef.current += 1
-      setIsReconnecting(true)
-      setTimeout(() => {
-        fetch(`/tickets/${ticketId}`, { headers: { Authorization: `Bearer ${token}` } })
-          .then((r) => (r.ok ? r.json() : null))
-          .then((data: FinalResult & { status?: string } | null) => {
-            // If the ticket already finished while we were disconnected, surface it immediately.
-            const done = data?.status && !['pending', 'triaging', 'retrieving', 'acting'].includes(data.status)
-            if (done && data) {
-              setFinalSnapshot({
-                resolution: data.resolution,
-                status: data.status,
-                escalation_reason: data.escalation_reason,
-                assignee_group: data.assignee_group,
-                trace_url: data.trace_url,
-              })
-              resolvedRef.current = true
-              setIsComplete(true)
-              setIsReconnecting(false)
-              return
-            }
-            setIsReconnecting(false)
-            connect()
-          })
-          .catch(() => { setIsReconnecting(false); connect() })
-      }, delay)
-    }
-  }, [ticketId, text, token, imageB64])
-
-  useEffect(() => { connect(); return () => { wsRef.current?.close() } }, [connect])
+    connect()
+    return () => { over = true; clearTimeout(timer); ws?.close() }
+  }, [ticketId, token, watch])
 
   useEffect(() => {
     if (isComplete) return
@@ -247,56 +265,51 @@ export default function AgentTimeline({ ticketId, text, token, imageB64, onReset
     return () => clearInterval(timer)
   }, [isComplete])
 
-  const handleConfirm = async () => {
-    setConfirmStatus('pending')
+  const decide = async (decision: 'confirm-action' | 'cancel') => {
+    setDeciding(true)
     try {
-      const res = await fetch(`/tickets/${ticketId}/confirm-action`, {
+      const res = await fetch(`/tickets/${ticketId}/${decision}`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${token}` },
       })
-      if (!res.ok) { setConfirmStatus('idle'); return }
-      // The server only queued the action: wait until it says how it ended.
-      for (;;) {
-        await new Promise((r) => setTimeout(r, 1000))
-        const r = await fetch(`/tickets/${ticketId}`, { headers: { Authorization: `Bearer ${token}` } }).catch(() => null)
-        if (!r?.ok) continue
-        const data = await r.json() as FinalResult
-        if (data.status === 'pending' || data.status === 'processing') continue
-        setFinalSnapshot((prev) => ({ ...prev, status: data.status, resolution: data.resolution, escalation_reason: data.escalation_reason }))
-        setConfirmStatus('confirmed')
-        return
+      // 409: already decided in another tab. Either way the server's status is what counts.
+      if (res.ok || res.status === 409) {
+        setSteps(newSteps())
+        setEscalationStep(null)
+        setFinalSnapshot({})
+        startTimeRef.current = Date.now()
+        setIsComplete(false)
+        setWatch((n) => n + 1)
       }
-    } catch {
-      setConfirmStatus('idle')
-    }
-  }
-
-  const handleCancel = async () => {
-    setConfirmStatus('pending')
-    try {
-      const res = await fetch(`/tickets/${ticketId}/cancel`, {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${token}` },
-      })
-      if (res.ok) {
-        const data = await res.json().catch(() => ({}))
-        setFinalSnapshot((prev) => ({ ...prev, status: 'cancelled', escalation_reason: undefined, resolution: data.resolution ?? 'You cancelled this request. Nothing was changed.' }))
-        setConfirmStatus('cancelled')
-      } else {
-        setConfirmStatus('idle')
-      }
-    } catch {
-      setConfirmStatus('idle')
-    }
+    } catch { /* offline: the buttons stay available */ }
+    setDeciding(false)
   }
 
   const allSteps = [...steps, ...(escalationStep ? [escalationStep] : [])]
   const doneCount = allSteps.filter((s) => s.isDone).length
   const inProgressIdx = isComplete ? -1 : doneCount
-  const isAwaiting = finalSnapshot.status === 'awaiting_confirmation' && (confirmStatus === 'idle' || confirmStatus === 'pending')
-  const isCancelled = finalSnapshot.status === 'cancelled' || confirmStatus === 'cancelled'
-  const isEscalated = !isCancelled && (finalSnapshot.status === 'escalated'
-    || (!isAwaiting && Boolean(finalSnapshot.escalation_reason) && finalSnapshot.status !== 'resolved'))
+  const status = isComplete ? finalSnapshot.status : undefined
+  const isResolved = status === 'resolved'
+  const isAwaiting = status === 'awaiting_confirmation'
+  const isApproval = status === 'awaiting_approval'
+  const isFailed = status === 'failed'
+  const isCancelled = status === 'cancelled'
+  const title = isAwaiting ? 'Confirmation required' : isApproval ? 'Waiting for approval'
+    : isCancelled ? 'Request cancelled' : isFailed ? 'Not completed'
+    : isResolved ? 'Resolved automatically' : 'With the support team'
+  const subtitle = isAwaiting ? 'Please confirm before the action is executed'
+    : isApproval ? 'An administrator has to approve this request'
+    : isCancelled ? 'Nothing was changed'
+    : isResolved ? `Completed${elapsedSec != null ? ` in ${elapsedSec}s` : ''}`
+    : 'A support agent will follow up'
+  // Green only for a ticket the server calls resolved.
+  const tone = isResolved
+    ? { header: 'from-emerald-500 to-teal-500', bar: 'bg-emerald-400', card: 'border-emerald-200', band: 'bg-emerald-50 border-emerald-100', icon: 'bg-emerald-100', title: 'text-emerald-900', sub: 'text-emerald-600' }
+    : isCancelled
+    ? { header: 'from-slate-500 to-slate-600', bar: 'bg-slate-300', card: 'border-slate-200', band: 'bg-slate-50 border-slate-100', icon: 'bg-slate-200', title: 'text-slate-800', sub: 'text-slate-500' }
+    : isFailed
+    ? { header: 'from-red-500 to-rose-600', bar: 'bg-red-400', card: 'border-red-200', band: 'bg-red-50 border-red-100', icon: 'bg-red-100', title: 'text-red-900', sub: 'text-red-600' }
+    : { header: 'from-amber-500 to-orange-500', bar: 'bg-amber-400', card: 'border-amber-200', band: 'bg-amber-50 border-amber-100', icon: 'bg-amber-100', title: 'text-amber-900', sub: 'text-amber-600' }
   const showHint = !escalationStep && !isComplete
   const displaySteps = [
     ...allSteps.map((s, i) => ({ ...s, isHint: false, displayIdx: i })),
@@ -309,19 +322,11 @@ export default function AgentTimeline({ ticketId, text, token, imageB64, onReset
       {/* ── Processing card ── */}
       <div className="bg-white rounded-2xl shadow-sm border border-slate-200 overflow-hidden">
         {/* Gradient header */}
-        <div className={`px-6 py-5 transition-all duration-700 ${
-          isComplete && isCancelled
-            ? 'bg-gradient-to-r from-slate-500 to-slate-600'
-            : isComplete && (isAwaiting || isEscalated)
-            ? 'bg-gradient-to-r from-amber-500 to-orange-500'
-            : isComplete
-            ? 'bg-gradient-to-r from-emerald-500 to-teal-500'
-            : 'bg-gradient-to-r from-indigo-600 via-indigo-500 to-violet-600'
-        }`}>
+        <div className={`px-6 py-5 bg-gradient-to-r transition-all duration-700 ${isComplete ? tone.header : 'from-indigo-600 via-indigo-500 to-violet-600'}`}>
           <div className="flex items-start justify-between gap-4">
             <div className="flex-1 min-w-0">
               <p className="text-white/70 text-[11px] font-semibold uppercase tracking-widest mb-1.5">
-                {isComplete ? (isAwaiting ? 'Confirmation Required' : isCancelled ? 'Cancelled' : isEscalated ? 'Escalated' : 'Resolved') : 'Processing'}
+                {isComplete ? title : 'Processing'}
               </p>
               <p className="text-white font-semibold text-sm leading-snug line-clamp-2">{text}</p>
             </div>
@@ -338,7 +343,7 @@ export default function AgentTimeline({ ticketId, text, token, imageB64, onReset
                   Reconnecting…
                 </span>
               )}
-              {isComplete && !wsError && (
+              {isComplete && !wsError && isResolved && (
                 <span className="inline-flex items-center gap-1.5 bg-white/20 backdrop-blur-sm text-white text-xs font-semibold px-2.5 py-1 rounded-full">
                   <svg className="w-3 h-3" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
                     <path fillRule="evenodd" d="M16.707 5.293a1 1 0 00-1.414 0L8 12.586 4.707 9.293a1 1 0 00-1.414 1.414l4 4a1 1 0 001.414 0l8-8a1 1 0 000-1.414z" clipRule="evenodd" />
@@ -366,7 +371,7 @@ export default function AgentTimeline({ ticketId, text, token, imageB64, onReset
                         </svg>
                       </div>
                     ) : (
-                      <StepIcon isDone={step.isDone} isActive={isActive} nodeKey={step.node} paused={isAwaiting && step.node === 'action_node'} />
+                      <StepIcon isDone={step.isDone} isActive={isActive} nodeKey={step.node} paused={(isAwaiting || isApproval) && step.node === 'action_node'} />
                     )}
                     {!isLast && (
                       <div
@@ -381,14 +386,14 @@ export default function AgentTimeline({ ticketId, text, token, imageB64, onReset
                     <p className={`text-sm font-semibold transition-colors duration-300 ${
                       step.isHint ? 'text-slate-300' : step.isDone ? 'text-slate-900' : isActive ? 'text-indigo-700' : 'text-slate-400'
                     }`}>
-                      {isAwaiting && step.node === 'action_node' ? 'Waiting for your confirmation' : step.label}
+                      {step.node !== 'action_node' ? step.label : isAwaiting ? 'Waiting for your confirmation' : isApproval ? 'Waiting for an administrator' : step.label}
                       {isActive && <span className="ml-1 text-indigo-400 animate-pulse" aria-hidden="true">…</span>}
                     </p>
                     <p className={`text-xs mt-0.5 transition-colors duration-300 ${
                       step.isHint ? 'text-slate-200 italic' : step.isDone ? 'text-slate-400' : isActive ? 'text-indigo-400' : 'text-slate-300'
                     }`}>
                       {step.isHint ? 'Automatic fallback if needed'
-                        : isAwaiting && step.node === 'action_node' ? 'Nothing has been changed yet'
+                        : (isAwaiting || isApproval) && step.node === 'action_node' ? 'Nothing has been changed yet'
                         : step.sublabel}
                     </p>
                     {!isLast && <div className="mt-3" />}
@@ -402,7 +407,7 @@ export default function AgentTimeline({ ticketId, text, token, imageB64, onReset
         {/* Progress bar */}
         <div className="h-1 bg-slate-100" role="progressbar" aria-valuenow={progressPct} aria-valuemin={0} aria-valuemax={100}>
           <div
-            className={`h-full transition-all duration-700 ease-out ${(isEscalated || isAwaiting) && isComplete ? 'bg-amber-400' : isComplete ? 'bg-emerald-400' : 'bg-indigo-500'}`}
+            className={`h-full transition-all duration-700 ease-out ${isComplete ? tone.bar : 'bg-indigo-500'}`}
             style={{ width: `${progressPct}%` }}
           />
         </div>
@@ -411,16 +416,16 @@ export default function AgentTimeline({ ticketId, text, token, imageB64, onReset
       {/* ── Result card ── */}
       {isComplete && !wsError && (
         <div
-          className={`bg-white rounded-2xl shadow-sm overflow-hidden border fade-in ${isAwaiting || isEscalated ? 'border-amber-200' : 'border-emerald-200'}`}
+          className={`bg-white rounded-2xl shadow-sm overflow-hidden border fade-in ${tone.card}`}
           role="status"
           aria-live="polite"
         >
           {/* Coloured top band */}
-          <div className={`px-6 py-4 border-b ${isAwaiting || isEscalated ? 'bg-amber-50 border-amber-100' : 'bg-emerald-50 border-emerald-100'}`}>
+          <div className={`px-6 py-4 border-b ${tone.band}`}>
             <div className="flex items-center gap-3">
-              <div className={`w-9 h-9 rounded-full flex items-center justify-center flex-shrink-0 ${isAwaiting || isEscalated ? 'bg-amber-100' : 'bg-emerald-100'}`}>
-                {isAwaiting || isEscalated ? (
-                  <svg className="w-4 h-4 text-amber-600" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+              <div className={`w-9 h-9 rounded-full flex items-center justify-center flex-shrink-0 ${tone.icon}`}>
+                {!isResolved ? (
+                  <svg className={`w-4 h-4 ${tone.sub}`} viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
                     <path fillRule="evenodd" d="M8.485 2.495c.673-1.167 2.357-1.167 3.03 0l6.28 10.875c.673 1.167-.17 2.625-1.516 2.625H3.72c-1.347 0-2.189-1.458-1.515-2.625L8.485 2.495zM10 5a.75.75 0 01.75.75v3.5a.75.75 0 01-1.5 0v-3.5A.75.75 0 0110 5zm0 9a1 1 0 100-2 1 1 0 000 2z" clipRule="evenodd" />
                   </svg>
                 ) : (
@@ -430,11 +435,11 @@ export default function AgentTimeline({ ticketId, text, token, imageB64, onReset
                 )}
               </div>
               <div>
-                <h3 className={`font-semibold text-sm ${isAwaiting || isEscalated ? 'text-amber-900' : 'text-emerald-900'}`}>
-                  {isAwaiting ? 'Confirmation Required' : isCancelled ? 'Request cancelled' : isEscalated ? 'Escalated to Human Queue' : 'Resolved automatically'}
+                <h3 className={`font-semibold text-sm ${tone.title}`}>
+                  {title}
                 </h3>
-                <p className={`text-xs mt-0.5 ${isAwaiting || isEscalated ? 'text-amber-600' : 'text-emerald-600'}`}>
-                  {isAwaiting ? 'Please confirm before the action is executed' : isCancelled ? 'Nothing was changed' : isEscalated ? 'A support agent will follow up shortly' : `Completed${elapsedSec != null ? ` in ${elapsedSec}s` : ''}`}
+                <p className={`text-xs mt-0.5 ${tone.sub}`}>
+                  {subtitle}
                 </p>
               </div>
             </div>
@@ -452,22 +457,22 @@ export default function AgentTimeline({ ticketId, text, token, imageB64, onReset
                 </div>
                 <div className="flex gap-3 pt-1">
                   <button
-                    onClick={handleConfirm}
-                    disabled={confirmStatus === 'pending'}
+                    onClick={() => decide('confirm-action')}
+                    disabled={deciding}
                     className="flex-1 bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white text-sm font-semibold py-2 px-4 rounded-lg transition-colors"
                   >
-                    {confirmStatus === 'pending' ? 'Processing…' : 'Confirm and proceed'}
+                    {deciding ? 'Processing…' : 'Confirm and proceed'}
                   </button>
                   <button
-                    onClick={handleCancel}
-                    disabled={confirmStatus === 'pending'}
+                    onClick={() => decide('cancel')}
+                    disabled={deciding}
                     className="flex-1 bg-white hover:bg-slate-50 disabled:opacity-50 text-slate-700 text-sm font-semibold py-2 px-4 rounded-lg border border-slate-200 transition-colors"
                   >
                     Cancel
                   </button>
                 </div>
               </>
-            ) : isEscalated ? (
+            ) : !isResolved && !isCancelled ? (
               <>
                 {finalSnapshot.escalation_reason && (
                   <p className="text-sm text-slate-600 leading-relaxed">{finalSnapshot.escalation_reason}</p>
@@ -520,13 +525,13 @@ export default function AgentTimeline({ ticketId, text, token, imageB64, onReset
                   <path fillRule="evenodd" d="M18 10a8 8 0 11-16 0 8 8 0 0116 0zm-8-5a.75.75 0 01.75.75v4.5a.75.75 0 01-1.5 0v-4.5A.75.75 0 0110 5zm0 10a1 1 0 100-2 1 1 0 000 2z" clipRule="evenodd" />
                 </svg>
               </div>
-              <h3 className="font-semibold text-sm text-red-900">Connection Error</h3>
+              <h3 className="font-semibold text-sm text-red-900">Can’t show this ticket</h3>
             </div>
           </div>
           <div className="px-6 py-4">
             <p className="text-sm text-red-600 mb-4">{wsError}</p>
             <button onClick={onReset} className="text-sm text-indigo-600 font-semibold hover:text-indigo-800 transition-colors">
-              ← Try again
+              ← Back
             </button>
           </div>
         </div>
