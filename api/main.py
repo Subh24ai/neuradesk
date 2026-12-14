@@ -7,6 +7,7 @@ import uuid
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager, nullcontext, suppress
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 import structlog
@@ -37,7 +38,6 @@ from api.admin import _publish_sse, admin_router
 from api.auth import _decode_token, auth_router, get_current_user
 from api.email import send_ticket_notification
 from api.models import (
-    Base,
     CommentListResponse,
     CommentResponse,
     OrganizationModel,
@@ -56,6 +56,7 @@ from api.models import (
 )
 from api.org import org_router
 from core.config import get_settings
+from core.db_schema import assert_schema_at_head
 from core.dspy_config import configure_dspy
 from core.ratelimit import make_limiter
 from storage.gcs import upload_image_b64
@@ -83,6 +84,9 @@ _STREAM_FIELDS = frozenset(
     ("category", "confidence", "resolution", "status", "escalation_reason", "action_taken",
      "assignee_group", "trace_url")
 )
+
+# The app never creates tables; startup checks the database against these scripts.
+_ALEMBIC_DIR: Path = Path(__file__).resolve().parent.parent / "alembic"
 
 # Maximum seconds the LangGraph execution may run before the WebSocket is aborted.
 _GRAPH_EXECUTION_TIMEOUT: int = _cfg.graph_execution_timeout
@@ -165,7 +169,6 @@ async def _faiss_reload_loop() -> None:
     __init__ already loaded from disk does not immediately trigger a redundant
     reload on the first poll.
     """
-    from pathlib import Path
     sentinel_path = Path(os.environ.get("FAISS_RELOAD_SENTINEL", "faiss_reload.sentinel"))
     last_ts: float = 0.0
     while True:
@@ -224,11 +227,11 @@ async def _pending_ticket_worker() -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
-    """Startup: create DB tables, configure DSPy, init checkpointer, start recovery loop.
+    """Startup: check the schema is at Alembic head, configure DSPy, init checkpointer, start recovery loop.
     Shutdown: cancel recovery loop, release checkpointer connection.
     """
     global langgraph_graph
-    Base.metadata.create_all(bind=engine)
+    assert_schema_at_head(engine, _ALEMBIC_DIR)
     configure_dspy()
 
     checkpointer_cm = get_checkpointer()

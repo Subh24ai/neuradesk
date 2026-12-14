@@ -243,19 +243,18 @@ python -m scripts.migrate_db
 ```
 
 It handles all three cases (see `scripts/migrate_db.py`): an **empty** database
-gets the full schema created from the models and is stamped at head; an
-**Alembic-versioned** database is upgraded (`alembic upgrade head`); an
-**unversioned** database that the app already created is stamped if it matches
-the models, or the script stops and lists missing columns instead of guessing.
+is built by the migrations; an **Alembic-versioned** database is upgraded
+(`alembic upgrade head`); an **unversioned** database that an older version of the
+app created is stamped if it matches the models, or the script stops and lists
+missing columns instead of guessing. On Postgres it holds an advisory lock, so
+several instances starting together migrate one after the other.
 
-> Why not plain `alembic upgrade head`? The first revision in the chain only adds
-> indexes (it was generated against tables `create_all` had already built), so
-> Alembic alone cannot build a schema from an empty database.
+Plain `alembic upgrade head` also builds an empty SQLite or Postgres database.
+`DATABASE_URL` may contain URL-encoded characters such as `%40`.
 
-App startup still runs `Base.metadata.create_all`, which adds missing *tables*
-but never missing *columns* — so skipping the migrate step after pulling new
-code can leave the app failing with errors like `column users.otp_attempts does
-not exist`. Lower-level Alembic commands (they read `DATABASE_URL` from the env):
+The app never creates tables. At startup it compares the database with the newest
+migration and refuses to start if they differ, naming the command above.
+Lower-level Alembic commands (they read `DATABASE_URL` from the env):
 
 ```bash
 alembic current               # revision the database is at
@@ -267,7 +266,14 @@ alembic downgrade -1          # roll back one
 
 **Writing a migration:** set `down_revision` to the current `alembic heads`
 output so the chain stays linear (single head). Models live in `api/models.py`;
-keep the ORM model and the migration in sync.
+keep the ORM model and the migration in sync. `tests/test_migrations.py` fails when
+they differ. To run those tests on Postgres too (CI always does), use a throwaway
+database, because they drop every table in it:
+
+```bash
+docker run -d --rm --name nd-test-pg -e POSTGRES_PASSWORD='p%w@x' -e POSTGRES_DB=nd -p 55432:5432 postgres:16-alpine
+TEST_POSTGRES_URL='postgresql://postgres:p%25w%40x@localhost:55432/nd' pytest tests/test_migrations.py
+```
 
 ---
 
@@ -350,6 +356,17 @@ controls the source upload.
 docker build -f infra/Dockerfile -t neuradesk .
 docker run -p 8000:8000 --env-file .env neuradesk
 ```
+
+**Migrations run before the app serves traffic.** The image entrypoint
+(`infra/docker-entrypoint.sh`) runs `python -m scripts.migrate_db` and starts the
+server only if it succeeds, so a failed migration fails the new revision and
+traffic stays on the old one. docker-compose uses a one-shot `migrate` service that
+the backend waits for. If a separate release job migrates instead, set
+`MIGRATE_ON_START=false` on the app: it still refuses to start on an outdated schema.
+
+On Cloud Run the same image works without extra flags. Keep migrations additive (add a column
+first, remove the old one a release later), because old and new revisions overlap
+during a rollout.
 
 Before shipping an image, confirm no secret is in it:
 

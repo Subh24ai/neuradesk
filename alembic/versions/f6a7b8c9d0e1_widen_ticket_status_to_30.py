@@ -19,19 +19,25 @@ depends_on: str | Sequence[str] | None = None
 
 def upgrade() -> None:
     """Widen tickets.status to accommodate 'awaiting_confirmation' (21 chars)."""
-    op.alter_column(
-        'tickets', 'status',
-        existing_type=sa.String(length=20),
-        type_=sa.String(length=30),
-        existing_nullable=False,
-    )
+    # batch mode: SQLite has no ALTER COLUMN TYPE (it rebuilds the table);
+    # on Postgres this is a plain ALTER COLUMN.
+    with op.batch_alter_table('tickets') as batch:
+        batch.alter_column(
+            'status',
+            existing_type=sa.String(length=20),
+            type_=sa.String(length=30),
+            existing_nullable=False,
+        )
 
 
 def downgrade() -> None:
     """Narrow tickets.status back to 20 chars."""
-    op.alter_column(
-        'tickets', 'status',
-        existing_type=sa.String(length=30),
-        type_=sa.String(length=20),
-        existing_nullable=False,
-    )
+    # batch mode: SQLite has no ALTER COLUMN TYPE (it rebuilds the table);
+    # on Postgres this is a plain ALTER COLUMN.
+    with op.batch_alter_table('tickets') as batch:
+        batch.alter_column(
+            'status',
+            existing_type=sa.String(length=30),
+            type_=sa.String(length=20),
+            existing_nullable=False,
+        )

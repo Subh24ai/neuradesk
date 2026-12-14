@@ -62,9 +62,11 @@ from api.auth import hash_password  # noqa: E402
 from api.main import app  # noqa: E402
 from api.models import Base, OrganizationModel, UserModel, get_db  # noqa: E402
 from api.models import engine as _app_engine  # noqa: E402
+from scripts.migrate_db import migrate  # noqa: E402
 
-# Tables for the module-level engine (used outside request-scoped DI).
-Base.metadata.create_all(bind=_app_engine)
+# Schema for the module-level engine (used outside request-scoped DI and by the
+# startup check) comes from the migrations, as in production.
+assert migrate(_app_engine) == 0
 
 # ── Database fixtures ─────────────────────────────────────────────────────────
 
