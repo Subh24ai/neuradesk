@@ -11,6 +11,7 @@ from typing import Any
 import httpx
 import structlog
 
+from agents import executions
 from agents.state import EnterpriseCall, PendingAction, TicketState
 from agents.targets import TargetResources, resolve_resources, resolve_user
 from core.config import get_settings
@@ -87,17 +88,47 @@ _RETRY_DELAYS: list[float] = _cfg.action_retry_delays
 _CONFIDENCE_THRESHOLD: float = _cfg.escalation_confidence_threshold
 
 
+# Statuses that can succeed when asked again. Everything else is a final answer.
+_TRANSIENT_STATUSES: frozenset[int] = frozenset({408, 425, 429, 500, 502, 503, 504})
+
+
+class ActionRejectedError(Exception):
+    """The enterprise API answered, but did not confirm that the action was done."""
+
+
+async def _execute(call: EnterpriseCall, ticket_id: str, base_url: str) -> dict[str, Any]:
+    """Run one enterprise call at most once per key, recording its outcome."""
+    key = call["idempotency_key"]
+    stored = await asyncio.to_thread(executions.begin, key, ticket_id, call["endpoint"])
+    if stored is not None:
+        log.info("action_node.already_done", ticket_id=ticket_id, endpoint=call["endpoint"])
+        return stored
+    try:
+        response = await _post_enterprise(call["endpoint"], call["payload"], base_url, key)
+        if not isinstance(response, dict) or response.get("success") is not True:
+            raise ActionRejectedError(f"{call['endpoint']} did not report success")
+    except Exception:
+        await asyncio.to_thread(executions.finish, key, None)
+        raise
+    await asyncio.to_thread(executions.finish, key, response)
+    return response
+
+
 @traceable(name="_post_enterprise", run_type="tool", metadata={"layer": "enterprise_api"})
 async def _post_enterprise(
     endpoint: str,
     payload: dict[str, Any],
     base_url: str,
+    idempotency_key: str,
 ) -> dict[str, Any]:
     """POST payload to the enterprise API with exponential-backoff retry.
 
-    Makes up to 4 attempts (1 initial + 3 retries) on transient
-    network/timeout errors.
-    4xx client errors are not retried.
+    Makes up to 4 attempts (1 initial + 3 retries), on network errors and the statuses
+    in _TRANSIENT_STATUSES only. Every attempt carries the same idempotency key, so an
+    attempt whose answer was lost isn't carried out twice.
+
+    Raises:
+        httpx.HTTPError: A permanent error, or a transient one after the last attempt.
 
     The shared secret is read here, not passed in: arguments of a traced function
     are recorded in the trace.
@@ -112,16 +143,16 @@ async def _post_enterprise(
                 resp = await client.post(
                     f"{base_url}{endpoint}",
                     json=payload,
-                    headers={"Authorization": f"Bearer {secret}"},
+                    headers={"Authorization": f"Bearer {secret}", "Idempotency-Key": idempotency_key},
                 )
                 resp.raise_for_status()
                 return resp.json()
         except httpx.HTTPStatusError as exc:
-            if exc.response.status_code < 500:
-                raise  # 4xx — no retry
+            if exc.response.status_code not in _TRANSIENT_STATUSES:
+                raise
             last_exc = exc
             log.warning("action_node.retry", attempt=attempt, status=exc.response.status_code, endpoint=endpoint)
-        except (httpx.TimeoutException, httpx.ConnectError) as exc:
+        except httpx.TransportError as exc:  # timeouts, refused or dropped connections
             last_exc = exc
             log.warning("action_node.retry", attempt=attempt, error=str(exc), endpoint=endpoint)
     raise last_exc  # type: ignore[misc]
@@ -171,7 +202,7 @@ def _leave_gate(state: TicketState, entities: dict[str, str]) -> TicketState | N
             "escalated": True,
             "escalation_reason": (
                 "We need the exact dates to record leave (for example 22 to 24 December). "
-                "A support agent will follow up, or send a new request with the dates."
+                "A support agent will ask you for them."
             ),
             "status": "escalated",
         }
@@ -212,7 +243,7 @@ def _leave_reply(entities: dict[str, str]) -> str:
     plural = "day" if days == 1 else "days"
     return (
         f"Your {kind} leave {when} ({days} working {plural}) has been recorded. "
-        "If the dates are wrong, send a new request with the correct dates and let your manager know."
+        "If the dates are wrong, tell your manager so they can be corrected."
     )
 
 
@@ -317,7 +348,10 @@ def _plan_action(intent: str, state: TicketState, resources: TargetResources) ->
     names = [*resources["known"], *resources["unknown"]]
     targets = names if intent in _RESOURCE_INTENTS else [""]
     calls: list[EnterpriseCall] = [
-        {"endpoint": endpoint, "payload": _build_payload(intent, state, resource)}
+        {
+            "endpoint": endpoint, "payload": _build_payload(intent, state, resource),
+            "idempotency_key": executions.action_key(state["ticket_id"], intent, resource),
+        }
         for resource in targets if endpoint
     ]
     return {
@@ -540,9 +574,11 @@ async def action_node(state: TicketState) -> TicketState:
     resolution: str = f"{done} {guidance}".strip()
 
     # 6. Call the enterprise API for the mapped intent.
+    results: list[dict[str, Any]] = []
     try:
         base_url = state.get("org_api_url") or os.getenv("ENTERPRISE_API_BASE_URL", "http://localhost:8001")
-        results = [await _post_enterprise(c["endpoint"], c["payload"], base_url) for c in plan["calls"]]
+        for call in plan["calls"]:
+            results.append(await _execute(call, state["ticket_id"], base_url))
         action_result: dict[str, Any] = results[0] if len(results) == 1 else {"results": results}
 
         updates: dict = {
@@ -563,8 +599,15 @@ async def action_node(state: TicketState) -> TicketState:
 
     except Exception as exc:
         log.exception("action_node.error", ticket_id=state.get("ticket_id"))
+        done_names = plan["resources"][:len(results)]
         return {
             **state,
             "status": "escalated",
             "error": str(exc),
-        }  # type: ignore[return-value]
+            "escalation_reason": (
+                ("The system turned this request down" if isinstance(exc, ActionRejectedError)
+                 else "We couldn't complete this automatically because a system didn't respond")
+                + (f" after {_join_names(done_names)} was done" if done_names else "")
+                + ", so a support agent will finish it. You don't need to do anything."
+            ),
+        }

@@ -21,6 +21,7 @@ class EnterpriseCall(TypedDict):
 
     endpoint: str
     payload: dict[str, Any]
+    idempotency_key: str   # ticket id + action; the same on every try
 
 
 class PendingAction(TypedDict):

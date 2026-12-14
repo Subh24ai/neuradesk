@@ -92,8 +92,8 @@ const ADMIN_STATUS_LABEL: Record<string, string> = {
 }
 
 /** Statuses an admin has to act on. */
-const REVIEW_STATUSES = ['escalated', 'awaiting_approval']
-const reviewCount = (s: Stats) => s.escalated + s.awaiting_approval
+const REVIEW_STATUSES = ['escalated', 'awaiting_approval', 'failed']
+const reviewCount = (s: Stats) => s.escalated + s.awaiting_approval + s.failed
 
 function adminStatusLabel(status: string): string {
   return ADMIN_STATUS_LABEL[status] ?? statusMeta(status).label

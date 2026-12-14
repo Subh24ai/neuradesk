@@ -61,7 +61,13 @@ dspy.configure(lm=_OfflineLM())  # configure_dspy() keeps an LM that is already 
 
 from api.auth import hash_password  # noqa: E402
 from api.main import app  # noqa: E402
-from api.models import Base, OrganizationModel, UserModel, get_db  # noqa: E402
+from api.models import (  # noqa: E402
+    ActionExecutionModel,
+    Base,
+    OrganizationModel,
+    UserModel,
+    get_db,
+)
 from api.models import engine as _app_engine  # noqa: E402
 from scripts.migrate_db import migrate  # noqa: E402
 from tests.desk import desk  # noqa: E402, F401 — fixture shared by several files
@@ -204,6 +210,15 @@ _DEFAULT_ENTERPRISE_RESPONSE: dict = {
     },
     "timestamp": "2026-01-01T00:00:00+00:00",
 }
+
+
+@pytest.fixture(autouse=True)
+def _forget_past_actions():
+    """Unit tests reuse ticket ids on the module-level DB; a past success would be replayed."""
+    yield
+    with sessionmaker(bind=_app_engine)() as db:
+        db.query(ActionExecutionModel).delete()
+        db.commit()
 
 
 @pytest.fixture(autouse=True)

@@ -102,8 +102,8 @@ _FAISS_RELOAD_POLL_SECONDS: int = _cfg.faiss_reload_poll_seconds
 # Shown to the employee when a run dies, times out or crashes. Technical detail
 # stays in the logs and trace.
 _FAILED_MESSAGE: str = (
-    "We couldn't finish processing this request. Please submit it again — "
-    "if it's urgent, contact your support team."
+    "We couldn't finish processing this request, so it's with your support team now. "
+    "You don't need to send it again."
 )
 
 # Statuses a ticket only holds while a runner is working on it. A ticket left in
@@ -761,8 +761,12 @@ def _queue_extra_requests(db: Session, ticket: TicketModel, extra: list[str]) ->
     """
     texts = [t.strip() for t in extra if t and t.strip()][:3]
     for text in texts:
+        # Same id on every run of the parent, so a re-run doesn't queue the request twice.
+        child_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"{ticket.id}:{text}"))
+        if db.get(TicketModel, child_id) is not None:
+            continue
         db.add(TicketModel(
-            id=str(uuid.uuid4()), user_id=ticket.user_id, org_id=ticket.org_id,
+            id=child_id, user_id=ticket.user_id, org_id=ticket.org_id,
             raw_text=text[:4000], channel="text", status="pending",
         ))
     if not texts:
@@ -834,6 +838,7 @@ async def _process_ticket(
             org_id=ticket.org_id,
             raw_image_b64=ticket.raw_image_b64,
             user_email=user_email,
+            ticket_id=ticket_id,
             **ctx,
         )
         # An admin approved a stored access request; the requester can't do that themselves.
@@ -899,6 +904,9 @@ async def _process_ticket(
         ticket.pending_action = (
             final_state.get("pending_action") if str(ticket.status).startswith("awaiting_") else None
         )
+        if ticket.pending_action:
+            # A new question needs a new answer: an earlier go-ahead doesn't carry over.
+            ticket.authorized_by = ticket.authorized_at = None
         if not failed_reason:
             note = _queue_extra_requests(db, ticket, final_state.get("extra_requests") or [])
             if note:

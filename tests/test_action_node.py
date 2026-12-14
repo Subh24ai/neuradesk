@@ -351,7 +351,7 @@ async def test_standard_access_request_is_still_automatic() -> None:
     """Low-risk access on the allow-list is still provisioned automatically."""
     state = _base_state(intent="access_request", category="access_request",
                         raw_text="I need access to Jira for the Q3 audit")
-    with patch("agents.action_node._post_enterprise", return_value={"status": "ok"}) as mock_post:
+    with patch("agents.action_node._post_enterprise", return_value={"success": True}) as mock_post:
         result = await action_node(state)
     mock_post.assert_called_once()
     assert result["status"] == "resolved"

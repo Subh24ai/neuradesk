@@ -118,10 +118,15 @@ def build_initial_state(
     raw_image_b64: str | None = None,
     support_email: str | None = None,
     user_email: str | None = None,
+    ticket_id: str | None = None,
 ) -> TicketState:
-    """Construct a blank TicketState ready to be fed into the graph."""
+    """Construct a blank TicketState ready to be fed into the graph.
+
+    ``ticket_id`` is the database id: notifications show it and idempotency keys are
+    built from it. Only callers without a stored ticket may leave it out.
+    """
     return {  # type: ignore[return-value]
-        "ticket_id": str(uuid.uuid4()),
+        "ticket_id": ticket_id or str(uuid.uuid4()),
         "user_id": user_id,
         "created_at": datetime.now(UTC),
         "trace_id": str(uuid.uuid4()),

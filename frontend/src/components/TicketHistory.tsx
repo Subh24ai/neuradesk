@@ -12,7 +12,7 @@ export type HistoryFilter = 'all' | 'action' | 'in_progress' | 'resolved' | 'esc
 interface Props {
   token: string
   onNewTicket: () => void
-  /** Open New Ticket with this text pre-filled (resubmit, or a quick-start template). */
+  /** Open New Ticket with this text pre-filled (a quick-start template). */
   onRetry?: (text: string) => void
   onToast?: (message: string, variant?: 'success' | 'error' | 'info') => void
   /** Open with this filter selected (e.g. 'action' from the "needs your confirmation" alert). */
@@ -108,11 +108,10 @@ function CopyButton({ text }: { text: string }) {
   )
 }
 
-function Outcome({ t, onDecide, deciding, onRetry }: {
+function Outcome({ t, onDecide, deciding }: {
   t: TicketSummary
   onDecide: (id: string, d: 'confirm-action' | 'cancel') => void
   deciding: boolean
-  onRetry?: (text: string) => void
 }) {
   const meta = statusMeta(t.status)
   if (meta.inProgress) {
@@ -146,11 +145,6 @@ function Outcome({ t, onDecide, deciding, onRetry }: {
     return (
       <div>
         <p className="text-sm text-red-800">{t.escalation_reason ?? 'We couldn’t process this request.'}</p>
-        {onRetry && t.raw_text && (
-          <button onClick={() => onRetry(t.raw_text!)} className="mt-2.5 rounded-lg border border-red-200 bg-white px-3 py-1.5 text-xs font-semibold text-red-700 hover:border-red-300">
-            Resubmit this request
-          </button>
-        )}
       </div>
     )
   }
@@ -202,14 +196,13 @@ function SupportMessages({ ticketId, token }: { ticketId: string; token: string 
   )
 }
 
-function TicketRow({ t, token, isOpen, onToggle, onDecide, deciding, onRetry }: {
+function TicketRow({ t, token, isOpen, onToggle, onDecide, deciding }: {
   t: TicketSummary
   token: string
   isOpen: boolean
   onToggle: () => void
   onDecide: (id: string, d: 'confirm-action' | 'cancel') => void
   deciding: boolean
-  onRetry?: (text: string) => void
 }) {
   const meta = statusMeta(t.status)
   const category = t.category ? (CATEGORY_LABEL[t.category] ?? t.category) : null
@@ -242,7 +235,7 @@ function TicketRow({ t, token, isOpen, onToggle, onDecide, deciding, onRetry }: 
         <div className="space-y-3 border-t border-slate-100 bg-slate-50/50 px-4 py-4 sm:px-5 fade-in">
           <div className={`rounded-xl border px-4 py-3 ${outcomeTone}`}>
             <p className="mb-1.5 text-[11px] font-bold uppercase tracking-wide text-slate-500">Outcome</p>
-            <Outcome t={t} onDecide={onDecide} deciding={deciding} onRetry={onRetry} />
+            <Outcome t={t} onDecide={onDecide} deciding={deciding} />
           </div>
           {t.admin_note && t.admin_note !== t.resolution && (
             <div className="rounded-xl border border-violet-100 bg-violet-50 px-4 py-3">
@@ -489,7 +482,6 @@ export default function TicketHistory({ token, onNewTicket, onRetry, onToast, in
                     onToggle={() => setExpanded(expanded === t.ticket_id ? null : t.ticket_id)}
                     onDecide={handleDecide}
                     deciding={deciding === t.ticket_id}
-                    onRetry={onRetry}
                   />
                 ))}
               </ul>

@@ -687,7 +687,8 @@ class TestConfirmCancel:
         email = db.get(UserModel, t.user_id).email
         t.pending_action = {
             "intent": "account_delete", "user_id": email, "resources": [],
-            "calls": [{"endpoint": "/iam/delete-account", "payload": {"user_id": email, "confirm": True}}],
+            "calls": [{"endpoint": "/iam/delete-account", "payload": {"user_id": email, "confirm": True},
+                       "idempotency_key": f"{ticket_id}:account_delete"}],
         }
         db.commit()
         db.close()

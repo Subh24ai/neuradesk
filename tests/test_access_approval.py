@@ -120,6 +120,19 @@ async def test_only_another_admin_of_the_org_can_approve(desk: Desk, api: TestCl
 
 
 @pytest.mark.asyncio
+async def test_an_old_approval_does_not_cover_a_new_request(desk: Desk, api: TestClient) -> None:
+    """Re-running an approved ticket asks again; putting it back in the queue isn't an approval."""
+    t = await desk.submit("I need access to prod", "access_request")
+    admin = _as(desk, "bob@corp.com")
+    api.post(f"/admin/tickets/{t.id}/approve", headers=admin)
+    await desk.run(t.id)
+    for _ in range(2):
+        api.patch(f"/admin/tickets/{t.id}", json={"status": "pending"}, headers=admin)
+        assert (await desk.run(t.id, "access_request")).status == "awaiting_approval"
+    assert len(desk.calls) == 1
+
+
+@pytest.mark.asyncio
 async def test_rejection_closes_the_request(desk: Desk, api: TestClient) -> None:
     """A rejected request is closed, with nothing granted and no way to approve it later."""
     t = await desk.submit("I need access to the HR salary database", "access_request")

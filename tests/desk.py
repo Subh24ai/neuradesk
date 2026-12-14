@@ -13,11 +13,15 @@ import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
+import agents.action_node as action_mod
 import api.main as main_mod
 import api.models as models_mod
 from api.models import Base, OrganizationModel, TicketModel, UserModel
 
 REQUESTER = "ada@corp.com"
+
+
+REAL_POST = action_mod._post_enterprise  # before conftest replaces it in every test
 
 
 class Desk:
@@ -26,6 +30,7 @@ class Desk:
     def __init__(self, session_factory: sessionmaker) -> None:
         self.session = session_factory
         self.calls: list[tuple[str, dict[str, Any]]] = []
+        self.real_http = False  # True: use the real HTTP function (with pytest-httpx)
 
     async def _post(self, endpoint: str, payload: dict[str, Any], *_: Any, **__: Any) -> dict[str, Any]:
         self.calls.append((endpoint, payload))
@@ -47,7 +52,7 @@ class Desk:
         assert main_mod._claim_ticket(tid, "awaiting_confirmation" if confirmed else "pending")
         with patch("agents.intake_node.classify", return_value=(category, 0.95)), \
              patch("agents.knowledge_node.get_retriever", return_value=retriever), \
-             patch("agents.action_node._post_enterprise", new=AsyncMock(side_effect=self._post)):
+             patch("agents.action_node._post_enterprise", new=REAL_POST if self.real_http else AsyncMock(side_effect=self._post)):
             await main_mod._process_ticket(tid, resume_confirmed=confirmed)
         return self.ticket(tid)
 

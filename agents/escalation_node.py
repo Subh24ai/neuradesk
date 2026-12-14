@@ -43,7 +43,9 @@ def escalation_node(state: TicketState) -> TicketState:
         reason = "This change needs confirmation before anything happens."
     elif error:
         log.warning("escalation_node.action_failed", ticket_id=state.get("ticket_id"), error=error)
-        reason = "We couldn't complete this automatically because a system didn't respond, so a support agent will finish it."
+        reason = state.get("escalation_reason") or (
+            "We couldn't complete this automatically because a system didn't respond, so a support agent will finish it."
+        )
     else:
         # Keep the specific reason an upstream gate recorded (e.g. the
         # authorization gate's "request names another user's account") rather
