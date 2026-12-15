@@ -18,14 +18,13 @@ import httpx
 import pytest
 import uvicorn
 import websockets
-from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import QueuePool
 
 import api.main as main_mod
 import api.models as models_mod
 from api.auth import create_access_token
-from api.models import Base, OrganizationModel, TicketModel, UserModel, get_db
+from api.models import OrganizationModel, TicketModel, UserModel, get_db
 
 _TICKETS = 20
 _LLM_SECONDS = 0.4
@@ -57,13 +56,9 @@ class SlowLlm:
 
 
 @pytest.fixture()
-def server(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> Iterator[tuple[str, dict[str, str], SlowLlm, sessionmaker]]:
+def server(monkeypatch: pytest.MonkeyPatch, make_engine: Any) -> Iterator[tuple[str, dict[str, str], SlowLlm, sessionmaker]]:
     """The running app: base URL, a member's auth header, the fake LLM and a session factory."""
-    engine = create_engine(
-        f"sqlite:///{tmp_path / 'burst.db'}", poolclass=QueuePool, pool_size=_POOL_SIZE, max_overflow=0,
-        pool_timeout=3, connect_args={"check_same_thread": False, "timeout": 20},
-    )
-    Base.metadata.create_all(engine)
+    engine = make_engine(poolclass=QueuePool, pool_size=_POOL_SIZE, max_overflow=0, pool_timeout=3)
     factory = sessionmaker(bind=engine, autoflush=False)
     monkeypatch.setattr(main_mod, "SessionLocal", factory)
     monkeypatch.setattr(models_mod, "SessionLocal", factory)
@@ -98,7 +93,6 @@ def server(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> Iterator[tuple[str
         srv.should_exit = True
         thread.join(timeout=15)
     main_mod.app.dependency_overrides.pop(get_db, None)
-    engine.dispose()
 
 
 async def _watch(base: str, headers: dict[str, str], tid: str) -> list[dict[str, Any]]:

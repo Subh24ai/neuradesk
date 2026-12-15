@@ -5,14 +5,17 @@ module-level reads (ENTERPRISE_API_SECRET, LANGCHAIN_TRACING_V2, etc.)
 pick up test values when the modules are first imported by a fixture.
 """
 
+import atexit
 import os
 import tempfile
 
+from tests import pg
+
 # The app's module-level SessionLocal (used by the WebSocket handler, background
 # worker and admin SSE publisher) binds to DATABASE_URL at import time. Point it
-# at a throwaway SQLite file so tests can never read or write a developer's real
-# database (and never hang when that database is unavailable).
-os.environ["DATABASE_URL"] = f"sqlite:///{tempfile.mkdtemp(prefix='neuradesk-tests-')}/app.db"
+# at a throwaway Postgres database so tests can never read or write a developer's
+# real one (tests/pg.py).
+os.environ["DATABASE_URL"] = pg.create_database()
 os.environ["APP_ENV"] = "development"  # unset means production (core/env.py)
 os.environ.setdefault("LANGCHAIN_TRACING_V2", "false")
 os.environ.setdefault("ENTERPRISE_API_SECRET", "test-enterprise-secret")
@@ -33,12 +36,15 @@ os.environ["DSPY_CACHEDIR"] = tempfile.mkdtemp(prefix="neuradesk-dspy-cache-")
 os.environ["ANTHROPIC_API_KEY"] = ""
 os.environ["OPENAI_API_KEY"] = ""
 
+from collections.abc import Callable, Iterator
+from typing import Any
 from unittest.mock import patch
 
 import dspy
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
+from sqlalchemy import Engine, create_engine
+from sqlalchemy.engine import make_url
 from sqlalchemy.orm import sessionmaker
 
 
@@ -63,7 +69,6 @@ from api.auth import hash_password  # noqa: E402
 from api.main import app  # noqa: E402
 from api.models import (  # noqa: E402
     ActionExecutionModel,
-    Base,
     OrganizationModel,
     UserModel,
     get_db,
@@ -76,20 +81,54 @@ from tests.desk import desk  # noqa: E402, F401 — fixture shared by several fi
 # startup check) comes from the migrations, as in production.
 assert migrate(_app_engine) == 0
 
+# Migrated once; every test database is a copy of it.
+_TEMPLATE_URL: str = pg.create_database()
+for _url in (os.environ["DATABASE_URL"], _TEMPLATE_URL):
+    atexit.register(pg.drop_database, _url)
+_template_engine = create_engine(_TEMPLATE_URL)
+assert migrate(_template_engine) == 0
+_template_engine.dispose()  # a template can't be copied while something is connected
+
 # ── Database fixtures ─────────────────────────────────────────────────────────
 
+@pytest.fixture()
+def make_database() -> Iterator[Callable[..., str]]:
+    """Factory for database URLs: migrated to head by default, or ``empty=True``. Dropped after the test."""
+    urls: list[str] = []
+
+    def _make(*, empty: bool = False) -> str:
+        urls.append(pg.create_database(None if empty else make_url(_TEMPLATE_URL).database))
+        return urls[-1]
+
+    yield _make
+    for url in urls:
+        pg.drop_database(url)
+
+
+@pytest.fixture()
+def make_engine(make_database: Callable[..., str]) -> Iterator[Callable[..., Engine]]:
+    """Factory for engines, each on its own new database; keyword arguments go to ``create_engine``."""
+    engines: list[Engine] = []
+
+    def _make(*, empty: bool = False, **kwargs: Any) -> Engine:
+        engines.append(create_engine(make_database(empty=empty), **kwargs))
+        return engines[-1]
+
+    yield _make
+    for engine in engines:
+        engine.dispose()
+
+
 @pytest.fixture(scope="function")
-def db_engine(tmp_path):
-    """Fresh SQLite engine + all tables, dropped and disposed after each test."""
-    db_file = tmp_path / "neuradesk_test.db"
-    engine = create_engine(
-        f"sqlite:///{db_file}",
-        connect_args={"check_same_thread": False},
-    )
-    Base.metadata.create_all(bind=engine)
-    yield engine
-    Base.metadata.drop_all(bind=engine)
-    engine.dispose()
+def db_engine(make_engine: Callable[..., Engine]) -> Engine:
+    """An engine on a fresh Postgres database at Alembic head."""
+    return make_engine()
+
+
+@pytest.fixture(autouse=True)
+def _no_checkpointer(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Same graph everywhere: the optional Postgres checkpointer may be installed locally but not in CI."""
+    monkeypatch.setattr("api.main.get_checkpointer", lambda: None)
 
 
 @pytest.fixture(scope="function")
@@ -119,7 +158,7 @@ def override_db(db_engine):
 
 @pytest.fixture(scope="function")
 def test_client(override_db) -> TestClient:
-    """Unauthenticated FastAPI TestClient backed by an isolated SQLite DB."""
+    """Unauthenticated FastAPI TestClient backed by an isolated database."""
     return TestClient(app)
 
 

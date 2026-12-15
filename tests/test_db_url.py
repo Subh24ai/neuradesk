@@ -22,7 +22,7 @@ _SECRET: str = "s3cr3t-Pa55word"
         (f"postgresql://postgres:{_SECRET}@localhost:5432/db", "postgresql://***@localhost:5432/db"),
         (f"postgresql+psycopg://app:{_SECRET}@db.internal/neuradesk", "postgresql://***@db.internal/neuradesk"),
         (f"postgresql://app@db:5432/x?password={_SECRET}", "postgresql://***@db:5432/x"),
-        ("sqlite:///./neuradesk.db", "sqlite:///./neuradesk.db"),
+        ("postgresql:///neuradesk", "postgresql:///neuradesk"),
         ("not a url", "<unparseable database URL>"),
     ],
 )

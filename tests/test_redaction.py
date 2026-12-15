@@ -15,6 +15,7 @@ import threading
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -116,11 +117,11 @@ def capture_server() -> Iterator[ThreadingHTTPServer]:
     server.shutdown()
 
 
-def test_no_secret_reaches_traces_or_logs(capture_server: ThreadingHTTPServer, tmp_path: Path) -> None:
+def test_no_secret_reaches_traces_or_logs(capture_server: ThreadingHTTPServer, make_database: Any) -> None:
     """Run a password reset with a screenshot, traced: none of the secrets leaves the process."""
     url = f"http://127.0.0.1:{capture_server.server_address[1]}"
     env = {
-        **os.environ, "PYTHONPATH": str(_REPO_ROOT), "DATABASE_URL": f"sqlite:///{tmp_path / 't.db'}",
+        **os.environ, "PYTHONPATH": str(_REPO_ROOT), "DATABASE_URL": make_database(empty=True),
         "LANGCHAIN_TRACING_V2": "true", "LANGSMITH_TRACING": "true", "LANGCHAIN_ENDPOINT": url,
         "LANGSMITH_ENDPOINT": url, "LANGCHAIN_API_KEY": "ls-KEY-123456", "LANGSMITH_API_KEY": "ls-KEY-123456",
         "LANGSMITH_DISABLE_RUN_COMPRESSION": "true", "ENTERPRISE_API_BASE_URL": url,

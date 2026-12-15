@@ -5,9 +5,7 @@ and rebuild it, and the result must equal the ORM models in ``api/models.py``.
 ``scripts/migrate_db.py`` must build empty databases through the migrations and
 stamp (not re-create) databases that the app's ``create_all`` already built.
 
-Every test uses its own temporary SQLite file. Set ``TEST_POSTGRES_URL`` to a
-throwaway Postgres database to run the round-trip tests there too; those tests
-drop every table in that database.
+Every test uses its own empty Postgres database (tests/pg.py).
 """
 
 from __future__ import annotations
@@ -15,13 +13,12 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
-from collections.abc import Iterator
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
 
 import pytest
-from sqlalchemy import Engine, UniqueConstraint, create_engine, inspect, text
+from sqlalchemy import Engine, UniqueConstraint, inspect, text
 
 from alembic import command
 from alembic.autogenerate import compare_metadata
@@ -33,16 +30,6 @@ from scripts.migrate_db import migrate
 
 _REPO_ROOT: Path = Path(__file__).resolve().parent.parent
 _BASELINE_REVISION: str = "0a0b0c0d0e0f"
-
-_BACKENDS: list[Any] = [
-    "sqlite",
-    pytest.param(
-        "postgres",
-        marks=pytest.mark.skipif(
-            not os.getenv("TEST_POSTGRES_URL"), reason="TEST_POSTGRES_URL not set"
-        ),
-    ),
-]
 
 
 def _alembic_config() -> Config:
@@ -105,17 +92,10 @@ def _assert_schema_matches_models(engine: Engine) -> None:
     assert diff == [], f"schema differs from models: {diff}"
 
 
-@pytest.fixture(params=_BACKENDS)
-def empty_engine(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[Engine]:
-    """Yield an engine for an empty database (SQLite file, or Postgres if configured)."""
-    if request.param == "sqlite":
-        engine = create_engine(f"sqlite:///{tmp_path / 'migrations.db'}")
-    else:
-        engine = create_engine(os.environ["TEST_POSTGRES_URL"])
-        with engine.begin() as conn:
-            conn.execute(text("DROP SCHEMA public CASCADE; CREATE SCHEMA public"))
-    yield engine
-    engine.dispose()
+@pytest.fixture()
+def empty_engine(make_engine: Callable[..., Engine]) -> Engine:
+    """Return an engine for an empty database."""
+    return make_engine(empty=True)
 
 
 def test_single_root_and_head() -> None:
@@ -148,38 +128,30 @@ def test_upgrade_downgrade_upgrade_round_trip(empty_engine: Engine) -> None:
     _assert_schema_matches_models(empty_engine)
 
 
-def test_migrate_db_empty_uses_migrations(tmp_path: Path) -> None:
+def test_migrate_db_empty_uses_migrations(empty_engine: Engine) -> None:
     """``migrate_db`` builds an empty database through the migration chain."""
-    engine = create_engine(f"sqlite:///{tmp_path / 'empty.db'}")
-    try:
-        assert migrate(engine) == 0
-        assert _current_revision(engine) == _head_revision()
-        _assert_schema_matches_models(engine)
-    finally:
-        engine.dispose()
+    assert migrate(empty_engine) == 0
+    assert _current_revision(empty_engine) == _head_revision()
+    _assert_schema_matches_models(empty_engine)
 
 
-def test_migrate_db_stamps_existing_create_all_db(tmp_path: Path) -> None:
+def test_migrate_db_stamps_existing_create_all_db(empty_engine: Engine) -> None:
     """A database built by ``create_all`` is stamped at head and keeps its data."""
-    engine = create_engine(f"sqlite:///{tmp_path / 'existing.db'}")
-    try:
-        Base.metadata.create_all(bind=engine)
-        with engine.begin() as conn:
-            conn.execute(
-                OrganizationModel.__table__.insert().values(
-                    id="org-1", name="Acme", slug="acme", invite_code="INV1",
-                    created_at=datetime(2026, 1, 1, tzinfo=UTC),
-                )
+    Base.metadata.create_all(bind=empty_engine)
+    with empty_engine.begin() as conn:
+        conn.execute(
+            OrganizationModel.__table__.insert().values(
+                id="org-1", name="Acme", slug="acme", invite_code="INV1",
+                created_at=datetime(2026, 1, 1, tzinfo=UTC),
             )
+        )
 
-        assert migrate(engine) == 0
+    assert migrate(empty_engine) == 0
 
-        assert _current_revision(engine) == _head_revision()
-        with engine.connect() as conn:
-            names = conn.execute(text("SELECT name FROM organizations")).scalars().all()
-        assert names == ["Acme"]
-    finally:
-        engine.dispose()
+    assert _current_revision(empty_engine) == _head_revision()
+    with empty_engine.connect() as conn:
+        names = conn.execute(text("SELECT name FROM organizations")).scalars().all()
+    assert names == ["Acme"]
 
 
 # ── Audit problem 8 ───────────────────────────────────────────────────────────
@@ -194,62 +166,47 @@ def _alembic_cli(url: str, *args: str) -> subprocess.CompletedProcess[str]:
     )
 
 
-def test_cli_upgrade_head_builds_empty_sqlite_db(tmp_path: Path) -> None:
-    """``alembic upgrade head`` from the shell builds an empty SQLite database."""
-    result = _alembic_cli(f"sqlite:///{tmp_path / 'cli.db'}", "upgrade", "head")
+def _url(engine: Engine) -> str:
+    """Return the engine's full URL, password included, for a child process."""
+    return engine.url.render_as_string(hide_password=False)
+
+
+def test_cli_upgrade_head_builds_empty_db(empty_engine: Engine) -> None:
+    """``alembic upgrade head`` from the shell builds an empty database."""
+    result = _alembic_cli(_url(empty_engine), "upgrade", "head")
     assert result.returncode == 0, result.stderr
-    engine = create_engine(f"sqlite:///{tmp_path / 'cli.db'}")
-    _assert_schema_matches_models(engine)
-    engine.dispose()
+    _assert_schema_matches_models(empty_engine)
 
 
-def test_percent_in_database_url_works(tmp_path: Path) -> None:
+def test_percent_in_database_url_works(empty_engine: Engine) -> None:
     """A ``%`` in DATABASE_URL (a URL-encoded password character) does not break migrations."""
-    result = _alembic_cli(f"sqlite:///{tmp_path / 'p%40ss.db'}", "upgrade", "head")
-    assert result.returncode == 0, result.stderr
-
-
-@pytest.mark.skipif(not os.getenv("TEST_POSTGRES_URL"), reason="TEST_POSTGRES_URL not set")
-def test_cli_upgrade_head_on_postgres() -> None:
-    """The same command works on an empty Postgres (CI's URL carries a ``%``-encoded password)."""
-    url = os.environ["TEST_POSTGRES_URL"]
-    engine = create_engine(url)
-    with engine.begin() as conn:
-        conn.execute(text("DROP SCHEMA public CASCADE; CREATE SCHEMA public"))
+    url = _url(empty_engine) + "?application_name=p%40ss"
     result = _alembic_cli(url, "upgrade", "head")
     assert result.returncode == 0, result.stderr
-    _assert_schema_matches_models(engine)
-    engine.dispose()
 
 
-@pytest.mark.skipif(not os.getenv("TEST_POSTGRES_URL"), reason="TEST_POSTGRES_URL not set")
-def test_parallel_migrate_db_on_postgres() -> None:
+def test_parallel_migrate_db(empty_engine: Engine) -> None:
     """Several containers starting together migrate one after the other, not into each other."""
-    url = os.environ["TEST_POSTGRES_URL"]
-    engine = create_engine(url)
-    with engine.begin() as conn:
-        conn.execute(text("DROP SCHEMA public CASCADE; CREATE SCHEMA public"))
     procs = [
         subprocess.Popen([sys.executable, "-m", "scripts.migrate_db"], cwd=_REPO_ROOT,
-                         env={**os.environ, "DATABASE_URL": url},
+                         env={**os.environ, "DATABASE_URL": _url(empty_engine)},
                          stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
         for _ in range(3)
     ]
     for proc in procs:
         _, err = proc.communicate(timeout=180)
         assert proc.returncode == 0, err
-    _assert_schema_matches_models(engine)
-    engine.dispose()
+    _assert_schema_matches_models(empty_engine)
 
 
-def test_app_refuses_to_serve_an_unmigrated_database(tmp_path: Path) -> None:
+def test_app_refuses_to_serve_an_unmigrated_database(empty_engine: Engine) -> None:
     """Startup never builds tables itself: an empty database stops the app with the fix named."""
     result = subprocess.run(
         [sys.executable, "-c",
          "from fastapi.testclient import TestClient\n"
          "from api.main import app\n"
          "with TestClient(app): print('SERVING')"],
-        cwd=_REPO_ROOT, env={**os.environ, "DATABASE_URL": f"sqlite:///{tmp_path / 'empty.db'}"},
+        cwd=_REPO_ROOT, env={**os.environ, "DATABASE_URL": _url(empty_engine)},
         capture_output=True, text=True, timeout=120,
     )
     assert "SERVING" not in result.stdout
