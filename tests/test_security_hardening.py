@@ -170,7 +170,7 @@ def test_deep_health_does_not_leak_error_details(test_client, monkeypatch) -> No
     for secret in ("db-host", "prod_admin", "hunter2", "127.0.0.1", "redis://"):
         assert secret not in r.text
     assert {k: v["status"] for k, v in r.json()["detail"].items()} == dict.fromkeys(
-        ("database", "redis", "queue", "worker"), "error")
+        ("database", "redis", "queue", "worker", "classifier"), "error")
 
 
 def test_public_health_says_only_that_it_is_up(test_client) -> None:
@@ -183,7 +183,7 @@ def test_deep_health_is_for_admins_and_the_internal_token(test_client, db_engine
     monkeypatch.setattr("core.db.session.SessionLocal", sessionmaker(bind=db_engine))
     admin = _register_and_verify(test_client, "boss@corp.dev", "password123", "Corp")
     member = _register_member(test_client, admin, "ada@corp.dev", "password123")
-    heartbeat.beat()
+    heartbeat.beat(classifier_loaded=True)
 
     def get(token: str) -> int:
         return test_client.get("/health/deep", headers={"Authorization": f"Bearer {token}"}).status_code
@@ -202,9 +202,9 @@ def test_deep_health_reports_each_dependency(auth_client, db_engine, monkeypatch
     down = auth_client.get("/health/deep")
     assert down.status_code == 503 and down.json()["detail"]["worker"] == {"status": "missing", "last_seen_seconds": None}
 
-    heartbeat.beat()
+    heartbeat.beat(classifier_loaded=True)
     up = auth_client.get("/health/deep")
-    assert up.status_code == 200 and set(up.json()["checks"]) == {"database", "redis", "queue", "worker"}
+    assert up.status_code == 200 and set(up.json()["checks"]) == {"database", "redis", "queue", "worker", "classifier"}
 
     with factory() as db:
         user = db.query(UserModel).first()
@@ -213,6 +213,27 @@ def test_deep_health_reports_each_dependency(auth_client, db_engine, monkeypatch
         db.commit()
     stuck = auth_client.get("/health/deep").json()["detail"]["queue"]
     assert stuck["status"] == "slow" and stuck["oldest_seconds"] >= 3600
+
+
+def test_deep_health_reports_a_classifier_that_did_not_load(auth_client, db_engine, monkeypatch) -> None:
+    """Both cases show: a worker running on the fallback, and one that refused to start beside a healthy one."""
+    monkeypatch.setattr("core.db.session.SessionLocal", sessionmaker(bind=db_engine))
+
+    def classifier() -> tuple[int, str]:
+        r = auth_client.get("/health/deep")
+        return r.status_code, (r.json()["detail"] if r.status_code == 503 else r.json()["checks"])["classifier"]["status"]
+
+    assert classifier() == (503, "unknown")  # no worker has reported
+    heartbeat.beat(classifier_loaded=False)
+    assert classifier() == (503, "not_loaded")
+    heartbeat.beat(classifier_loaded=True)
+    assert classifier() == (200, "ok")
+
+    heartbeat.refused_to_start()
+    heartbeat.beat(classifier_loaded=True)  # an older worker is still running
+    assert classifier() == (503, "not_loaded")
+    heartbeat.started()
+    assert classifier() == (200, "ok")
 
 
 def test_login_server_fault_is_not_reported_as_bad_password(test_client) -> None:

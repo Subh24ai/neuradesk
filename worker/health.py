@@ -45,7 +45,7 @@ async def _reply(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> 
         writer.close()
 
 
-async def serve() -> None:
+async def serve(*, classifier_loaded: bool) -> None:
     """Answer health checks and report the heartbeat, for as long as the worker runs."""
     tick()
     server = await asyncio.start_server(_reply, host="0.0.0.0", port=get_settings().worker_port)  # noqa: S104
@@ -53,7 +53,7 @@ async def serve() -> None:
         while True:
             if alive():
                 try:
-                    await asyncio.to_thread(heartbeat.beat)
+                    await asyncio.to_thread(heartbeat.beat, classifier_loaded=classifier_loaded)
                 except RedisError as exc:
                     log.warning("worker.heartbeat_failed", error_class="transient", exc_type=type(exc).__name__)
             await asyncio.sleep(heartbeat.BEAT_SECONDS)

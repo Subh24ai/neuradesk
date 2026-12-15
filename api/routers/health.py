@@ -79,14 +79,19 @@ def _worker() -> dict[str, Any]:
     return {"status": "ok" if age is not None else "missing", "last_seen_seconds": age}
 
 
+def _classifier() -> dict[str, Any]:
+    """Whether the workers run with the compiled triage classifier."""
+    return {"status": heartbeat.classifier()}
+
+
 _CHECKS: dict[str, Callable[[], dict[str, Any]]] = {
-    "database": _database, "redis": _redis, "queue": _queue, "worker": _worker,
+    "database": _database, "redis": _redis, "queue": _queue, "worker": _worker, "classifier": _classifier,
 }
 
 
 @router.get("/health/deep", summary="Readiness of everything behind the API (admin or internal token)")
 def health_deep(_: None = Depends(_operator)) -> dict[str, Any]:
-    """Report the database, Redis, queue age and worker heartbeat. 503 if any is not ok.
+    """Report the database, Redis, queue age, worker heartbeat and triage classifier. 503 if any is not ok.
 
     Errors are reported as "error"; the details, which can name hosts, go to the logs only.
     """

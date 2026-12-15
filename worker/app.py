@@ -11,6 +11,7 @@ from typing import Any
 
 import structlog
 from dotenv import load_dotenv
+from redis.exceptions import RedisError
 
 from agents.graph import build_graph, get_checkpointer
 from core.config import get_settings
@@ -18,6 +19,8 @@ from core.db.session import engine
 from core.db_schema import assert_schema_at_head
 from core.dspy_config import configure_dspy
 from core.logging import json_format, use_json_for_standard_logs
+from dspy_modules.triage import ClassifierNotLoadedError, load_classifier
+from events import heartbeat
 from worker import consumers, health, questions, reconciler, runs
 
 load_dotenv()
@@ -36,6 +39,7 @@ async def serve(stop: asyncio.Event) -> None:
         use_json_for_standard_logs()
     assert_schema_at_head(engine, _ALEMBIC_DIR)
     configure_dspy()
+    classifier_loaded = await asyncio.to_thread(_load_classifier)
 
     checkpointer_cm = get_checkpointer()
     async with (checkpointer_cm if checkpointer_cm is not None else nullcontext()) as checkpointer:
@@ -44,7 +48,7 @@ async def serve(stop: asyncio.Event) -> None:
             runs.graph = build_graph(checkpointer)
         loops: tuple[Coroutine[Any, Any, None], ...] = (
             consumers.consume_tickets(), questions.answer_questions(), reconciler.relay_outbox(),
-            reconciler.reconcile(), _reload_index(), health.serve(),
+            reconciler.reconcile(), _reload_index(), health.serve(classifier_loaded=classifier_loaded),
         )
         tasks = [asyncio.create_task(loop) for loop in loops]
         stopping = asyncio.create_task(stop.wait())
@@ -59,6 +63,26 @@ async def serve(stop: asyncio.Event) -> None:
             for task in (stopping, *tasks):
                 task.cancel()
             await asyncio.gather(stopping, *tasks, return_exceptions=True)
+
+
+def _load_classifier() -> bool:
+    """Load the classifier, and leave word of the outcome for ``/health/deep``.
+
+    Anywhere but in development an error ends the worker: it would classify with a prompt nobody measured.
+    """
+    note = heartbeat.refused_to_start
+    try:
+        loaded = load_classifier()
+        note = heartbeat.started
+        return loaded
+    except ClassifierNotLoadedError as exc:
+        log.critical("worker.refused_to_start", reason="classifier_not_loaded", error=str(exc))
+        raise
+    finally:
+        try:
+            note()
+        except RedisError as exc:
+            log.warning("worker.start_not_reported", error_class="transient", exc_type=type(exc).__name__)
 
 
 async def _reload_index() -> None:
