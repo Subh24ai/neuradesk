@@ -39,6 +39,10 @@ dspy_modules/compiled/
 # Audit log (runtime-generated, not source-controlled)
 services/audit.jsonl
 
+# Private v2 notes: audit reports and the pre-v2 status audit, never commit
+docs/audit/
+docs/v2/STATUS.md
+
 # Claude Code session memory — not app source code
 memory/
 

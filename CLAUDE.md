@@ -14,7 +14,8 @@ Read these before any v2 work. If code and these docs disagree, stop and ask.
 - docs/v2/ARCHITECTURE.md, DATA_MODEL.md, API.md: the design
 - docs/v2/ROADMAP.md: plan of record is option D, milestones B1–B11 (§0), with
   their order, tests and exit checks. M1–M26 (§2–§3) are the v2.1 reference
-- docs/audit/ is private: never `git add` it. docs/v2/STATUS.md is background only
+- docs/audit/ and the pre-v2 status audit are private and gitignored: never
+  `git add` them. Nothing in v2 depends on them
 
 ## Session rule: one milestone per session
 - v2.0 is option D: 61 features, hard cap 40 working days. Features tagged

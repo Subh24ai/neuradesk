@@ -112,7 +112,7 @@ flowchart LR
 
 Cloud Run "worker pools" may suit the worker better than a service with min-instances 1. Check whether they are GA in the chosen region at the first deployment (after v2.0); the code doesn't depend on which is used.
 
-Embedding and reranking models run in the `worker` image, baked in at build time. The API image has no ML models. This closes audit finding 7, which STATUS Q4 left open.
+Embedding and reranking models run in the `worker` image, baked in at build time. The API image has no ML models. This closes audit finding 7.
 
 ## 3. How services communicate
 

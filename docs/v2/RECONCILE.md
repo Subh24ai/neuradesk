@@ -11,7 +11,7 @@ Under FEATURES.md Decision 7, FEATURES.md wins a conflict unless this file argue
 | **SPEC** | v2 feature spec and Decisions 1–9 | `docs/v2/FEATURES.md` |
 | **PR1** | V2_DESIGN.md, ADR-0001…0010, V2_ROADMAP.md, PRD, DATA_MODEL, API, INFRA, GOVERNANCE, EVALS, THREAT_MODEL, USER_WORKFLOWS, CLAUDE.md, written 2026-12-08 and reverted the same day | git `a8f1ded:docs/` (also in `~/neuradesk-backups/2026-12-14/undone-work/v2-branches.bundle`) |
 | **ZIP** | Later rewrite of PR1 into three packs (helpdesk, ops, vendor), with DECISIONS ZIP-D1…ZIP-D14 | `~/Downloads/neuradesk-v2-docs.zip` → `docs/v2/*.md` |
-| **STATUS** | Pre-v2 status audit of 2026-12-14 | `docs/v2/STATUS.md` |
+| **STATUS** | Pre-v2 status audit of 2026-12-14 (private, kept out of git) | Subhash's local copy only |
 | **AUDIT** | Technical audit (untracked, kept out of git) | `docs/audit/NEURADESK_AUDIT.md` |
 | **CODE** | Branch `fix/phase0-hardening` at `4cc3337`: 522 tests, Phase 0 fixes for audit problems 1–6, 8 and 10 | repo |
 
