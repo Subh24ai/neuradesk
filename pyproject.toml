@@ -12,7 +12,7 @@ dependencies = [
     "fastapi==0.115.5",
     "uvicorn[standard]==0.32.1",
     "python-multipart==0.0.20",
-    "slowapi==0.1.9",
+    "slowapi==0.1.9",  # for its `limits` library (core/ratelimit.py)
 
     # LangGraph / LangChain
     "langchain-core>=1.4.0",

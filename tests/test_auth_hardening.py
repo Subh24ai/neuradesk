@@ -191,7 +191,7 @@ def test_unset_app_env_behaves_like_production(tmp_path: Path, make_database: An
     assert no_key.returncode != 0 and "API_SECRET_KEY must be set" in no_key.stderr
 
     with_key = subprocess.run(
-        [sys.executable, "-c", prelude + "from api.main import app, limiter; print(limiter.enabled, app.docs_url)"],
+        [sys.executable, "-c", prelude + "from api.main import app; from core.ratelimit import limiter; print(limiter.enabled, app.docs_url)"],
         cwd=tmp_path, env={**env, "API_SECRET_KEY": "k" * 32}, capture_output=True, text=True, timeout=120,
     )
     assert with_key.stdout.strip().endswith("True None"), with_key.stderr

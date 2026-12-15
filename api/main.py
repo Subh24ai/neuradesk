@@ -26,8 +26,6 @@ from fastapi import (
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from slowapi import _rate_limit_exceeded_handler
-from slowapi.errors import RateLimitExceeded
 from sqlalchemy import func, or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -36,6 +34,7 @@ from api.a2a import router as a2a_router
 from api.admin import admin_router
 from api.auditing import record, record_refusal
 from api.auth import _decode_token, auth_router, get_current_user
+from api.limits import limit_request
 from api.middleware import TraceMiddleware
 from api.models import (
     CommentListResponse,
@@ -60,7 +59,6 @@ from core.db.session import new_session
 from core.db_schema import assert_schema_at_head
 from core.env import is_development
 from core.logging import json_format, use_json_for_standard_logs
-from core.ratelimit import make_limiter
 from core.tickets import TERMINAL_STATUSES, employee_reply, public_step_output
 from events import outbox
 from events.intake import accept_portal_ticket, find_by_key
@@ -81,12 +79,9 @@ _FRONTEND_DIST = os.path.join(
     "dist",
 )
 
-# ── Rate limiter ──────────────────────────────────────────────────────────────
-# Off only in development; keyed on the real client IP behind proxies (core/ratelimit.py).
-limiter = make_limiter()
-
 # The app never creates tables; startup checks the database against these scripts.
 _ALEMBIC_DIR: Path = Path(__file__).resolve().parent.parent / "alembic"
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
@@ -119,6 +114,7 @@ app = FastAPI(
     version="0.1.0",
     description="Agentic IT/HR service desk platform powered by LangGraph.",
     lifespan=lifespan,
+    dependencies=[Depends(limit_request)],
 )
 
 # ── Middleware ─────────────────────────────────────────────────────────────────
@@ -169,8 +165,6 @@ async def _security_headers(request: Request, call_next: Callable[[Request], Awa
 
 
 app.add_middleware(TraceMiddleware)  # added last, so it runs first
-app.state.limiter = limiter
-app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
 # Serve pre-built React SPA assets when the dist folder is present.
 # The /assets mount must be registered before API routes so Starlette's
@@ -187,8 +181,6 @@ app.include_router(audit_router)
 app.include_router(health_router)
 app.include_router(dlq_router)
 
-
-# ── Health ────────────────────────────────────────────────────────────────────
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -291,9 +283,7 @@ def ticket_summary(
     tags=["tickets"],
     summary="Create a ticket — processed in the background; open /ws/{ticket_id} for the live timeline",
 )
-@limiter.limit("30/minute")
 def create_ticket(
-    request: Request,
     response: Response,
     req: TicketCreateRequest,
     idempotency_key: str | None = Header(None, min_length=1, max_length=200),

@@ -38,7 +38,6 @@ agents/targets.py: Returning Any from function declared to return "str | None"  
 agents/targets.py: Returning Any from function declared to return "str | None"  [no-any-return]
 api/admin.py: Missing type parameters for generic type "dict"  [type-arg]
 api/admin.py: Unpacked dict entry 0 has incompatible type "dict[str, Any]"; expected "SupportsKeysAndGetItem[str | _HasClauseElement[Any] | DMLColumnRole | SQLCoreOperations[Any], Any]"  [dict-item]
-api/main.py: Argument 2 to "add_exception_handler" of "Starlette" has incompatible type "Callable[[Request, RateLimitExceeded], Response]"; expected "Callable[[Request, Exception], Response | Awaitable[Response]] | Callable[[WebSocket, Exception], Awaitable[None]]"  [arg-type]
 api/main.py: Missing type parameters for generic type "dict"  [type-arg]
 api/main.py: Missing type parameters for generic type "dict"  [type-arg]
 core/llm.py: Argument "api_key" to "ChatGroq" has incompatible type "str | SecretStr | None"; expected "SecretStr | None"  [arg-type]

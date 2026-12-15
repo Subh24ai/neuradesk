@@ -1,5 +1,6 @@
 """JWT authentication utilities and /auth router."""
 
+import asyncio
 import os
 import re
 import secrets
@@ -14,7 +15,6 @@ from dotenv import load_dotenv
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from jwt.exceptions import ExpiredSignatureError, InvalidTokenError
-from limits import parse as parse_limit
 from pydantic import BaseModel, Field
 from sqlalchemy import func, update
 from sqlalchemy.orm import Session
@@ -47,7 +47,8 @@ from api.models import (
 from core.config import get_settings
 from core.db.models import OrgControlsModel
 from core.env import is_development
-from core.ratelimit import client_ip, make_limiter
+from core.ratelimit import client_ip
+from core.ratelimit import limiter as _limiter
 
 load_dotenv()
 
@@ -376,8 +377,6 @@ def get_current_user(
 
 # ── Auth router ───────────────────────────────────────────────────────────────
 
-_limiter = make_limiter()  # off only in development; real client IP behind proxies
-
 # Route name -> (limit per client IP, limit per account). Routes not listed use
 # _DEFAULT_AUTH_LIMIT. "Account" is the email in the body, or the token's user.
 _AUTH_LIMITS: dict[str, tuple[str, str]] = {
@@ -416,18 +415,19 @@ async def _limit_auth_request(request: Request) -> None:
         return
     route: str = request.scope["route"].name
     per_ip, per_account = _AUTH_LIMITS.get(route, _DEFAULT_AUTH_LIMIT)
-    checks = [(parse_limit(per_ip), "ip", client_ip(request))]
+    checks = [(per_ip, "ip", client_ip(request))]
     account = await _request_account(request)
     if account:
-        checks.append((parse_limit(per_account), "account", account))
-    for limit, kind, key in checks:
-        if not _limiter.limiter.hit(limit, "auth", route, kind, key):
+        checks.append((per_account, "account", account))
+    for rule, kind, identity in checks:
+        wait = await asyncio.to_thread(_limiter.hit, rule, f"auth:{route}", kind, identity)
+        if wait is not None:
             log.warning("auth.rate_limited", route=route, limited_by=kind)
             raise HTTPException(
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,
                 detail={"error": "Too many attempts. Please wait a few minutes and try again.",
                         "code": "RATE_LIMITED"},
-                headers={"Retry-After": str(limit.get_expiry())},
+                headers={"Retry-After": str(wait)},
             )
 
 

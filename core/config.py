@@ -108,6 +108,10 @@ class Settings(BaseSettings):
     # Put in front of every key, for a Redis shared by several environments.
     redis_key_prefix: str = ""
 
+    # ── Rate limits (off in development; /auth and ticket creation have stricter ones) ──
+    rate_limit_per_ip: str = "600/minute"
+    rate_limit_per_org: str = "3000/minute"
+
     # ── Health ────────────────────────────────────────────────────────────
     # Lets monitoring read /health/deep without an admin's session. Empty = admins only.
     internal_health_token: str = ""
