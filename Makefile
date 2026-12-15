@@ -15,9 +15,12 @@ VENV := $(filter .venv/bin/python,$(PY))
 	python3.11 -m venv .venv
 	.venv/bin/pip install -e ".[dev]"
 
-frontend/node_modules: frontend/package-lock.json
+# npm writes this file last. The folder alone proves nothing: docker-compose creates it empty.
+NODE_STAMP := frontend/node_modules/.package-lock.json
+
+$(NODE_STAMP): frontend/package-lock.json
 	cd frontend && npm ci --no-audit --no-fund
-	@touch frontend/node_modules
+	@touch $(NODE_STAMP)
 
 # Postgres, Redis, migrations, API, mock enterprise API, frontend (http://localhost:3000)
 dev: .env
@@ -38,7 +41,7 @@ lint: $(VENV)
 typecheck: $(VENV)
 	$(PY) -m scripts.mypy_check
 
-frontend: frontend/node_modules
+frontend: $(NODE_STAMP)
 	cd frontend && npm run build
 
 check: lint typecheck test frontend

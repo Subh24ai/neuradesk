@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 from collections import Counter
@@ -108,6 +109,16 @@ def test_make_check_runs_every_check() -> None:
     assert deps and {"lint", "typecheck", "test", "frontend"} <= set(deps[1].split())
     for target in ("dev", "test", "lint", "check", "migrate"):
         assert re.search(rf"^{target}:", makefile, re.MULTILINE), f"make {target} is missing"
+
+
+def test_make_frontend_installs_into_an_empty_node_modules(tmp_path: Path) -> None:
+    """docker-compose leaves an empty frontend/node_modules; make must still install the packages."""
+    (tmp_path / "frontend" / "node_modules").mkdir(parents=True)
+    (tmp_path / "frontend" / "package-lock.json").write_text("{}")
+    os.utime(tmp_path / "frontend" / "package-lock.json", (0, 0))  # older than the empty folder
+    plan = subprocess.run(["make", "-n", "-f", str(_REPO_ROOT / "Makefile"), "frontend"], cwd=tmp_path,
+                          capture_output=True, text=True, check=True)
+    assert "npm ci" in plan.stdout
 
 
 def test_compose_has_the_local_stack() -> None:
