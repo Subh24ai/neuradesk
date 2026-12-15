@@ -608,7 +608,7 @@ flowchart LR
 | `rag/retriever.py` | **Replace** | `knowledge/retriever.py` (pgvector + FTS + rerank) [K1]. The reranker and thresholds carry over. FAISS is kept only as an eval baseline until M11 exits |
 | `rag/loader.py` | **Refactor** | `knowledge/ingest/` [K3] |
 | `rag/data/*.md` | **Refactor** | Demo seed KB (`sandbox/demo_seed/kb/`) [D1] |
-| `dspy_modules/triage.py` | **Refactor** | Recompiled on the §6.4 taxonomy [L12] |
+| `dspy_modules/triage.py` | **Refactor** | Recompiled on the §6.4 taxonomy [L12]. Since B2 the worker refuses to start if `triage_compiled.json` doesn't load, except in development |
 | `dspy_modules/training_data.py` | **Replace** | Versioned datasets in `evals/datasets/triage/` with a held-out split [L7, L12] |
 | `services/enterprise_api.py`, `services/iam_api.py` | **Refactor** | `mcp_servers/mocks/` with the real tool names; tests and offline demo only [T13] |
 | `services/audit_log.py` | **Replace** | The platform uses the `audit/` hash chain since B2 [S10]. This file is only the mock server's own log |
@@ -618,7 +618,7 @@ flowchart LR
 | `storage/gcs.py` | **Keep** | Attachments and KB originals [C10, K3] |
 | `scripts/migrate_db.py` | **Keep** | Runs the Alembic chain under a lock; used by docker-compose and the image entrypoint. `migrate_multi_tenant.py` and `migrate_otp_columns.py` were deleted in B1 |
 | `Dockerfile` (root) | **Deleted in B1** | It was a copy of `infra/Dockerfile`. One Dockerfile per service since B2 |
-| `infra/Dockerfile`, `infra/docker-entrypoint.sh` | **Refactor** | B2 split the Dockerfile into `infra/docker/api.Dockerfile` (no ML or LLM libraries, checked in CI; it also serves the built frontend) and `infra/docker/worker.Dockerfile`, both without dev dependencies. The API's entrypoint still migrates; that becomes its own job [P8] |
+| `infra/Dockerfile`, `infra/docker-entrypoint.sh` | **Refactor** | B2 split the Dockerfile into `infra/docker/api.Dockerfile` (no ML or LLM libraries, checked in CI; it also serves the built frontend) and `infra/docker/worker.Dockerfile`, both without dev dependencies and installed from `requirements/*.lock` with hash checks. The API's entrypoint still migrates; that becomes its own job [P8] |
 | `docker-compose.yml` | **Refactor** | B1 added Redis and a throwaway test Postgres; B2 added the worker and a test Redis. Still to come: MCP servers and mocks; pgvector in v2.1 [P7] |
 | `alembic/` | **Keep** | Expand/contract migrations (DATA_MODEL §5) |
 | `.github/workflows/ci.yml` | **Refactor** | Full P8 pipeline |

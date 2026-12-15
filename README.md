@@ -89,7 +89,7 @@ git clone https://github.com/Subh24ai/neuradesk.git
 cd neuradesk
 
 python3.11 -m venv .venv && source .venv/bin/activate
-pip install --upgrade pip && pip install -e ".[dev]"
+make install                          # locked versions, checked by hash
 cd frontend && npm install && cd ..
 
 cp .env.example .env
@@ -181,7 +181,7 @@ Open **http://localhost:3000**. Stop any terminal with `Ctrl + C`.
 **After `git pull` (new code)**
 ```bash
 source .venv/bin/activate
-pip install -e ".[dev]"              # new Python dependencies
+make install                          # new Python dependencies
 (cd frontend && npm install)          # new frontend dependencies
 python -m scripts.migrate_db          # bring the database schema up to date
 ```

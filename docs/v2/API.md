@@ -308,7 +308,7 @@ Each is a `run_events` row and a WebSocket frame. Envelope: `{"seq": n, "ticket_
 | Method and path | Auth | Response |
 |---|---|---|
 | `GET /health` | none | Liveness: `{status: "ok"}` |
-| `GET /health/deep` (changed) | R4 session, or `Authorization: Bearer <INTERNAL_HEALTH_TOKEN>` | `200 {status: "ok", checks: {database: {status, latency_ms}, redis: {status, latency_ms}, queue: {status, oldest_seconds}, worker: {status, last_seen_seconds}}}`. `503` with the same checks as the error detail if any isn't `ok`; the queue is `slow` after 600 s. Never names a host or a connection string. `llm` comes with B3 and `connectors` with B4 [L5] |
+| `GET /health/deep` (changed) | R4 session, or `Authorization: Bearer <INTERNAL_HEALTH_TOKEN>` | `200 {status: "ok", checks: {database: {status, latency_ms}, redis: {status, latency_ms}, queue: {status, oldest_seconds}, worker: {status, last_seen_seconds}, classifier: {status}}}`. `503` with the same checks as the error detail if any isn't `ok`; the queue is `slow` after 600 s; the classifier is `not_loaded` if a worker runs without its compiled file or refused to start because of it in the last 15 min. Never names a host or a connection string. `llm` comes with B3 and `connectors` with B4 [L5] |
 | `GET /metrics` | internal network only | Prometheus format [O3] |
 
 **Webhooks [C2, C8]:**

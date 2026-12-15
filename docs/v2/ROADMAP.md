@@ -66,7 +66,7 @@ What the plan does about it: Subhash signs in to the Okta org in the same weekly
 |---|---|---|---|---|---|---|
 | M0 | Take v1 offline and rotate secrets (Subhash runs it) | Decision 11 | outside the cap | — | — | Done (2026-12-15) |
 | B1 | Postgres-only stack, CI baseline, no mocks in production | P7 (local), P8 (part), P9 (part), T13 | 3 | M1 | M0 merge | Done: merged in PR #7, CI green |
-| B2 | Hash-chained audit, queue, worker split | S10, S13, O2, P1, P2, C8, P10 (slim) | 4 | M3 + M4 | B1 | Built on `v2/b2`, not pushed. Open: a fresh install gets a `litellm` that can't call Groq (notes under B2) |
+| B2 | Hash-chained audit, queue, worker split | S10, S13, O2, P1, P2, C8, P10 (slim) | 4 | M3 + M4 | B1 | Built on `v2/b2`; not pushed, so no CI run yet |
 | B3 | LLM gateway, telemetry, deterministic eval gate | L1, L2, L3 (slim), L5, L6, O9, O1, O3, O4, O5 (slim), O8, L7 (slim), L8, S16 (harness) | 4 | M5 + M6 + M7 | B2 | Not started |
 | B4 | Run engine, tool registry, executor | A5, A6, A9, A10, A12, T1, T14, S3, S12, P6 (local) | 5 | M8 + M9 | B3 | Not started |
 | B5 | Roles, policy engine, approvals, kill switch, rollback | R1, R3, R4, S1, S2 (slim), S4 (slim), S9 (slim), S11 (slim), S15 (slim) | 4 | M2 (roles only) + M10 | B4 | Not started |
@@ -125,9 +125,10 @@ Each entry gives **Features**, **Files**, **Tests**, **Demo** and **Exit check**
   - Every state-changing v1 route writes an audit event.
   - The API image has no ML libraries.
   - `/health` answers while 20 tickets run.
-- **Open: `litellm`.** PyPI no longer has any `litellm` from 1.15 to 1.52, and `dspy==2.5.17` allows at most 1.49.1. A fresh install therefore gets a 2023 version or older: without Groq support (1.14.4, in CI), or one that crashes the worker at start-up (0.6.6, in the worker image). It affects `mainV2` too. `test_installed_litellm_can_call_groq` fails until a working version is pinned. Both candidates send exactly the same triage prompt as before:
-  - `litellm` 1.49.1 from its GitHub tag, pinned by commit.
-  - `litellm` 1.53.1 from PyPI, with DSPy installed without its own version cap.
+- **`litellm` is vendored until B3.** PyPI no longer has any `litellm` from 1.15 to 1.52, and `dspy==2.5.17` allows at most 1.49.1, so a fresh install got a version that can't call Groq, or one that crashes. 1.49.1 is now built from its source commit and kept in `vendor/wheels/` (its README has the details).
+  - DSPy 2.6.27 was tried first. It changes the triage prompt and can't load the compiled classifier.
+  - The API, worker and CI install from `requirements/*.lock` with hash checks (`make lock` updates them).
+  - The worker refuses to start if the compiled classifier doesn't load, except in development, and `/health/deep` reports it.
 - **Built differently, or moved:**
   - Webhook signatures (part of C8) move to B8 with the webhook. B2 has the event format and de-duplication.
   - The app's login as `neuradesk_app` moves to B10. The roles and their grants exist and are tested.
@@ -153,6 +154,7 @@ Each entry gives **Features**, **Files**, **Tests**, **Demo** and **Exit check**
   - No provider SDK is imported outside `llm/`.
   - Telemetry stays under 50 % of the free-tier limits on a local load of 100 tickets.
   - The gate is a required check (Subhash sets branch protection).
+- **Added in B2:** Upgrade DSPy (2.6.x or later) and litellm to a pinned PyPI release (never 1.82.7, 1.82.8 or 1.107.0): convert the compiled classifier, accept the new prompt only if a paid run on the triage validation set (approved by me, with a spend cap) matches or beats the current baseline, then delete vendor/wheels.
 
 **B4: Run engine, tool registry, executor (5 days)**
 - **Features:** A5, A6, A9, A10, A12, T1, T14, S3, S12, P6 (local secret backend).

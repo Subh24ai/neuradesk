@@ -27,7 +27,7 @@ git clone https://github.com/Subh24ai/neuradesk.git
 cd neuradesk
 
 python3.11 -m venv .venv && source .venv/bin/activate
-pip install --upgrade pip && pip install -e ".[dev]"
+make install        # the versions in requirements/dev.lock, checked by hash
 
 cp .env.example .env     # then fill in the required keys (see §6)
 ```
@@ -35,8 +35,8 @@ cp .env.example .env     # then fill in the required keys (see §6)
 Optional LLM providers are extras:
 
 ```bash
-pip install -e ".[dev,anthropic]"   # langchain-anthropic + anthropic
-pip install -e ".[dev,openai]"      # langchain-openai + openai
+pip install -e ".[anthropic]"     # langchain-anthropic + anthropic
+pip install -e ".[openai]"        # langchain-openai + openai
 ```
 
 ---
@@ -379,6 +379,8 @@ new knowledge lookup — don't hand-roll a second retrieval path.
   Groq's free tier is ~1,000 requests/day and 8,000 tokens/min (≈ 2–3 tickets/min);
   use a paid tier for real multi-user load. There is currently no Groq vision model
   on the free tier, so screenshot tickets fall back to their text.
+- **The worker exits with `worker.refused_to_start`** — `dspy_modules/triage_compiled.json` is missing or
+  doesn't load with the installed DSPy. With `APP_ENV=development` it starts anyway, without the worked examples.
 - **Tickets stay "pending"** — the worker isn't running, or Redis is down. As an admin,
   `GET /health/deep` says which.
 - **Model download on first run** — the worker builds
@@ -398,6 +400,11 @@ new knowledge lookup — don't hand-roll a second retrieval path.
 
 ## 10. Deployment
 
+**Dependencies are locked.** Images, CI and `make install` install from `requirements/*.lock`, and pip checks
+every file's hash. After changing a dependency in `pyproject.toml`, run `make lock` (needs
+[uv](https://docs.astral.sh/uv/)) and commit the result. `litellm` comes from `vendor/wheels/`; its README
+says why. Don't use `pip install -e ".[dev]"`: that version of `litellm` isn't on PyPI.
+
 There are two images, both multi-stage with a non-root user: `infra/docker/api.Dockerfile`
 (the API and the built frontend, no ML or LLM libraries) and `infra/docker/worker.Dockerfile`
 (the agents, with the search models included).
@@ -408,7 +415,8 @@ controls the source upload.
 ```bash
 docker build -f infra/docker/api.Dockerfile -t neuradesk-api .
 docker build -f infra/docker/worker.Dockerfile -t neuradesk-worker .
-sh scripts/check_api_image.sh neuradesk-api   # fails if an ML or LLM library is in it
+sh scripts/check_api_image.sh neuradesk-api         # fails if an ML or LLM library is in it
+sh scripts/check_worker_image.sh neuradesk-worker   # its classifier loads and a Groq call works, offline
 docker run -p 8000:8000 --env-file .env neuradesk-api
 docker run --env-file .env neuradesk-worker
 ```
