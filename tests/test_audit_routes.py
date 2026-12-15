@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
 from typing import Any
 from unittest.mock import patch
@@ -15,6 +16,8 @@ from sqlalchemy.orm import Session, sessionmaker
 import audit
 from api.main import app
 from core.db.models import AuditEventModel, OrgKnowledgeDocModel, TicketModel, UserModel
+from core.redis_client import client, key
+from events.schemas import DLQ_STREAM, RUNS_STREAM, DeadLetter
 from tests.test_api import _register_and_verify, _register_member
 
 _PASSWORD = "password123"
@@ -106,6 +109,16 @@ def _invite(w: World) -> str:
     return str(w.call("POST", "/admin/invites", w.admin, json={"expires_days": 7})["id"])
 
 
+def dead_letter(w: World, org_id: str | None = None, status: str = "failed") -> tuple[str, str]:
+    """Put a failed ticket's message in the dead-letter stream; returns (entry id, ticket id)."""
+    ticket_id = w.ticket(status)
+    letter = DeadLetter(original_stream=RUNS_STREAM, original_id="1-1", key="77", payload={"ticket_id": ticket_id},
+                        org_id=org_id or w.user("ada@corp.com").org_id, ticket_id=ticket_id,
+                        error_code="too_many_deliveries", error="Every worker stopped.", deliveries=6)
+    entry = client().xadd(key(DLQ_STREAM), {"key": "77", "payload": json.dumps(letter.to_json())})
+    return str(entry), ticket_id
+
+
 # Route → (what to do, the actions it must leave behind).
 _ROUTES: dict[tuple[str, str], tuple[Callable[[World], Any], set[str]]] = {
     ("POST", "/auth/register"): (_register, {"org.created", "user.registered"}),
@@ -154,6 +167,8 @@ _ROUTES: dict[tuple[str, str], tuple[Callable[[World], Any], set[str]]] = {
     ("POST", "/admin/tickets/{ticket_id}/comments"): (
         lambda w: w.call("POST", f"/admin/tickets/{w.ticket('escalated')}/comments", w.admin, json={"content": "hi"}),
         {"ticket.comment_added"}),
+    ("POST", "/v2/dlq/{entry_id}/retry"): (
+        lambda w: w.call("POST", f"/v2/dlq/{dead_letter(w)[0]}/retry", w.admin), {"queue.message_retried"}),
     ("POST", "/admin/kb"): (_kb, {"kb.document.created"}),
     ("POST", "/admin/kb/upload"): (
         lambda w: w.call("POST", "/admin/kb/upload", w.admin, files={"file": ("a.txt", b"some long text")}),

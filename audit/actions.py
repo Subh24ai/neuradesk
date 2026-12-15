@@ -11,7 +11,7 @@ _BY_KIND: dict[str, tuple[str, ...]] = {
         "user.registered", "user.verified", "user.profile_updated", "user.deactivated", "user.reactivated",
         "role.granted", "role.revoked", "invite.created", "invite.revoked",
         "auth.code_issued", "auth.code_tried", "auth.password_changed", "auth.session_started", "auth.session_ended",
-        "ticket.created", "ticket.status_changed", "ticket.comment_added",
+        "ticket.created", "ticket.status_changed", "ticket.comment_added", "queue.message_retried",
         "kb.document.created", "kb.document.deleted",
     ),
     "approval": ("approval.requested", "approval.approved", "approval.declined"),

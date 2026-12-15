@@ -65,7 +65,7 @@ async def test_a_queued_ticket_runs_and_is_acknowledged(desk: Desk, agents: Magi
     assert desk.ticket(ticket_id).status == "resolved"
     with desk.session() as db:
         done = db.query(ProcessedMessageModel).one()
-        assert (done.consumer, done.message_id) == ("runs", str(db.query(OutboxModel).one().id))
+        assert (done.consumer, done.message_id) == ("worker", str(db.query(OutboxModel).one().id))
     assert pending_in_group() == 0 and client().xlen(key(RUNS_STREAM)) == 0
 
 

@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 INTAKE_STREAM: str = "nd:intake"
 RUNS_STREAM: str = "nd:runs"
+DLQ_STREAM: str = "nd:dlq"
 
 
 class Message(BaseModel):
@@ -19,7 +20,7 @@ class Message(BaseModel):
 
     SCHEMA: ClassVar[str] = ""
 
-    def payload(self) -> dict[str, Any]:
+    def to_json(self) -> dict[str, Any]:
         """Return the JSON form that is stored and published, with the schema's name and version."""
         return {"schema": self.SCHEMA, **self.model_dump(mode="json")}
 
@@ -82,3 +83,21 @@ class RunCommand(Message):
     attempt: int = 1
     # Set only when a dead-lettered message is retried: the key of the original message.
     idempotency_key: str | None = None
+
+
+class DeadLetter(Message):
+    """A message that was given up on, with enough to retry it (API.md §6.2)."""
+
+    SCHEMA = "neuradesk.dead_letter/1"
+
+    original_stream: str
+    original_id: str
+    key: str
+    payload: dict[str, Any]
+    org_id: str | None
+    ticket_id: str | None
+    error_code: Literal["too_many_deliveries", "malformed_message"]
+    error: str
+    deliveries: int
+    failed_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    traceparent: str | None = None

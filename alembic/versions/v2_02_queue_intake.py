@@ -37,6 +37,7 @@ def upgrade() -> None:
         sa.Column("published_at", sa.DateTime(timezone=True), nullable=True),
     )
     op.create_index("ix_outbox_unpublished", "outbox", ["id"], postgresql_where=sa.text("published_at IS NULL"))
+    op.create_index("ix_outbox_ticket", "outbox", [sa.text("(payload ->> 'ticket_id')")])
     op.create_table(
         "processed_messages",
         sa.Column("consumer", sa.String(30), primary_key=True),

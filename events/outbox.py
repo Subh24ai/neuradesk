@@ -20,7 +20,7 @@ from sqlalchemy.orm import Session
 from core import trace
 from core.db.models import OutboxModel
 from core.redis_client import client, key
-from events.schemas import IntakeEvent, RunCommand
+from events.schemas import DeadLetter, IntakeEvent, RunCommand
 
 log = structlog.get_logger(__name__)
 
@@ -29,10 +29,10 @@ _QUIET_SECONDS: float = 5.0
 _quiet_until: float = 0.0
 
 
-def add(session: Session, stream: str, message: IntakeEvent | RunCommand) -> None:
+def add(session: Session, stream: str, message: IntakeEvent | RunCommand | DeadLetter) -> None:
     """Store a message for ``stream`` in the open transaction."""
     message.traceparent = message.traceparent or trace.traceparent()
-    session.add(OutboxModel(stream=stream, payload=message.payload(), traceparent=message.traceparent))
+    session.add(OutboxModel(stream=stream, payload=message.to_json(), traceparent=message.traceparent))
 
 
 def _locked(session: Session, limit: int) -> list[OutboxModel]:

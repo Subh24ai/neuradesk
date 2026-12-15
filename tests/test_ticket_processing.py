@@ -13,7 +13,7 @@ import pytest
 from sqlalchemy.orm import sessionmaker
 
 from api.models import OrganizationModel, TicketModel, UserModel
-from worker.reconciler import fail_stale_tickets
+from worker.reconciler import reconcile_once
 from worker.runs import claim, process
 
 
@@ -141,23 +141,23 @@ async def test_crash_mid_graph_marks_ticket_failed(processing_db) -> None:
 def test_recovery_leaves_queued_tickets_for_the_worker(processing_db) -> None:
     """A burst backlog: a ticket still 'pending' after the graph timeout is not failed."""
     _seed(processing_db, "tkt-queued", "pending", created_ago_s=600, updated_ago_s=600)
-    fail_stale_tickets()
+    reconcile_once()
     assert _status(processing_db, "tkt-queued") == "pending"
 
 
 def test_recovery_times_out_from_claim_not_creation(processing_db) -> None:
-    """A ticket claimed just now (e.g. a late confirm) is not failed for being old."""
+    """A ticket claimed just now (e.g. a late confirm) is left alone; a dead run is queued again."""
     _seed(processing_db, "tkt-just-claimed", "processing", created_ago_s=900, updated_ago_s=5)
     _seed(processing_db, "tkt-dead-run", "processing", created_ago_s=900, updated_ago_s=900)
-    fail_stale_tickets()
+    reconcile_once()
     assert _status(processing_db, "tkt-just-claimed") == "processing"
-    assert _status(processing_db, "tkt-dead-run") == "failed"
+    assert _status(processing_db, "tkt-dead-run") == "pending"
 
 
 def test_recovery_fails_tickets_stuck_mid_graph(processing_db) -> None:
     """Legacy rows left in an intermediate graph status are recovered too."""
     _seed(processing_db, "tkt-stuck", "retrieving", created_ago_s=900, updated_ago_s=900)
-    fail_stale_tickets()
+    reconcile_once()
     assert _status(processing_db, "tkt-stuck") == "failed"
 
 
@@ -165,5 +165,5 @@ def test_claim_records_claim_time(processing_db) -> None:
     """The claim stamps updated_at so recovery measures time since the run started."""
     _seed(processing_db, "tkt-old", "pending", created_ago_s=900, updated_ago_s=900)
     assert claim("tkt-old")
-    fail_stale_tickets()
+    reconcile_once()
     assert _status(processing_db, "tkt-old") == "processing"

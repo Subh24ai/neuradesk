@@ -12,6 +12,9 @@ from redis.exceptions import ResponseError
 
 from core.redis_client import client, key
 
+# The consumer name in processed_messages. One for all streams: a retried message keeps its key on another stream.
+PROCESSED_BY: str = "worker"
+
 
 @dataclass(frozen=True)
 class Delivery:
@@ -21,6 +24,7 @@ class Delivery:
     group: str
     entry_id: str
     fields: dict[str, str]
+    deliveries: int = 1
 
 
 def _ensure_group(stream: str, group: str) -> None:
@@ -47,6 +51,27 @@ def read(stream: str, group: str, consumer: str, count: int, wait_seconds: float
             _ensure_group(stream, group)  # first use, or Redis lost its data
     entries = reply[0][1] if reply else []
     return [Delivery(stream, group, entry_id, fields) for entry_id, fields in entries]
+
+
+def reclaim(stream: str, group: str, consumer: str, count: int, idle_seconds: float) -> list[Delivery]:
+    """Take over messages that their consumer neither finished nor renewed for ``idle_seconds``."""
+    try:
+        reply: Any = client().xautoclaim(key(stream), group, consumer, int(idle_seconds * 1000), count=count)
+    except ResponseError as exc:
+        if "NOGROUP" in str(exc):
+            return []  # nothing was ever read from this stream
+        raise
+    found = []
+    for entry_id, fields in reply[1]:
+        pending: Any = client().xpending_range(key(stream), group, entry_id, entry_id, 1)
+        deliveries = int(pending[0]["times_delivered"]) if pending else 1
+        found.append(Delivery(stream, group, entry_id, fields, deliveries))
+    return found
+
+
+def renew(delivery: Delivery, consumer: str) -> None:
+    """Show that a message is still being worked on. Doesn't count as a delivery."""
+    client().xclaim(key(delivery.stream), delivery.group, consumer, 0, [delivery.entry_id], justid=True)
 
 
 def ack(delivery: Delivery) -> None:

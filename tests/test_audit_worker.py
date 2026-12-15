@@ -17,7 +17,7 @@ from core.db.models import ActionExecutionModel, AuditEventModel, TicketModel, U
 from tests.desk import Desk
 from tests.test_no_mocks_in_production import _REQUESTS
 from worker import runs
-from worker.reconciler import fail_stale_tickets
+from worker.reconciler import reconcile_once
 
 
 def _events(desk: Desk, action: str) -> list[AuditEventModel]:
@@ -147,7 +147,7 @@ async def test_split_requests_are_audited(desk: Desk) -> None:
         db.commit()
     lease = runs.claim(ticket.id)
     assert lease is not None
-    runs._save(ticket.id, lease, None, state, None, "")
+    runs._save(lease, None, state, None, "")
     with desk.session() as db:
         children = [t.id for t in db.query(TicketModel).filter(TicketModel.id != ticket.id)]
     assert children and [(e.ticket_id, e.data["split_from"]) for e in _events(desk, "ticket.created")] == [
@@ -158,10 +158,10 @@ async def test_a_dead_run_is_audited_when_it_is_failed(desk: Desk) -> None:
     """The reconciler's change has an event."""
     with desk.session() as db:
         user = db.query(UserModel).first()
-        db.add(TicketModel(id="t-dead", user_id=user.id, org_id=user.org_id, raw_text="x", status="processing",
+        db.add(TicketModel(id="t-dead", user_id=user.id, org_id=user.org_id, raw_text="x", status="retrieving",
                            updated_at=datetime.now(UTC) - timedelta(days=1)))
         db.commit()
-    fail_stale_tickets()
+    reconcile_once()
     (event,) = _events(desk, "ticket.status_changed")
     assert (event.actor_id, event.data["after"]) == ("system:reconciler", "failed")
 
@@ -194,7 +194,7 @@ async def test_no_claim_without_its_audit_event(desk: Desk, monkeypatch: pytest.
     with pytest.raises(RuntimeError, match="audit log unavailable"):
         await desk.submit("I forgot my password", "password_reset")
     assert desk.calls == [] and desk.ticket("tkt-target").status == "pending"
-    assert runs.already_done(runs.MessageRef("runs", "1")) is False
+    assert runs.already_done("1") is False
 
 
 # ── The catalogue ─────────────────────────────────────────────────────────────

@@ -52,6 +52,7 @@ from api.models import (
 )
 from api.org import org_router
 from api.routers.audit import router as audit_router
+from api.routers.dlq import router as dlq_router
 from api.routers.health import router as health_router
 from core.config import get_settings
 from core.db.models import InboundEventModel
@@ -184,6 +185,7 @@ app.include_router(admin_router)
 app.include_router(a2a_router)
 app.include_router(audit_router)
 app.include_router(health_router)
+app.include_router(dlq_router)
 
 
 # ── Health ────────────────────────────────────────────────────────────────────

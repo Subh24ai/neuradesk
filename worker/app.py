@@ -44,7 +44,7 @@ async def serve(stop: asyncio.Event) -> None:
             runs.graph = build_graph(checkpointer)
         loops: tuple[Coroutine[Any, Any, None], ...] = (
             consumers.consume_tickets(), questions.answer_questions(), reconciler.relay_outbox(),
-            reconciler.recover_stale_tickets(), _reload_index(), health.serve(),
+            reconciler.reconcile(), _reload_index(), health.serve(),
         )
         tasks = [asyncio.create_task(loop) for loop in loops]
         stopping = asyncio.create_task(stop.wait())

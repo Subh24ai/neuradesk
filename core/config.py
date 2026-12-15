@@ -118,7 +118,6 @@ class Settings(BaseSettings):
     admin_sse_queue_size: int = 64
 
     # ── Background jobs (also readable as env vars independently) ─────────
-    stale_ticket_poll_seconds: int = 300
     # Tickets each server process runs at once. Always kept below the DB pool size
     # (DB_POOL_SIZE), so the API keeps connections for itself.
     worker_concurrency: int = 4

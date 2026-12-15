@@ -8,9 +8,9 @@ from __future__ import annotations
 
 import asyncio
 import os
+import threading
 import uuid
-from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import structlog
@@ -33,6 +33,7 @@ from core.db.session import new_session
 from core.tickets import EMPLOYEE_VISIBLE_REPLY, public_step_output
 from events import admin_feed, outbox, timeline
 from events.schemas import RUNS_STREAM, RunCommand
+from events.streams import PROCESSED_BY
 from notifications.email import send_ticket_notification
 from tracing.langsmith import get_trace_url
 
@@ -70,35 +71,73 @@ def _record(db: Session, ticket: TicketModel, actor: audit.Actor, action: str, *
                  ticket_id=ticket.id, **event)
 
 
-@dataclass(frozen=True)
-class MessageRef:
-    """The queue message a run belongs to: its consumer group and its key."""
-
-    consumer: str
-    key: str
+# A lease is renewed every RENEW_SECONDS; after LEASE_SECONDS without that, another worker may take the ticket.
+RENEW_SECONDS: float = 15.0
+LEASE_SECONDS: float = 45.0
 
 
-def already_done(message: MessageRef) -> bool:
+class Lease:
+    """The right to run one ticket and save its result.
+
+    The lease is the ticket's ``updated_at``: whoever changed it last holds it. Until ``runs`` exists
+    (B4) there is no separate column for it.
+    """
+
+    def __init__(self, ticket_id: str, stamp: datetime) -> None:
+        """Hold ``ticket_id`` since ``stamp``."""
+        self.ticket_id = ticket_id
+        self.stamp = stamp
+        self.lock = threading.Lock()  # renewing and saving must not overlap
+        self.released = False
+
+    def renew(self) -> bool:
+        """Extend the lease. False if another worker, the reconciler or an admin has taken the ticket."""
+        with self.lock:
+            if self.released:
+                return True
+            now = datetime.now(UTC)
+            with new_session() as db:
+                renewed = (
+                    db.query(TicketModel)
+                    .filter(TicketModel.id == self.ticket_id, TicketModel.status == "processing",
+                            TicketModel.updated_at == self.stamp)
+                    .update({"updated_at": now}, synchronize_session=False)
+                )
+                db.commit()
+            if renewed:
+                self.stamp = now
+            return renewed == 1
+
+
+def is_running(ticket: TicketModel) -> bool:
+    """Return whether a live worker holds the ticket."""
+    return ticket.status == "processing" and ticket.updated_at >= datetime.now(UTC) - timedelta(seconds=LEASE_SECONDS)
+
+
+def already_done(message_key: str) -> bool:
     """Return whether this message's work was saved before."""
     with new_session() as db:
-        return db.get(ProcessedMessageModel, (message.consumer, message.key)) is not None
+        return db.get(ProcessedMessageModel, (PROCESSED_BY, message_key)) is not None
 
 
-def claim(ticket_id: str) -> datetime | None:
-    """Atomically move a ticket from 'pending' to 'processing'.
+def claim(ticket_id: str) -> Lease | None:
+    """Take a ticket that is waiting, or whose run died (its lease ran out).
 
     Returns the lease for the single caller that won, so two workers never run the same ticket, and
-    None for everyone else. The lease is the ticket's ``updated_at``: only a run that still holds it
-    may save a result. Raises if the database can't answer; the message then stays in the queue.
+    None for everyone else. Raises if the database can't answer; the message then stays in the queue.
     """
+    now = datetime.now(UTC)
     with new_session() as db:
         ticket = db.get(TicketModel, ticket_id, with_for_update=True)
-        if ticket is None or ticket.status != "pending":
+        if ticket is None:
             return None
-        ticket.updated_at = lease = datetime.now(UTC)
-        set_status(db, ticket, "processing", WORKER)
+        died = ticket.status == "processing" and not is_running(ticket)
+        if ticket.status != "pending" and not died:
+            return None
+        ticket.updated_at = now
+        set_status(db, ticket, "processing", WORKER, **({"why": "lease_expired"} if died else {}))
         db.commit()
-    return lease
+    return Lease(ticket_id, now)
 
 
 def _load_org_context(db: Session, ticket: TicketModel) -> dict[str, Any]:
@@ -190,7 +229,7 @@ def _load(ticket_id: str) -> tuple[TicketState, str] | None:
 
 
 def _save(
-    ticket_id: str, lease: datetime, message: MessageRef | None, final_state: dict[str, Any],
+    lease: Lease, message_key: str | None, final_state: dict[str, Any],
     trace_url: str | None, user_email: str,
 ) -> dict[str, Any]:
     """Persist a finished run and tell the admin dashboard. Returns the ticket's public outcome.
@@ -200,17 +239,18 @@ def _save(
     reconciler or another worker has dealt with it). The message is marked done in the same
     transaction.
     """
+    ticket_id = lease.ticket_id
     final_status = final_state.get("status")
     failed = final_status not in _GRAPH_END_STATUSES
-    with new_session() as db:
+    with lease.lock, new_session() as db:
         ticket = db.get(TicketModel, ticket_id, with_for_update=True)
-        if message is not None:
+        if message_key is not None:
             db.execute(insert(ProcessedMessageModel)
-                       .values(consumer=message.consumer, message_id=message.key).on_conflict_do_nothing())
+                       .values(consumer=PROCESSED_BY, message_id=message_key).on_conflict_do_nothing())
         if ticket is None:
             db.commit()
             return {"status": "failed"}
-        if ticket.status != "processing" or ticket.updated_at != lease:
+        if ticket.status != "processing" or ticket.updated_at != lease.stamp:
             log.warning("ticket.changed_during_run", ticket_id=ticket_id, status=ticket.status)
             db.commit()
             return {"status": ticket.status}
@@ -250,6 +290,7 @@ def _save(
                 "resources": ticket.pending_action["resources"],
             })
         db.commit()
+        lease.released = True
         log.info("ticket.processed", ticket_id=ticket_id, status=ticket.status)
         result = {
             "status": ticket.status,
@@ -267,20 +308,21 @@ def _save(
     return result
 
 
-def _requeue(ticket_id: str, lease: datetime) -> None:
+def _requeue(lease: Lease) -> None:
     """Put a ticket back in the queue when the worker stops in the middle of its run."""
-    with new_session() as db:
-        ticket = db.get(TicketModel, ticket_id, with_for_update=True)
-        if ticket is None or ticket.status != "processing" or ticket.updated_at != lease:
+    with lease.lock, new_session() as db:
+        ticket = db.get(TicketModel, lease.ticket_id, with_for_update=True)
+        if ticket is None or ticket.status != "processing" or ticket.updated_at != lease.stamp:
             return
         set_status(db, ticket, "pending", WORKER, why="worker_stopped")
-        outbox.add(db, RUNS_STREAM, RunCommand(command="start", ticket_id=ticket_id, org_id=ticket.org_id,
+        outbox.add(db, RUNS_STREAM, RunCommand(command="start", ticket_id=ticket.id, org_id=ticket.org_id,
                                                reason="lease_expired"))
         db.commit()
+        lease.released = True
         outbox.publish_soon(db)
 
 
-async def process(ticket_id: str, lease: datetime, message: MessageRef | None = None) -> dict[str, Any]:
+async def process(ticket_id: str, lease: Lease, message_key: str | None = None) -> dict[str, Any]:
     """Run the agent graph for a claimed ticket, save the result and notify. Returns the outcome."""
     loaded = await asyncio.to_thread(_load, ticket_id)
     if loaded is None:
@@ -308,12 +350,12 @@ async def process(ticket_id: str, lease: datetime, message: MessageRef | None = 
     except asyncio.CancelledError:
         # The worker is stopping. Idempotency keys make running it again safe.
         log.warning("ticket.requeued_on_shutdown", ticket_id=ticket_id)
-        _requeue(ticket_id, lease)
+        _requeue(lease)
         raise
     except Exception as exc:
         log.exception("ticket.process_error", ticket_id=ticket_id, error=str(exc))
         final_state["status"] = None
-    result = await asyncio.to_thread(_save, ticket_id, lease, message, final_state, get_trace_url(), user_email)
+    result = await asyncio.to_thread(_save, lease, message_key, final_state, get_trace_url(), user_email)
     await asyncio.to_thread(timeline.end, ticket_id)
 
     # Owner email on resolution (escalations notify from escalation_node).

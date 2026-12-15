@@ -32,7 +32,7 @@ def accept_portal_ticket(session: Session, ticket: TicketModel, external_id: str
     )
     session.add(InboundEventModel(
         id=event.event_id, org_id=event.org_id, source_type="portal", external_id=external_id,
-        received_at=event.received_at, signature_ok=True, payload=event.payload(), ticket_id=ticket.id,
+        received_at=event.received_at, signature_ok=True, payload=event.to_json(), ticket_id=ticket.id,
         outcome="created",
     ))
     outbox.add(session, INTAKE_STREAM, event)

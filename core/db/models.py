@@ -319,7 +319,10 @@ class OutboxModel(Base):
     """A queue message, stored with the change that caused it. Written only by events/outbox.py."""
 
     __tablename__ = "outbox"
-    __table_args__ = (Index("ix_outbox_unpublished", "id", postgresql_where=text("published_at IS NULL")),)
+    __table_args__ = (
+        Index("ix_outbox_unpublished", "id", postgresql_where=text("published_at IS NULL")),
+        Index("ix_outbox_ticket", text("(payload ->> 'ticket_id')")),
+    )
 
     id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
     stream: Mapped[str] = mapped_column(String(30), nullable=False)
