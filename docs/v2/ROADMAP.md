@@ -65,8 +65,8 @@ What the plan does about it: Subhash signs in to the Okta org in the same weekly
 | B | Name | Feature IDs | Days | Built from | Depends on | Status |
 |---|---|---|---|---|---|---|
 | M0 | Take v1 offline and rotate secrets (Subhash runs it) | Decision 11 | outside the cap | — | — | Done (2026-12-15) |
-| B1 | Postgres-only stack, CI baseline, no mocks in production | P7 (local), P8 (part), P9 (part), T13 | 3 | M1 | M0 merge | Built on `v2/b1`; CI run pending the push |
-| B2 | Hash-chained audit, queue, worker split | S10, S13, O2, P1, P2, C8, P10 (slim) | 4 | M3 + M4 | B1 | Not started |
+| B1 | Postgres-only stack, CI baseline, no mocks in production | P7 (local), P8 (part), P9 (part), T13 | 3 | M1 | M0 merge | Done: merged in PR #7, CI green |
+| B2 | Hash-chained audit, queue, worker split | S10, S13, O2, P1, P2, C8, P10 (slim) | 4 | M3 + M4 | B1 | Built on `v2/b2`, not pushed. Open: a fresh install gets a `litellm` that can't call Groq (notes under B2) |
 | B3 | LLM gateway, telemetry, deterministic eval gate | L1, L2, L3 (slim), L5, L6, O9, O1, O3, O4, O5 (slim), O8, L7 (slim), L8, S16 (harness) | 4 | M5 + M6 + M7 | B2 | Not started |
 | B4 | Run engine, tool registry, executor | A5, A6, A9, A10, A12, T1, T14, S3, S12, P6 (local) | 5 | M8 + M9 | B3 | Not started |
 | B5 | Roles, policy engine, approvals, kill switch, rollback | R1, R3, R4, S1, S2 (slim), S4 (slim), S9 (slim), S11 (slim), S15 (slim) | 4 | M2 (roles only) + M10 | B4 | Not started |
@@ -125,6 +125,15 @@ Each entry gives **Features**, **Files**, **Tests**, **Demo** and **Exit check**
   - Every state-changing v1 route writes an audit event.
   - The API image has no ML libraries.
   - `/health` answers while 20 tickets run.
+- **Open: `litellm`.** PyPI no longer has any `litellm` from 1.15 to 1.52, and `dspy==2.5.17` allows at most 1.49.1. A fresh install therefore gets a 2023 version or older: without Groq support (1.14.4, in CI), or one that crashes the worker at start-up (0.6.6, in the worker image). It affects `mainV2` too. `test_installed_litellm_can_call_groq` fails until a working version is pinned. Both candidates send exactly the same triage prompt as before:
+  - `litellm` 1.49.1 from its GitHub tag, pinned by commit.
+  - `litellm` 1.53.1 from PyPI, with DSPy installed without its own version cap.
+- **Built differently, or moved:**
+  - Webhook signatures (part of C8) move to B8 with the webhook. B2 has the event format and de-duplication.
+  - The app's login as `neuradesk_app` moves to B10. The roles and their grants exist and are tested.
+  - `policy.decided` comes with the policy engine (B5), `run_events` and lease columns with B4, OpenTelemetry with B3, and limits per API key with the keys (v2.1).
+  - `make eval` doesn't exist until B3, so no eval ran. B3's first baseline must cover B2, because prompts now have personal data masked.
+  - The API image still serves the built frontend; it has no container of its own.
 
 **B3: LLM gateway, telemetry, deterministic eval gate (4 days)**
 - **Features:** L1, L2, L3 (call records, per-org hard limit, soft-limit alert), L5, L6, O9; O1, O3, O4 (one dashboard), O5 (queue age, error rate, provider down, audit chain broken), O8; L7 (deterministic suites), L8, S16 (harness).

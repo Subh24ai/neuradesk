@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import json
+import threading
+from collections.abc import Iterator
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
@@ -188,3 +192,50 @@ class TestCompiledLoad:
         monkeypatch.setattr("dspy_modules.triage._COMPILED_PATH", bad_file)
         classifier = _get_classifier()
         assert isinstance(classifier, TriageClassifier)
+
+
+# ── The installed DSPy and litellm, without a dummy model ─────────────────────
+
+
+@pytest.fixture
+def fake_groq() -> Iterator[str]:
+    """A local server that answers like Groq's chat API. Yields its base URL."""
+    answer = (
+        "[[ ## category ## ]]\naccount_lock\n\n[[ ## confidence ## ]]\n0.9\n\n"
+        "[[ ## reasoning ## ]]\nAsked to lock an account.\n\n[[ ## completed ## ]]"
+    )
+
+    class _Handler(BaseHTTPRequestHandler):
+        """Give the same answer to every request."""
+
+        def do_POST(self) -> None:
+            """Answer a chat completion."""
+            self.rfile.read(int(self.headers["content-length"]))
+            body = json.dumps({
+                "id": "x", "object": "chat.completion", "created": 1, "model": "test-model",
+                "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": answer}}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            }).encode()
+            self.send_response(200)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: object) -> None:
+            """Keep the test output quiet."""
+
+    server = HTTPServer(("127.0.0.1", 0), _Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{server.server_port}/v1"
+    server.shutdown()
+    server.server_close()
+
+
+def test_installed_litellm_can_call_groq(fake_groq: str) -> None:
+    """The installed litellm knows Groq and works with DSPy.
+
+    Every other test uses a dummy model, so they pass with a litellm that can't make a single call.
+    """
+    dspy.configure(lm=dspy.LM("groq/test-model", api_key="fake", api_base=fake_groq, cache=False, num_retries=0))
+    assert classify("Please lock this account")[0] == "account_lock"

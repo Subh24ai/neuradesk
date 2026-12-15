@@ -43,33 +43,37 @@ pip install -e ".[dev,openai]"      # langchain-openai + openai
 
 ## 3. Running the app
 
-NeuraDesk is three processes: the **main backend** (8000), the **mock enterprise
-API** (8001), and the **frontend** (3000). The backend calls the enterprise API,
-so start that first.
+NeuraDesk is four processes: the **API** (8000), the **worker** that runs the agents,
+the **mock enterprise API** (8001) and the **frontend** (3000). The API and the worker
+share Postgres and Redis. The worker calls the enterprise API, so start that first.
 
 ### Option A — Docker (closest to production)
 
 ```bash
-make dev    # Postgres, Redis, migrations, backend (8000), enterprise mock (8001), frontend (3000)
+make dev    # Postgres, Redis, migrations, API (8000), worker, enterprise mock (8001), frontend (3000)
 make down   # stop it; the database volume is kept
 ```
 
-Redis has no user until B2. Host ports can be changed: see the top of `docker-compose.yml`.
+Host ports can be changed: see the top of `docker-compose.yml`.
 
-### Option B — App on your machine, Postgres in Docker
+### Option B — App on your machine, Postgres and Redis in Docker
 
 ```bash
-docker compose up -d --wait db
+docker compose up -d --wait db redis
 
 # Terminal 1 — enterprise mock API (destructive-op stubs + audit log)
 source .venv/bin/activate
 uvicorn services.enterprise_api:app --port 8001
 
-# Terminal 2 — main backend (migrate first; safe to run every time)
+# Terminal 2 — API (migrate first; safe to run every time)
 source .venv/bin/activate
 python -m scripts.migrate_db && uvicorn api.main:app --reload --port 8000
 
-# Terminal 3 — frontend (Vite dev server, proxies /api, /auth, /ws … to :8000)
+# Terminal 3 — worker (runs the agents; without it tickets stay "pending")
+source .venv/bin/activate
+python -m worker
+
+# Terminal 4 — frontend (Vite dev server, proxies /api, /auth, /ws … to :8000)
 cd frontend && npm install && npm run dev
 ```
 
@@ -86,13 +90,17 @@ Run `python -m scripts.migrate_db` after pulling new code (see §7).
 
 ```
 POST /tickets                      → persists a "pending" ticket, returns 201
-background worker (each process)   → claims queued tickets and runs the LangGraph graph
+                                     and publishes it to the Redis stream nd:runs
+python -m worker                   → takes it from the stream and runs the LangGraph graph
 open  /ws/{ticket_id} (WebSocket)  → watches the ticket, streams per-node events
 ```
 
-The graph runs **only** in the background worker (`_pending_ticket_worker` in
-`api/main.py`), at most `WORKER_CONCURRENCY` tickets at a time and always fewer than
-`DB_POOL_SIZE`. Requests queue work and return: confirming or approving an action sets
+The graph runs **only** in the worker (`worker/runs.py`), at most `WORKER_CONCURRENCY`
+tickets at a time and always fewer than `DB_POOL_SIZE`. The API has no agent code.
+Messages go through the `outbox` table, so a Redis outage delays tickets but loses none.
+If a worker dies, another takes the ticket over after about a minute; a ticket that fails
+5 times is marked `failed` and listed at `GET /v2/dlq`, where an admin can retry it
+(`docs/v2/ARCHITECTURE.md` §9). Requests queue work and return: confirming or approving an action sets
 the ticket back to `pending`. No database connection is held while an agent waits for
 an LLM.
 
@@ -181,7 +189,8 @@ pytest tests/ -k "confirm or otp"     # by keyword
   never read/write your real database and never spend API quota. Each test that needs
   data gets its own copy of a migrated template (`tests/pg.py`), dropped afterwards.
   The server is docker-compose `db-test` (port 5433, in memory); set `TEST_POSTGRES_URL`
-  to use another one. Its database name must end in `_test`. (Live-model quality checks live in
+  to use another one. Its database name must end in `_test`. Redis is `redis-test`
+  (port 6380), or `TEST_REDIS_URL`. (Live-model quality checks live in
   `tests/eval_rag.py`, not pytest.)
 
 **Knowledge coverage (labelled, live LLM)** — 20 questions the sample policies
@@ -245,7 +254,12 @@ The frontend has no test runner, so check this by hand after changing
 | `API_SECRET_KEY` | — | **Required in prod** — JWT signing secret |
 | `DATABASE_URL` | — | **Required.** Postgres only (`postgresql://…`) |
 | `DB_POOL_SIZE` / `DB_MAX_OVERFLOW` | 10 / 20 | Postgres pool tuning |
-| `WORKER_CONCURRENCY` | 4 | Tickets each server process runs at once; capped at `DB_POOL_SIZE` − 1 |
+| `WORKER_CONCURRENCY` | 4 | Tickets each worker runs at once; capped at `DB_POOL_SIZE` − 1 |
+| `WORKER_PORT` | 8080 | Port of the worker's own `GET /health`. Cloud Run's `PORT` also works |
+| `REDIS_URL` | `redis://localhost:6379/0` | Queue, live timeline and rate limits |
+| `REDIS_KEY_PREFIX` | — | Put before every key, for installations that share one Redis |
+| `INTERNAL_HEALTH_TOKEN` | — | Lets a monitor read `/health/deep` as a Bearer token; unset → admins only |
+| `LOG_FORMAT` | — | `json` or `console`. Unset: console in development, JSON elsewhere |
 | `RESOURCE_CATALOG` | see `core/config.py` | JSON: systems a ticket may name, with their other names |
 | `AUTO_GRANT_RESOURCES` | see `core/config.py` | JSON list: low-risk systems granted without approval. Everything else waits for an admin |
 | `LLM_PROVIDER` | `groq` | `groq` \| `anthropic` \| `openai` |
@@ -263,7 +277,7 @@ The frontend has no test runner, so check this by hand after changing
 | `KB_SAMPLE_FALLBACK` | `false` | if an org's own docs don't match, answer from the samples instead of escalating |
 | `LANGCHAIN_TRACING_V2` / `LANGCHAIN_API_KEY` / `LANGCHAIN_PROJECT` | `false` / — / `neuradesk-dev` | LangSmith tracing |
 | `TRUSTED_PROXY_HOPS` | `0` | Proxies in front of the app that append to `X-Forwarded-For`; rate limits key on the real client IP. **Set `1` on Cloud Run** |
-| `RATE_LIMIT_STORAGE_URI` | `memory://` | Shared limit store (e.g. `redis://…`) so limits hold across instances |
+| `RATE_LIMIT_PER_IP` / `RATE_LIMIT_PER_ORG` | `600/minute` / `3000/minute` | General request limits. Counted in Redis, or per process while Redis is down |
 | `ENABLE_API_DOCS` | `false` | `/docs` and `/openapi.json` are off in production unless `true` |
 | `MAX_AUTO_LEAVE_DAYS` | `10` | Leave longer than this (working days) goes to a person |
 | `GROQ_VISION_MODEL` | `qwen/qwen3.8-27b` | Screenshot reading model |
@@ -365,7 +379,9 @@ new knowledge lookup — don't hand-roll a second retrieval path.
   Groq's free tier is ~1,000 requests/day and 8,000 tokens/min (≈ 2–3 tickets/min);
   use a paid tier for real multi-user load. There is currently no Groq vision model
   on the free tier, so screenshot tickets fall back to their text.
-- **Model download on first run** — the first ticket (or `/health/deep`) builds
+- **Tickets stay "pending"** — the worker isn't running, or Redis is down. As an admin,
+  `GET /health/deep` says which.
+- **Model download on first run** — the worker builds
   the retriever and downloads the embedder/cross-encoder. Expect a slow first call.
 - **`HF_HUB_OFFLINE=1`** avoids accidental network calls once models are cached.
 - **A2A endpoints return 503** until `A2A_API_KEY` is set — this is expected; the
@@ -382,31 +398,37 @@ new knowledge lookup — don't hand-roll a second retrieval path.
 
 ## 10. Deployment
 
-The runtime image is built from `infra/Dockerfile` (multi-stage, non-root user).
+There are two images, both multi-stage with a non-root user: `infra/docker/api.Dockerfile`
+(the API and the built frontend, no ML or LLM libraries) and `infra/docker/worker.Dockerfile`
+(the agents, with the search models included).
 `.dockerignore` keeps secrets, the DB, PII backups, and the venv out of the image
 — **keep it tracked**. The app is deployed on GCP Cloud Run; `.gcloudignore`
 controls the source upload.
 
 ```bash
-docker build -f infra/Dockerfile -t neuradesk .
-docker run -p 8000:8000 --env-file .env neuradesk
+docker build -f infra/docker/api.Dockerfile -t neuradesk-api .
+docker build -f infra/docker/worker.Dockerfile -t neuradesk-worker .
+sh scripts/check_api_image.sh neuradesk-api   # fails if an ML or LLM library is in it
+docker run -p 8000:8000 --env-file .env neuradesk-api
+docker run --env-file .env neuradesk-worker
 ```
 
-**Migrations run before the app serves traffic.** The image entrypoint
+**Migrations run before the app serves traffic.** The API image's entrypoint
 (`infra/docker-entrypoint.sh`) runs `python -m scripts.migrate_db` and starts the
 server only if it succeeds, so a failed migration fails the new revision and
 traffic stays on the old one. docker-compose uses a one-shot `migrate` service that
 the backend waits for. If a separate release job migrates instead, set
-`MIGRATE_ON_START=false` on the app: it still refuses to start on an outdated schema.
+`MIGRATE_ON_START=false` on the API: it still refuses to start on an outdated schema.
+The worker never migrates, and also refuses to start on an outdated schema.
 
-On Cloud Run the same image works without extra flags. Keep migrations additive (add a column
+On Cloud Run the worker needs CPU always allocated and at least one instance. Keep migrations additive (add a column
 first, remove the old one a release later), because old and new revisions overlap
 during a rollout.
 
 Before shipping an image, confirm no secret is in it:
 
 ```bash
-docker run --rm neuradesk sh -c 'ls -la /app/.env 2>/dev/null || echo "no .env in image ✓"'
+docker run --rm neuradesk-api sh -c 'ls -la /app/.env 2>/dev/null || echo "no .env in image ✓"'
 ```
 
 ---
@@ -416,8 +438,11 @@ docker run --rm neuradesk sh -c 'ls -la /app/.env 2>/dev/null || echo "no .env i
 ```
 neuradesk/
 ├── agents/          # LangGraph nodes + typed TicketState (the agent workflow)
-├── api/             # FastAPI app: auth, tickets, WebSocket, admin, A2A, models
-├── core/            # config, LLM factory, DSPy config, security (injection guard)
+├── api/             # FastAPI app: auth, tickets, WebSocket, admin, A2A, audit, DLQ, health
+├── worker/          # python -m worker: runs the agents, recovers lost work
+├── events/          # message formats, outbox, Redis Streams, live timeline
+├── audit/           # hash-chained audit log; python -m audit verify
+├── core/            # config, database models, Redis, logging, rate limits, LLM factory, DSPy config, security (injection guard)
 ├── services/        # mock ITSM/HR/IAM enterprise APIs + audit log
 ├── rag/             # hybrid retriever (FAISS + BM25 + cross-encoder) + loader + data/
 ├── dspy_modules/    # DSPy triage signature + compiled classifier + training data
@@ -426,7 +451,7 @@ neuradesk/
 ├── tracing/         # LangSmith helpers
 ├── alembic/         # DB migrations
 ├── frontend/        # React + TypeScript + Vite SPA
-├── infra/           # Dockerfile, Cloud Run config
+├── infra/           # docker/ (API and worker images), API entrypoint
 ├── tests/           # pytest suite + RAGAS eval + load test
 ├── Makefile         # dev, test, lint, typecheck, check, migrate
 ├── mcp_server.py    # MCP stdio tool server (Claude Desktop, etc.)
