@@ -1,4 +1,3 @@
-import os
 import sys
 from logging.config import fileConfig
 
@@ -17,14 +16,13 @@ if config.config_file_name is not None:
 
 # Wire in the app's ORM models for autogenerate support
 from api.models import Base  # noqa: E402
-from core.db_url import mask_db_url  # noqa: E402
+from core.db_url import mask_db_url, require_database_url  # noqa: E402
 
 target_metadata = Base.metadata
 
 # Pull the DB URL from the environment — never hardcoded here
-_db_url = os.getenv("DATABASE_URL", "sqlite:///./neuradesk.db")
 # ConfigParser treats "%" as interpolation, so a URL-encoded password must be escaped.
-config.set_main_option("sqlalchemy.url", _db_url.replace("%", "%%"))
+config.set_main_option("sqlalchemy.url", require_database_url().replace("%", "%%"))
 
 
 def run_migrations_offline() -> None:
@@ -58,7 +56,7 @@ def run_migrations_online() -> None:
         _run_on_connection(supplied)
         return
 
-    url = os.getenv("DATABASE_URL", "sqlite:///./neuradesk.db")
+    url = require_database_url()
     # Never print the raw URL: it carries credentials.
     print(f"[alembic] using database: {mask_db_url(url)}", file=sys.stderr)
     connectable = create_engine(url, poolclass=pool.NullPool)

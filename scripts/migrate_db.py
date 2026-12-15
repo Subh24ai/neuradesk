@@ -68,16 +68,12 @@ def _alembic(db_engine: Engine, action: str, target: str) -> None:
 
 @contextmanager
 def _migration_lock(db_engine: Engine) -> Iterator[None]:
-    """Hold a Postgres session-level advisory lock for the whole migration; no-op elsewhere.
+    """Hold a Postgres session-level advisory lock for the whole migration.
 
     Parallel containers (several replicas starting at once, or an entrypoint plus a
     Helm pre-upgrade Job) then run one after the other: the second waits, sees a
-    versioned database at head and does nothing. SQLite has no concurrent
-    deployments here, so it skips the lock.
+    versioned database at head and does nothing.
     """
-    if db_engine.dialect.name != "postgresql":
-        yield
-        return
     with db_engine.connect().execution_options(isolation_level="AUTOCOMMIT") as lock_conn:
         print(f"migrate_db: waiting for migration lock on {mask_db_url(db_engine.url)}")
         lock_conn.execute(text("SELECT pg_advisory_lock(:key)"), {"key": MIGRATION_LOCK_KEY})
