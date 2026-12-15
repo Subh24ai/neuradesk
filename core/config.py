@@ -11,6 +11,8 @@ from functools import lru_cache
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+import core.logging  # noqa: F401 — every process that reads settings logs without secrets
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
@@ -74,18 +76,40 @@ class Settings(BaseSettings):
     # instead of being recorded automatically (company leave allowances vary).
     max_auto_leave_days: int = 10
 
+    # Systems a ticket may name: canonical name → other names for it. An action only
+    # ever targets one of these. Override with RESOURCE_CATALOG (JSON).
+    resource_catalog: dict[str, list[str]] = {
+        "Adobe": ["Adobe Creative Cloud"], "Confluence": [], "Docker": [], "Excel": [], "Figma": [],
+        "GitHub": [], "GitLab": [], "IntelliJ": [], "Jira": [], "Notion": [], "Outlook": [],
+        "Postman": [], "Salesforce": [], "Slack": [], "Tableau": [],
+        "Teams": ["Microsoft Teams", "MS Teams"], "VS Code": ["VSCode", "Visual Studio Code"],
+        "Word": [], "Zoom": [], "VPN": ["corporate VPN", "company VPN"],
+        "Finance shared drive": ["Finance drive", "Finance share"],
+        "HR shared drive": ["HR drive"], "Marketing shared drive": ["Marketing drive"],
+        "Production": ["prod", "production database", "prod database", "prod db"],
+        "HR salary database": ["HR salary DB", "salary database", "HR database"],
+        "AWS billing": ["AWS billing account", "AWS billing console"],
+        "AWS": ["Amazon Web Services"], "Payroll": [],
+    }
+
+    # Access is default-deny: only these low-risk systems (catalogue names) are granted
+    # without an administrator's approval. Override with AUTO_GRANT_RESOURCES (JSON).
+    auto_grant_resources: list[str] = [
+        "Confluence", "Excel", "Figma", "Jira", "Notion", "Outlook", "Postman", "Slack",
+        "Teams", "Word", "Zoom",
+    ]
+
     # ── Auth ──────────────────────────────────────────────────────────────
     token_expire_minutes: int = 480
 
     # ── Admin SSE ─────────────────────────────────────────────────────────
     admin_sse_queue_size: int = 64
 
-    # ── WebSocket ticket poll ─────────────────────────────────────────────
-    ticket_poll_attempts: int = 10
-    ticket_poll_interval: float = 0.2
-
     # ── Background jobs (also readable as env vars independently) ─────────
     stale_ticket_poll_seconds: int = 300
+    # Tickets each server process runs at once. Always kept below the DB pool size
+    # (DB_POOL_SIZE), so the API keeps connections for itself.
+    worker_concurrency: int = 4
     # A ticket still queued ('pending') after this long means no worker has been
     # alive to run it; only then is it failed. Queued tickets are otherwise left
     # for the worker, however long a burst takes to drain.

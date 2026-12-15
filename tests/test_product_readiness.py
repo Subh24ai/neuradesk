@@ -301,7 +301,7 @@ def test_failure_messages_are_written_for_employees() -> None:
     from api import main
 
     for msg in (main._FAILED_MESSAGE,):
-        assert "graph" not in msg.lower() and "submit" in msg.lower()
+        assert "graph" not in msg.lower() and "support team" in msg.lower()
 
 
 def test_unreadable_pdf_error_does_not_leak_parser_details(test_client) -> None:

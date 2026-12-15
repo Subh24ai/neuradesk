@@ -53,6 +53,7 @@ interface Stats {
   processing: number
   failed: number
   awaiting_confirmation: number
+  awaiting_approval: number
   cancelled: number
 }
 
@@ -87,7 +88,12 @@ type Toast = (msg: string, v?: 'success' | 'error' | 'info') => void
 const ADMIN_STATUS_LABEL: Record<string, string> = {
   escalated: 'Needs review',
   awaiting_confirmation: 'Waiting on employee',
+  awaiting_approval: 'Needs your approval',
 }
+
+/** Statuses an admin has to act on. */
+const REVIEW_STATUSES = ['escalated', 'awaiting_approval', 'failed']
+const reviewCount = (s: Stats) => s.escalated + s.awaiting_approval + s.failed
 
 function adminStatusLabel(status: string): string {
   return ADMIN_STATUS_LABEL[status] ?? statusMeta(status).label
@@ -187,6 +193,22 @@ function ResolvePanel({ ticket, token, onDone, onToast }: {
     }
   }
 
+  async function decideAccess(decision: 'approve' | 'reject') {
+    setSaving(true); setError(null)
+    try {
+      const r = await fetch(`/admin/tickets/${ticket.ticket_id}/${decision}`, {
+        method: 'POST', headers: { Authorization: `Bearer ${token}` },
+      })
+      if (!r.ok) throw new Error((await r.json()).detail?.error ?? `HTTP ${r.status}`)
+      onDone(await r.json())
+      onToast?.(decision === 'approve' ? 'Approved — access is being granted.' : 'Request declined.', 'success')
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Failed to update')
+    } finally {
+      setSaving(false)
+    }
+  }
+
   async function postComment() {
     if (!newComment.trim()) return
     setPosting(true)
@@ -218,6 +240,25 @@ function ResolvePanel({ ticket, token, onDone, onToast }: {
           )}
         </div>
       </div>
+
+      {ticket.status === 'awaiting_approval' && (
+        <div className="flex flex-wrap gap-2">
+          <button
+            onClick={() => decideAccess('approve')}
+            disabled={saving}
+            className="rounded-lg bg-emerald-600 px-4 py-2 text-xs font-bold text-white shadow-sm transition-colors hover:bg-emerald-700 disabled:opacity-50"
+          >
+            Approve access
+          </button>
+          <button
+            onClick={() => decideAccess('reject')}
+            disabled={saving}
+            className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-2 text-xs font-bold text-rose-700 transition-colors hover:bg-rose-100 disabled:opacity-50"
+          >
+            Decline
+          </button>
+        </div>
+      )}
 
       <div>
         <label htmlFor={`reply-${ticket.ticket_id}`} className="mb-1.5 block text-xs font-bold text-slate-700">Reply to employee</label>
@@ -988,7 +1029,7 @@ function ReviewQueue({ tickets, loading, token, onToast, onChanged }: {
 
 const ALL_FILTERS: { key: string; label: string; statuses: string[]; count: (s: Stats) => number }[] = [
   { key: 'all', label: 'All', statuses: [], count: (s) => s.total },
-  { key: 'review', label: 'Needs review', statuses: ['escalated'], count: (s) => s.escalated },
+  { key: 'review', label: 'Needs review', statuses: REVIEW_STATUSES, count: reviewCount },
   { key: 'waiting', label: 'Waiting on employee', statuses: ['awaiting_confirmation'], count: (s) => s.awaiting_confirmation },
   { key: 'resolved', label: 'Resolved', statuses: ['resolved'], count: (s) => s.resolved },
   { key: 'progress', label: 'In progress', statuses: ['pending', 'processing'], count: (s) => s.pending + s.processing },
@@ -1284,7 +1325,7 @@ export default function AdminDashboard({ token, currentUserId, onNewTicket, onTo
 
   const loadQueue = useCallback(async () => {
     try {
-      const r = await fetch('/admin/tickets?status=escalated&limit=100', { headers: { Authorization: `Bearer ${token}` } })
+      const r = await fetch(`/admin/tickets?status=${REVIEW_STATUSES.join(',')}&limit=100`, { headers: { Authorization: `Bearer ${token}` } })
       if (r.ok) setQueue((await r.json()).tickets ?? [])
     } finally {
       setQueueLoading(false)
@@ -1343,7 +1384,7 @@ export default function AdminDashboard({ token, currentUserId, onNewTicket, onTo
         es.onmessage = (e: MessageEvent) => {
           try {
             const ev = JSON.parse(e.data as string) as Partial<TicketRow>
-            if (ev.status === 'escalated') onToast?.(`New ticket needs review${ev.user_email ? ` — ${ev.user_email}` : ''}`, 'info')
+            if (REVIEW_STATUSES.includes(ev.status ?? '')) onToast?.(`New ticket needs review${ev.user_email ? ` — ${ev.user_email}` : ''}`, 'info')
           } catch { /* ignore malformed events */ }
           setLive(true)
           refreshAll()
@@ -1427,8 +1468,8 @@ export default function AdminDashboard({ token, currentUserId, onNewTicket, onTo
 
       {s && (
         <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-          <Kpi label="Needs review" value={String(s.escalated)} icon={I.shield}
-            tone={s.escalated > 0 ? 'rose' : 'emerald'} sub={s.escalated > 0 ? 'Waiting for your team' : 'All clear'}
+          <Kpi label="Needs review" value={String(reviewCount(s))} icon={I.shield}
+            tone={reviewCount(s) > 0 ? 'rose' : 'emerald'} sub={reviewCount(s) > 0 ? 'Waiting for your team' : 'All clear'}
             onClick={() => setTab('review')} />
           <Kpi label="Resolved automatically" value={autoRate} icon={I.bolt} tone="emerald"
             sub={s.total > 0 ? `${s.auto_resolved} of ${s.total} with no human effort` : 'No tickets yet'} />

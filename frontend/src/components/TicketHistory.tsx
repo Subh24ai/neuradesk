@@ -12,7 +12,7 @@ export type HistoryFilter = 'all' | 'action' | 'in_progress' | 'resolved' | 'esc
 interface Props {
   token: string
   onNewTicket: () => void
-  /** Open New Ticket with this text pre-filled (resubmit, or a quick-start template). */
+  /** Open New Ticket with this text pre-filled (a quick-start template). */
   onRetry?: (text: string) => void
   onToast?: (message: string, variant?: 'success' | 'error' | 'info') => void
   /** Open with this filter selected (e.g. 'action' from the "needs your confirmation" alert). */
@@ -30,7 +30,7 @@ const FILTERS: { key: HistoryFilter; label: string; statuses: string[] }[] = [
   { key: 'action', label: 'Needs action', statuses: ['awaiting_confirmation'] },
   { key: 'in_progress', label: 'In progress', statuses: ['pending', 'processing'] },
   { key: 'resolved', label: 'Resolved', statuses: ['resolved'] },
-  { key: 'escalated', label: 'With support', statuses: ['escalated'] },
+  { key: 'escalated', label: 'With support', statuses: ['escalated', 'awaiting_approval'] },
   { key: 'failed', label: 'Failed', statuses: ['failed'] },
 ]
 
@@ -108,11 +108,10 @@ function CopyButton({ text }: { text: string }) {
   )
 }
 
-function Outcome({ t, onDecide, deciding, onRetry }: {
+function Outcome({ t, onDecide, deciding }: {
   t: TicketSummary
   onDecide: (id: string, d: 'confirm-action' | 'cancel') => void
   deciding: boolean
-  onRetry?: (text: string) => void
 }) {
   const meta = statusMeta(t.status)
   if (meta.inProgress) {
@@ -146,13 +145,11 @@ function Outcome({ t, onDecide, deciding, onRetry }: {
     return (
       <div>
         <p className="text-sm text-red-800">{t.escalation_reason ?? 'We couldn’t process this request.'}</p>
-        {onRetry && t.raw_text && (
-          <button onClick={() => onRetry(t.raw_text!)} className="mt-2.5 rounded-lg border border-red-200 bg-white px-3 py-1.5 text-xs font-semibold text-red-700 hover:border-red-300">
-            Resubmit this request
-          </button>
-        )}
       </div>
     )
+  }
+  if (t.status === 'awaiting_approval') {
+    return <p className="text-sm text-amber-900">{t.escalation_reason ?? 'This request is waiting for an administrator’s approval.'}</p>
   }
   if (t.status === 'escalated') {
     return (
@@ -199,14 +196,13 @@ function SupportMessages({ ticketId, token }: { ticketId: string; token: string 
   )
 }
 
-function TicketRow({ t, token, isOpen, onToggle, onDecide, deciding, onRetry }: {
+function TicketRow({ t, token, isOpen, onToggle, onDecide, deciding }: {
   t: TicketSummary
   token: string
   isOpen: boolean
   onToggle: () => void
   onDecide: (id: string, d: 'confirm-action' | 'cancel') => void
   deciding: boolean
-  onRetry?: (text: string) => void
 }) {
   const meta = statusMeta(t.status)
   const category = t.category ? (CATEGORY_LABEL[t.category] ?? t.category) : null
@@ -214,7 +210,7 @@ function TicketRow({ t, token, isOpen, onToggle, onDecide, deciding, onRetry }: 
     meta.needsAction ? 'border-rose-200 bg-rose-50'
     : meta.inProgress ? 'border-indigo-100 bg-indigo-50'
     : t.status === 'failed' ? 'border-red-100 bg-red-50'
-    : t.status === 'escalated' ? 'border-amber-100 bg-amber-50'
+    : ['escalated', 'awaiting_approval'].includes(t.status) ? 'border-amber-100 bg-amber-50'
     : 'border-emerald-100 bg-emerald-50/60'
 
   return (
@@ -239,7 +235,7 @@ function TicketRow({ t, token, isOpen, onToggle, onDecide, deciding, onRetry }: 
         <div className="space-y-3 border-t border-slate-100 bg-slate-50/50 px-4 py-4 sm:px-5 fade-in">
           <div className={`rounded-xl border px-4 py-3 ${outcomeTone}`}>
             <p className="mb-1.5 text-[11px] font-bold uppercase tracking-wide text-slate-500">Outcome</p>
-            <Outcome t={t} onDecide={onDecide} deciding={deciding} onRetry={onRetry} />
+            <Outcome t={t} onDecide={onDecide} deciding={deciding} />
           </div>
           {t.admin_note && t.admin_note !== t.resolution && (
             <div className="rounded-xl border border-violet-100 bg-violet-50 px-4 py-3">
@@ -329,7 +325,7 @@ export default function TicketHistory({ token, onNewTicket, onRetry, onToast, in
     const err = await decideTicket(ticketId, token, decision)
     setDeciding(null)
     if (err) onToast?.(err, 'error')
-    else onToast?.(decision === 'confirm-action' ? 'Confirmed — action completed.' : 'Cancelled — passed to the support team.', 'success')
+    else onToast?.(decision === 'confirm-action' ? 'Confirmed — we’re carrying it out now.' : 'Cancelled — passed to the support team.', 'success')
     await Promise.all([loadSummary(), loadList(offset, true)])
   }
 
@@ -486,7 +482,6 @@ export default function TicketHistory({ token, onNewTicket, onRetry, onToast, in
                     onToggle={() => setExpanded(expanded === t.ticket_id ? null : t.ticket_id)}
                     onDecide={handleDecide}
                     deciding={deciding === t.ticket_id}
-                    onRetry={onRetry}
                   />
                 ))}
               </ul>

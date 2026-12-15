@@ -20,7 +20,9 @@ def upgrade() -> None:
         'invites',
         sa.Column('id', sa.String(36), primary_key=True),
         sa.Column('org_id', sa.String(36), sa.ForeignKey('organizations.id'), nullable=False),
-        sa.Column('code', sa.String(64), nullable=False, unique=True),
+        # Uniqueness comes from ix_invites_code below (as in the model); a column-level
+        # unique=True here also made a redundant invites_code_key constraint on Postgres.
+        sa.Column('code', sa.String(64), nullable=False),
         sa.Column('created_by', sa.String(36), sa.ForeignKey('users.id'), nullable=False),
         sa.Column('note', sa.String(200), nullable=True),
         sa.Column('used_at', sa.DateTime(timezone=True), nullable=True),

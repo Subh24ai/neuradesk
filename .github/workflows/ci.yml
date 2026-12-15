@@ -10,12 +10,24 @@ jobs:
   test:
     runs-on: ubuntu-latest
 
+    # Migration tests also run on Postgres. The password holds a "%" on purpose.
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_PASSWORD: "p%w@x"
+          POSTGRES_DB: neuradesk_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+
     env:
       # Test-safe overrides — no real secrets needed for pytest.
       LANGCHAIN_TRACING_V2: "false"
       ENTERPRISE_API_SECRET: "test-enterprise-secret"
       API_SECRET_KEY: "test-api-secret-key-32chars!!"
       ENTERPRISE_API_BASE_URL: "http://localhost:8001"
+      TEST_POSTGRES_URL: "postgresql://postgres:p%25w%40x@localhost:5432/neuradesk_test"
       # GROQ vars used only for the RAGAS eval step (gated below).
       GROQ_MODEL: "openai/gpt-oss-20b"
 

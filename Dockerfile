@@ -66,4 +66,6 @@ USER appuser
 
 EXPOSE 8000
 
+# Bring the schema to head, then run CMD. The server never starts if migration fails.
+ENTRYPOINT ["sh", "/app/infra/docker-entrypoint.sh"]
 CMD ["uvicorn", "api.main:app", "--host", "0.0.0.0", "--port", "8000"]

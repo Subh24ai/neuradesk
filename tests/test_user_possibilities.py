@@ -162,9 +162,9 @@ async def test_access_payload_uses_requested_resource() -> None:
     st = _state(category="access_request", intent="access_request", status="acting",
                 raw_text="I need access to the Finance shared drive",
                 entities={"resource": "Finance shared drive"})
-    with patch("agents.action_node._post_enterprise", new_callable=AsyncMock, return_value={"success": True}) as post:
-        await action_node(st)  # type: ignore[arg-type]
-    assert post.call_args[0][1]["resource"] == "Finance shared drive"
+    out = await action_node(st)  # type: ignore[arg-type]
+    assert out["status"] == "awaiting_approval"
+    assert out["pending_action"]["calls"][0]["payload"]["resource"] == "Finance shared drive"
 
 
 # ── Several requests in one ticket ───────────────────────────────────────────
@@ -347,9 +347,10 @@ def test_guidance_prompt_states_exactly_what_was_done() -> None:
 ])
 def test_access_request_lists_each_resource(text: str, resources: list[str]) -> None:
     """'Jira and Confluence' is two systems, not one called 'Jira and Confluence'."""
-    from agents.action_node import _requested_resources
+    from agents.targets import resolve_resources
 
-    assert _requested_resources(_extract_entities(text)) == resources
+    found = resolve_resources(text)
+    assert [*found["known"], *found["unknown"]] == resources
 
 
 @pytest.mark.asyncio

@@ -10,6 +10,7 @@ from datetime import UTC, date, datetime, timedelta
 import structlog
 
 from agents.state import TicketState
+from agents.targets import RESOURCE_PHRASE, names_someone_else
 from core.config import get_settings
 from core.security import apply_injection_guard, input_guard
 from dspy_modules.triage import classify
@@ -139,7 +140,7 @@ def _extract_entities(text: str) -> dict[str, str]:
         entities["start_date"] = start.isoformat()
         entities["end_date"] = end.isoformat()
     entities["leave_type"] = _leave_type(text)
-    res = _RESOURCE_RE.search(text)
+    res = RESOURCE_PHRASE.search(text)
     if res:
         entities["resource"] = res.group("r").strip(" ,")
 
@@ -220,15 +221,6 @@ def _leave_type(text: str) -> str:
         if pattern.search(text):
             return kind
     return "annual"
-
-
-# "access to the Finance shared drive for the Q3 audit" → "Finance shared drive"
-_RESOURCE_RE: re.Pattern[str] = re.compile(
-    r"\baccess\s+(?:to|for|on)\s+(?:the\s+|our\s+|my\s+|a\s+)?"
-    r"(?P<r>[A-Za-z0-9][\w&.,'\- ]{0,80}?)"
-    r"(?=,?\s+(?:for|so|because|as|since|by|to|in\s+order|please|asap|today|tomorrow)\b|[.;!?]|$)",
-    re.IGNORECASE,
-)
 
 
 # ── Date extraction ───────────────────────────────────────────────────────────
@@ -393,6 +385,15 @@ def parse_leave_dates(text: str, today: date | None = None) -> tuple[str, str] |
     return (span[1].isoformat(), span[2].isoformat()) if span else None
 
 
+def _concerns_someone_else(text: str, state: TicketState) -> bool:
+    """True when a ticket names another person, or when that can't be checked."""
+    try:
+        return names_someone_else(text, state.get("user_id") or "", state.get("org_id")) is not None
+    except Exception as exc:
+        log.exception("intake_node.member_lookup_failed", error=str(exc))
+        return True
+
+
 # ── Priority assignment ───────────────────────────────────────────────────────
 
 
@@ -483,7 +484,13 @@ def intake_node(state: TicketState) -> TicketState:
     extra_requests: list[str] = []
     # Never split a ticket flagged as an injection attempt: it goes to a human
     # whole, and classifying its fragments only spends (and fails) LLM calls.
-    split = None if input_guard(raw_text) or input_guard(classify_text) else _split_requests(classify_text)
+    # Never split one that names another person either: "Bob is locked out. Also reset
+    # the password" would leave a fragment that looks like the requester's own.
+    keep_whole = bool(
+        input_guard(raw_text) or input_guard(classify_text)
+        or _concerns_someone_else(classify_text, state)
+    )
+    split = None if keep_whole else _split_requests(classify_text)
     if split is not None:
         primary_text, category, raw_confidence, extra_requests = split
         extracted_text = classify_text = primary_text

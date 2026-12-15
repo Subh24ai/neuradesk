@@ -20,9 +20,10 @@ import os
 from slowapi import Limiter
 from starlette.requests import Request
 
+from core.env import is_development
+
 _TRUSTED_HOPS: int = int(os.getenv("TRUSTED_PROXY_HOPS", "0") or 0)
 _STORAGE_URI: str = os.getenv("RATE_LIMIT_STORAGE_URI", "memory://")
-_ENABLED: bool = os.getenv("APP_ENV", "development") == "production"
 
 
 def client_ip(request: Request) -> str:
@@ -37,5 +38,5 @@ def client_ip(request: Request) -> str:
 
 
 def make_limiter() -> Limiter:
-    """A limiter keyed on the real client IP; enabled in production only."""
-    return Limiter(key_func=client_ip, enabled=_ENABLED, storage_uri=_STORAGE_URI)
+    """A limiter keyed on the real client IP; on unless APP_ENV is "development"."""
+    return Limiter(key_func=client_ip, enabled=not is_development(), storage_uri=_STORAGE_URI)

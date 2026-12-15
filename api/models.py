@@ -8,7 +8,17 @@ from typing import Any
 
 from dotenv import load_dotenv
 from pydantic import BaseModel, EmailStr, Field, field_validator
-from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, String, Text, create_engine
+from sqlalchemy import (
+    JSON,
+    Boolean,
+    DateTime,
+    Float,
+    ForeignKey,
+    Integer,
+    String,
+    Text,
+    create_engine,
+)
 from sqlalchemy import true as sa_true
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 
@@ -134,6 +144,11 @@ class TicketModel(Base):
     admin_note: Mapped[str | None] = mapped_column(Text, nullable=True)
     assignee_group: Mapped[str | None] = mapped_column(String(50), nullable=True)
     priority: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    # The exact enterprise calls awaiting confirmation or approval (agents.state.PendingAction).
+    pending_action: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    # Who gave the go-ahead for it, and when: the owner, or an admin for access requests.
+    authorized_by: Mapped[str | None] = mapped_column(String(36), ForeignKey("users.id"), nullable=True)
+    authorized_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     resolved_by: Mapped[str | None] = mapped_column(String(36), ForeignKey("users.id"), nullable=True)
     image_url: Mapped[str | None] = mapped_column(String(1000), nullable=True)
     trace_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
@@ -147,6 +162,27 @@ class TicketModel(Base):
         nullable=False,
         default=lambda: datetime.now(UTC),
         onupdate=lambda: datetime.now(UTC),
+    )
+
+
+class ActionExecutionModel(Base):
+    """One enterprise action per idempotency key. See agents/executions.py."""
+
+    __tablename__ = "action_executions"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    idempotency_key: Mapped[str] = mapped_column(String(255), unique=True, nullable=False, index=True)
+    # Not a foreign key: the record must outlive the ticket.
+    ticket_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
+    endpoint: Mapped[str] = mapped_column(String(100), nullable=False)
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="started")  # succeeded | failed
+    response: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)  # secrets removed
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False,
+        default=lambda: datetime.now(UTC), onupdate=lambda: datetime.now(UTC),
     )
 
 

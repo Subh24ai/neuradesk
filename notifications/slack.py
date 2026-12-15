@@ -3,11 +3,28 @@
 import httpx
 import structlog
 
+from api.models import OrgConfigModel, SessionLocal
 from core.config import get_settings
 
 _cfg = get_settings()
 
 log = structlog.get_logger(__name__)
+
+
+def org_webhook_url(org_id: str | None) -> str | None:
+    """Return the organisation's Slack webhook URL, or None.
+
+    Looked up when an alert is sent because the URL is a credential: it must not
+    travel through agent state, which is traced and checkpointed.
+    """
+    if not org_id:
+        return None
+    db = SessionLocal()
+    try:
+        config = db.get(OrgConfigModel, org_id)
+        return config.slack_webhook_url if config else None
+    finally:
+        db.close()
 
 
 def send_slack_escalation(

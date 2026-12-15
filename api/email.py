@@ -10,6 +10,7 @@ from html import escape as _esc
 import structlog
 
 from core.config import get_settings
+from core.env import is_development
 
 _cfg = get_settings()
 
@@ -36,11 +37,6 @@ class EmailNotConfiguredError(RuntimeError):
     """Raised when an email that must be delivered (e.g. a sign-in code) cannot be."""
 
 
-def _is_production() -> bool:
-    """True when running with APP_ENV=production (read per call, like the SMTP vars)."""
-    return os.getenv("APP_ENV", "development") == "production"
-
-
 def _send(to: str, subject: str, text_body: str, html_body: str, *, required: bool = False) -> None:
     """Send a MIME email via SMTP STARTTLS.
 
@@ -54,7 +50,7 @@ def _send(to: str, subject: str, text_body: str, html_body: str, *, required: bo
     password = _SMTP_PASS()
 
     if not host or not user or not password:
-        if _is_production():
+        if not is_development():
             log.error("smtp.not_configured", subject=subject, required=required,
                       hint="Set SMTP_HOST/SMTP_USER/SMTP_PASS — emails are not being delivered")
             if required:

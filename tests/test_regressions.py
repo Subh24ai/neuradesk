@@ -118,21 +118,22 @@ async def test_request_about_someone_else_escalates(text: str) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("text", [
-    "I forgot my password and I'm locked out of my laptop",
-    "Please install Figma, my manager's approval is attached",
-    "I need access to my team's shared drive",
-    "Reset my password for Outlook",
-    "Reset the password for my Jira account",
-    "Let's reset my password, it's expired",
-    "Please install Figma, I need it for my manager's review",
-    "Reset the password on my user account",
-    "I need access for a client project",
+@pytest.mark.parametrize(("text", "intent"), [
+    ("I forgot my password and I'm locked out of my laptop", "password_reset"),
+    ("Please install Figma, my manager's approval is attached", "software_install"),
+    ("I need access to my team's Jira", "access_request"),
+    ("Reset my password for Outlook", "password_reset"),
+    ("Reset the password for my Jira account", "password_reset"),
+    ("Let's reset my password, it's expired", "password_reset"),
+    ("Please install Figma, I need it for my manager's review", "software_install"),
+    ("Reset the password on my user account", "password_reset"),
+    ("I need Jira access for a client project", "access_request"),
 ])
-async def test_own_requests_still_run_automatically(text: str) -> None:
+async def test_own_requests_still_run_automatically(text: str, intent: str) -> None:
     """Everyday self-service phrasing is not mistaken for a third-party request."""
     with patch("agents.action_node._post_enterprise", return_value={"success": True}) as post:
-        result = await action_node(_reset_state(text))  # type: ignore[arg-type]
+        state = {**_reset_state(text), "category": intent, "intent": intent}
+        result = await action_node(state)  # type: ignore[arg-type]
     post.assert_called_once()
     assert result["status"] == "resolved"
 

@@ -29,8 +29,8 @@ log = structlog.get_logger(__name__)
 
 def _should_escalate(state: TicketState) -> Literal["escalation_node", "__end__"]:
     """Routing function executed after action_node."""
-    if state.get("status") == "awaiting_confirmation":
-        return "__end__"  # halt graph; user must confirm via POST /tickets/{id}/confirm-action
+    if state.get("status") in ("awaiting_confirmation", "awaiting_approval"):
+        return "__end__"  # halt graph until the owner confirms or an admin approves
     if state.get("status") == "escalated":
         return "escalation_node"
     if state.get("status") == "resolved":
@@ -118,11 +118,15 @@ def build_initial_state(
     raw_image_b64: str | None = None,
     support_email: str | None = None,
     user_email: str | None = None,
-    slack_webhook_url: str | None = None,
+    ticket_id: str | None = None,
 ) -> TicketState:
-    """Construct a blank TicketState ready to be fed into the graph."""
+    """Construct a blank TicketState ready to be fed into the graph.
+
+    ``ticket_id`` is the database id: notifications show it and idempotency keys are
+    built from it. Only callers without a stored ticket may leave it out.
+    """
     return {  # type: ignore[return-value]
-        "ticket_id": str(uuid.uuid4()),
+        "ticket_id": ticket_id or str(uuid.uuid4()),
         "user_id": user_id,
         "created_at": datetime.now(UTC),
         "trace_id": str(uuid.uuid4()),
@@ -141,7 +145,9 @@ def build_initial_state(
         "kb_grounded": None,
         "action_taken": None,
         "action_result": None,
+        "pending_action": None,
         "action_confirmed": None,
+        "action_approved": None,
         "resolution": None,
         "escalated": None,
         "escalation_reason": None,
@@ -152,7 +158,6 @@ def build_initial_state(
         "org_api_url": org_api_url,
         "support_email": support_email,
         "user_email": user_email,
-        "slack_webhook_url": slack_webhook_url,
         "status": "triaging",
         "error": None,
         "trace_url": None,

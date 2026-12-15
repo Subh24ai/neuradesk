@@ -196,6 +196,7 @@ def org_stats(
         "pending": _count("pending"),
         "failed": _count("failed"),
         "awaiting_confirmation": _count("awaiting_confirmation"),
+        "awaiting_approval": _count("awaiting_approval"),
         "cancelled": _count("cancelled"),
     }
 
@@ -237,6 +238,76 @@ def resolve_ticket(
     db.refresh(ticket)
 
     log.info("admin.ticket_resolved", ticket_id=ticket_id, status=req.status, admin=current_user.id)
+    return _orm_to_response(ticket, db)
+
+
+# ── Access approval ───────────────────────────────────────────────────────────
+
+def _decide_access(ticket_id: str, admin: UserModel, db: Session, values: dict[str, Any]) -> TicketModel:
+    """Atomically move an org ticket out of 'awaiting_approval'. 404 / 409 when that isn't possible."""
+    _require_admin(admin)
+    ticket = db.get(TicketModel, ticket_id)
+    if not ticket or ticket.org_id != admin.org_id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"error": "Ticket not found", "code": "TICKET_NOT_FOUND"},
+        )
+    if values["status"] == "pending" and ticket.user_id == admin.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"error": "Another administrator must approve your own request.", "code": "SELF_APPROVAL"},
+        )
+    changed = (
+        db.query(TicketModel)
+        .filter(TicketModel.id == ticket_id, TicketModel.status == "awaiting_approval")
+        .update({**values, "updated_at": datetime.now(UTC)}, synchronize_session=False)
+    )
+    db.commit()
+    if not changed:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"error": "This request is no longer waiting for approval", "code": "INVALID_TICKET_STATUS"},
+        )
+    db.refresh(ticket)
+    return ticket
+
+
+@admin_router.post(
+    "/tickets/{ticket_id}/approve",
+    response_model=TicketResponse,
+    summary="Approve an access request (admin only, not your own)",
+)
+def approve_access(
+    ticket_id: str,
+    current_user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> TicketResponse:
+    """Queue the stored access request; the background worker grants exactly that."""
+    ticket = _decide_access(ticket_id, current_user, db, {
+        "status": "pending", "authorized_by": current_user.id, "authorized_at": datetime.now(UTC),
+        "escalation_reason": None,
+    })
+    log.info("admin.access_approved", ticket_id=ticket_id, admin=current_user.id)
+    return _orm_to_response(ticket, db)
+
+
+@admin_router.post(
+    "/tickets/{ticket_id}/reject",
+    response_model=TicketResponse,
+    summary="Decline an access request (admin only)",
+)
+def reject_access(
+    ticket_id: str,
+    current_user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> TicketResponse:
+    """Close the request without granting anything."""
+    ticket = _decide_access(ticket_id, current_user, db, {
+        "status": "cancelled", "pending_action": None, "resolved_by": current_user.id,
+        "escalation_reason": None,
+        "resolution": "An administrator declined this access request. Nothing was changed.",
+    })
+    log.info("admin.access_rejected", ticket_id=ticket_id, admin=current_user.id)
     return _orm_to_response(ticket, db)
 
 
@@ -442,7 +513,7 @@ async def upload_kb_doc(
             detail={"error": "Uploaded file is empty", "code": "EMPTY_FILE"},
         )
 
-    content = _extract_text(filename, raw)
+    content = await asyncio.to_thread(_extract_text, filename, raw)
     doc_title = (title.strip() if title and title.strip() else filename.rsplit(".", 1)[0])[:255]
 
     doc = OrgKnowledgeDocModel(
