@@ -16,6 +16,7 @@ _BY_KIND: dict[str, tuple[str, ...]] = {
     ),
     "approval": ("approval.approved", "approval.declined"),
     "denial": ("auth.forbidden",),
+    "sensitive_read": ("data.read_sensitive",),
     # Written once by the v2_01_audit migration, from v1 history.
     "legacy": (
         "legacy.approval.approved", "legacy.ticket.resolved",

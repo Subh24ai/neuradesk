@@ -56,6 +56,7 @@ from api.models import (
     get_db,
 )
 from api.org import org_router
+from api.routers.audit import router as audit_router
 from core.config import get_settings
 from core.db.session import new_session
 from core.db_schema import assert_schema_at_head
@@ -362,6 +363,7 @@ app.include_router(auth_router)
 app.include_router(org_router)
 app.include_router(admin_router)
 app.include_router(a2a_router)
+app.include_router(audit_router)
 
 
 # ── Health ────────────────────────────────────────────────────────────────────
