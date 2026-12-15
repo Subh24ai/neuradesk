@@ -58,6 +58,12 @@ def _current_revision(engine: Engine) -> str | None:
         return MigrationContext.configure(conn).get_current_revision()
 
 
+def _columns(engine: Engine) -> dict[str, dict[str, str]]:
+    """Return every live column and its type, per table."""
+    insp = inspect(engine)
+    return {t: {c["name"]: str(c["type"]) for c in insp.get_columns(t)} for t in sorted(_app_tables(engine))}
+
+
 def _head_revision() -> str:
     """Return the single head revision of the chain."""
     head = ScriptDirectory.from_config(_alembic_config()).get_current_head()
@@ -126,6 +132,34 @@ def test_upgrade_downgrade_upgrade_round_trip(empty_engine: Engine) -> None:
     _run(empty_engine, "downgrade", "base")
     _run(empty_engine, "upgrade", "head")
     _assert_schema_matches_models(empty_engine)
+
+
+def test_every_revision_downgrades_and_upgrades(empty_engine: Engine) -> None:
+    """Each revision can be undone and redone on its own [P9]."""
+    script = ScriptDirectory.from_config(_alembic_config())
+    for rev in reversed(list(script.walk_revisions())):
+        _run(empty_engine, "upgrade", rev.revision)
+        before = _columns(empty_engine)
+        _run(empty_engine, "downgrade", "-1")
+        assert _current_revision(empty_engine) == rev.down_revision
+        _run(empty_engine, "upgrade", rev.revision)
+        assert _columns(empty_engine) == before, f"{rev.revision} is not reversible"
+    _assert_schema_matches_models(empty_engine)
+
+
+def test_downgrade_keeps_a_ticket_that_waits_for_confirmation(empty_engine: Engine) -> None:
+    """Narrowing tickets.status can't fail or lose the row: the ticket goes to a person instead [P9]."""
+    _run(empty_engine, "upgrade", "f6a7b8c9d0e1")
+    with empty_engine.begin() as conn:
+        conn.execute(text("INSERT INTO organizations (id, name, slug, invite_code, created_at) "
+                          "VALUES ('o', 'O', 'o', 'i', now())"))
+        conn.execute(text("INSERT INTO users (id, email, hashed_password, is_verified, org_id, role, created_at) "
+                          "VALUES ('u', 'u@corp.com', 'x', true, 'o', 'member', now())"))
+        conn.execute(text("INSERT INTO tickets (id, user_id, org_id, raw_text, channel, status, priority, created_at, updated_at) "
+                          "VALUES ('t', 'u', 'o', 'x', 'text', 'awaiting_confirmation', 'MEDIUM', now(), now())"))
+    _run(empty_engine, "downgrade", "-1")
+    with empty_engine.connect() as conn:
+        assert conn.execute(text("SELECT status FROM tickets")).scalar_one() == "escalated"
 
 
 def test_migrate_db_empty_uses_migrations(empty_engine: Engine) -> None:
@@ -213,10 +247,9 @@ def test_app_refuses_to_serve_an_unmigrated_database(empty_engine: Engine) -> No
     assert "python -m scripts.migrate_db" in result.stderr
 
 
-@pytest.mark.parametrize("dockerfile", ["Dockerfile", "infra/Dockerfile"])
-def test_image_migrates_before_serving(dockerfile: str) -> None:
+def test_image_migrates_before_serving() -> None:
     """The image entrypoint runs the migrations, stops on failure, then execs the server."""
-    assert 'ENTRYPOINT ["sh", "/app/infra/docker-entrypoint.sh"]' in (_REPO_ROOT / dockerfile).read_text()
+    assert 'ENTRYPOINT ["sh", "/app/infra/docker-entrypoint.sh"]' in (_REPO_ROOT / "infra" / "Dockerfile").read_text()
     script = (_REPO_ROOT / "infra" / "docker-entrypoint.sh").read_text()
     assert "set -e" in script
     assert script.index("python -m scripts.migrate_db") < script.index('exec "$@"')
