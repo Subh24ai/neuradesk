@@ -50,7 +50,7 @@ services:
     profiles:
       - test
 
-  # ── Redis (used from B2: queue, rate limits) ──────────────────────────────
+  # ── Redis (queue, live timeline, rate limits) ─────────────────────────────
   redis:
     image: redis:7-alpine
     restart: unless-stopped
@@ -63,6 +63,21 @@ services:
       interval: 5s
       timeout: 5s
       retries: 10
+
+  # ── Redis for tests (port 6380) ───────────────────────────────────────────
+  # Throwaway, like db-test. Every test uses its own key prefix.
+  redis-test:
+    image: redis:7-alpine
+    command: redis-server --save "" --appendonly no
+    ports:
+      - "127.0.0.1:${TEST_REDIS_PORT:-6380}:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 5s
+      retries: 20
+    profiles:
+      - test
 
   # ── Schema migrations (one-shot) ───────────────────────────────────
   # The app never creates tables and refuses to start unless the DB is at
@@ -101,7 +116,7 @@ services:
       - .env
     environment:
       DATABASE_URL: postgresql://neuradesk:neuradesk@db:5432/neuradesk
-      ENTERPRISE_API_BASE_URL: http://enterprise-api:8001
+      REDIS_URL: redis://redis:6379/0
       MIGRATE_ON_START: "false"   # the migrate service already did it
     ports:
       - "${API_PORT:-8000}:8000"
@@ -114,6 +129,39 @@ services:
       - neuradesk-net
     depends_on:
       db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+
+  # ── Worker: runs the agents on queued tickets ─────────────────────────────
+  worker:
+    build:
+      context: .
+      dockerfile: infra/Dockerfile
+    restart: unless-stopped
+    command: python -m worker
+    volumes:
+      - .:/app
+      - /app/frontend/node_modules
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql://neuradesk:neuradesk@db:5432/neuradesk
+      REDIS_URL: redis://redis:6379/0
+      ENTERPRISE_API_BASE_URL: http://enterprise-api:8001
+      WORKER_PORT: "8080"
+      MIGRATE_ON_START: "false"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8080/health', timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 36
+    networks:
+      - neuradesk-net
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
         condition: service_healthy
       migrate:
         condition: service_completed_successfully

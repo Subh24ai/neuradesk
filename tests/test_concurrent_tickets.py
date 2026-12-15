@@ -1,7 +1,7 @@
 """Audit problem 6: a burst of tickets must not freeze the API.
 
-Starts the real server (uvicorn, lifespan, background worker) on a small database pool,
-with an LLM that blocks its thread like a slow provider, and watches from outside.
+Starts the real API server and the real worker, each on its own event loop, with one small
+database pool and an LLM that blocks its thread like a slow provider, and watches from outside.
 """
 
 from __future__ import annotations
@@ -24,6 +24,9 @@ from sqlalchemy.pool import QueuePool
 import api.main as main_mod
 from api.auth import create_access_token
 from api.models import OrganizationModel, TicketModel, UserModel, get_db
+from core.config import get_settings
+from worker import consumers
+from worker.app import serve
 
 _TICKETS = 20
 _LLM_SECONDS = 0.4
@@ -79,17 +82,27 @@ def server(monkeypatch: pytest.MonkeyPatch, make_engine: Any) -> Iterator[tuple[
     retriever.search.return_value = []
     srv = uvicorn.Server(uvicorn.Config(main_mod.app, host="127.0.0.1", port=0, log_level="warning"))
     thread = threading.Thread(target=srv.run, daemon=True)
+    monkeypatch.setattr(get_settings(), "worker_port", 0)
+    monkeypatch.setattr(consumers, "engine", engine)
+    stop = asyncio.Event()
+    worker_loop = asyncio.new_event_loop()
+    worker = threading.Thread(target=worker_loop.run_until_complete, args=(serve(stop),), daemon=True)
     with patch("agents.intake_node.classify", side_effect=llm), \
          patch("agents.knowledge_node.get_retriever", return_value=retriever), \
          patch("agents.action_node._post_enterprise", new=AsyncMock(return_value={"success": True})):
         thread.start()
+        worker.start()
         while not srv.started:
             time.sleep(0.02)
             assert thread.is_alive(), "server did not start"
         port = srv.servers[0].sockets[0].getsockname()[1]
         yield f"http://127.0.0.1:{port}", headers, llm, factory
         srv.should_exit = True
+        worker_loop.call_soon_threadsafe(stop.set)
         thread.join(timeout=15)
+        worker.join(timeout=15)
+        assert not worker.is_alive()
+        worker_loop.close()
     main_mod.app.dependency_overrides.pop(get_db, None)
 
 
@@ -174,6 +187,6 @@ async def test_confirm_returns_before_the_action_runs(server: Any) -> None:
 
 def test_worker_concurrency_stays_below_the_pool(monkeypatch: pytest.MonkeyPatch) -> None:
     """A large setting can't take every connection from the API."""
-    monkeypatch.setattr(main_mod._cfg, "worker_concurrency", 50)
-    assert main_mod._worker_slots(QueuePool(lambda: None, pool_size=5)) == 4  # type: ignore[arg-type,return-value]
-    assert main_mod._worker_slots(QueuePool(lambda: None, pool_size=1)) == 1  # type: ignore[arg-type,return-value]
+    monkeypatch.setattr(get_settings(), "worker_concurrency", 50)
+    assert consumers.slots(QueuePool(lambda: None, pool_size=5)) == 4  # type: ignore[arg-type,return-value]
+    assert consumers.slots(QueuePool(lambda: None, pool_size=1)) == 1  # type: ignore[arg-type,return-value]

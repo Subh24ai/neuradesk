@@ -2,9 +2,16 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
+from sqlalchemy.orm import sessionmaker
+
+from core.config import get_settings
+from core.db.models import TicketModel, UserModel
+from events import heartbeat
+from tests.test_api import _register_and_verify, _register_member
 
 
 def _signup(client: TestClient, email: str, org: str = "Acme", password: str = "Password123!") -> str:
@@ -155,11 +162,57 @@ def test_deep_health_does_not_leak_error_details(test_client, monkeypatch) -> No
     def boom() -> None:
         raise RuntimeError("could not connect to db-host-10.0.0.5:5432 user=prod_admin")
 
+    monkeypatch.setattr(get_settings(), "internal_health_token", "probe-token")
+    monkeypatch.setattr(get_settings(), "redis_url", "redis://:hunter2@127.0.0.1:1/0")
     monkeypatch.setattr("core.db.session.SessionLocal", boom)
-    r = test_client.get("/health/deep")
+    r = test_client.get("/health/deep", headers={"Authorization": "Bearer probe-token"})
     assert r.status_code == 503
-    assert "db-host" not in r.text and "prod_admin" not in r.text
-    assert r.json()["detail"]["db"] == "error"
+    for secret in ("db-host", "prod_admin", "hunter2", "127.0.0.1", "redis://"):
+        assert secret not in r.text
+    assert {k: v["status"] for k, v in r.json()["detail"].items()} == dict.fromkeys(
+        ("database", "redis", "queue", "worker"), "error")
+
+
+def test_public_health_says_only_that_it_is_up(test_client) -> None:
+    """No version, no dependencies."""
+    assert test_client.get("/health").json() == {"status": "ok"}
+
+
+def test_deep_health_is_for_admins_and_the_internal_token(test_client, db_engine, monkeypatch) -> None:
+    """Strangers, members, wrong tokens and an unconfigured token are refused."""
+    monkeypatch.setattr("core.db.session.SessionLocal", sessionmaker(bind=db_engine))
+    admin = _register_and_verify(test_client, "boss@corp.dev", "password123", "Corp")
+    member = _register_member(test_client, admin, "ada@corp.dev", "password123")
+    heartbeat.beat()
+
+    def get(token: str) -> int:
+        return test_client.get("/health/deep", headers={"Authorization": f"Bearer {token}"}).status_code
+
+    assert test_client.get("/health/deep").status_code in (401, 403)
+    assert get(member) == 403 and get("probe-token") == 401
+    assert get(admin) == 200
+    monkeypatch.setattr(get_settings(), "internal_health_token", "probe-token")
+    assert get("probe-token") == 200 and get("probe-tokem") == 401
+
+
+def test_deep_health_reports_each_dependency(auth_client, db_engine, monkeypatch) -> None:
+    """Database, Redis, queue age and worker heartbeat; a missing worker or a stuck queue is a 503."""
+    factory = sessionmaker(bind=db_engine)
+    monkeypatch.setattr("core.db.session.SessionLocal", factory)
+    down = auth_client.get("/health/deep")
+    assert down.status_code == 503 and down.json()["detail"]["worker"] == {"status": "missing", "last_seen_seconds": None}
+
+    heartbeat.beat()
+    up = auth_client.get("/health/deep")
+    assert up.status_code == 200 and set(up.json()["checks"]) == {"database", "redis", "queue", "worker"}
+
+    with factory() as db:
+        user = db.query(UserModel).first()
+        db.add(TicketModel(id="t-old", user_id=user.id, org_id=user.org_id, raw_text="x", status="pending",
+                           updated_at=datetime.now(UTC) - timedelta(hours=1)))
+        db.commit()
+    stuck = auth_client.get("/health/deep").json()["detail"]["queue"]
+    assert stuck["status"] == "slow" and stuck["oldest_seconds"] >= 3600
 
 
 def test_login_server_fault_is_not_reported_as_bad_password(test_client) -> None:

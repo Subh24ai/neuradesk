@@ -20,6 +20,11 @@ jobs:
         ports: ["5432:5432"]
         options: >-
           --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 5s --health-retries 10
 
     env:
       # Test-safe overrides — no real secrets needed for pytest.
@@ -27,6 +32,7 @@ jobs:
       ENTERPRISE_API_SECRET: "test-enterprise-secret"
       API_SECRET_KEY: "test-api-secret-key-32chars!!"
       ENTERPRISE_API_BASE_URL: "http://localhost:8001"
+      TEST_REDIS_URL: "redis://localhost:6379/0"
       TEST_POSTGRES_URL: "postgresql://postgres:p%25w%40x@localhost:5432/neuradesk_test"
       # GROQ vars used only for the RAGAS eval step (gated below).
       GROQ_MODEL: "openai/gpt-oss-20b"

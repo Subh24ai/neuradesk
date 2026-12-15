@@ -8,6 +8,8 @@ inversion fails, and so does an entry whose import is gone.
 from __future__ import annotations
 
 import ast
+import subprocess
+import sys
 from pathlib import Path
 
 _REPO_ROOT: Path = Path(__file__).resolve().parent.parent
@@ -16,7 +18,7 @@ _REPO_ROOT: Path = Path(__file__).resolve().parent.parent
 # services and mcp_server.py = mcp_servers. tracing and storage are helpers on the core side.
 _ALLOWED: dict[str, set[str]] = {
     "audit": {"core"},
-    "api": {"audit", "events", "notifications", "rag", "storage", "tracing", "core"},
+    "api": {"audit", "events", "notifications", "storage", "core"},
     "agents": {"audit", "dspy_modules", "notifications", "rag", "tracing", "core"},
     "dspy_modules": {"core"},
     "events": {"core"},
@@ -26,13 +28,12 @@ _ALLOWED: dict[str, set[str]] = {
     "mcp_server": {"core"},
     "storage": {"core"},
     "tracing": {"core"},
+    "worker": {"agents", "audit", "dspy_modules", "events", "notifications", "rag", "tracing", "core"},
     "scripts": {"core"},  # command-line entry points
     "core": set(),
 }
 
 _KNOWN_INVERSIONS: set[tuple[str, str]] = {
-    ("api/a2a.py", "agents"),
-    ("api/main.py", "agents"),
     ("mcp_server.py", "dspy_modules"),
     ("mcp_server.py", "rag"),
     ("rag/retriever.py", "agents"),
@@ -84,3 +85,14 @@ def test_no_new_layering_inversions() -> None:
 def test_fixed_inversions_leave_the_list() -> None:
     """The list of known inversions only shrinks."""
     assert _KNOWN_INVERSIONS - _inversions() == set()
+
+
+def test_api_never_imports_graph_or_llm() -> None:
+    """Loading the API loads no agent, model or LLM library, directly or through another module [P1]."""
+    heavy = ("agents", "rag", "dspy", "dspy_modules", "langgraph", "langchain_core", "langsmith", "litellm", "groq",
+             "openai", "anthropic", "faiss", "sentence_transformers", "torch", "transformers", "numpy", "worker")
+    found = subprocess.run(
+        [sys.executable, "-c", f"import sys, api.main; print([m for m in {heavy!r} if m in sys.modules])"],
+        cwd=_REPO_ROOT, capture_output=True, text=True, timeout=120,
+    )
+    assert found.stdout.strip().splitlines()[-1:] == ["[]"], found.stdout + found.stderr

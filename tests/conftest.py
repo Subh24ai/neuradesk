@@ -133,7 +133,7 @@ def db_engine(make_engine: Callable[..., Engine]) -> Engine:
 @pytest.fixture(autouse=True)
 def _no_checkpointer(monkeypatch: pytest.MonkeyPatch) -> None:
     """Same graph everywhere: the optional Postgres checkpointer may be installed locally but not in CI."""
-    monkeypatch.setattr("api.main.get_checkpointer", lambda: None)
+    monkeypatch.setattr("worker.app.get_checkpointer", lambda: None)
 
 
 @pytest.fixture(scope="function")

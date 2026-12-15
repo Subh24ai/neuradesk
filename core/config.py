@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 
-from pydantic import Field
+from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 import core.logging  # noqa: F401 — every process that reads settings logs without secrets
@@ -107,6 +107,12 @@ class Settings(BaseSettings):
     redis_url: str = "redis://localhost:6379/0"
     # Put in front of every key, for a Redis shared by several environments.
     redis_key_prefix: str = ""
+
+    # ── Health ────────────────────────────────────────────────────────────
+    # Lets monitoring read /health/deep without an admin's session. Empty = admins only.
+    internal_health_token: str = ""
+    # Where the worker answers GET /health. Cloud Run sets PORT.
+    worker_port: int = Field(default=8080, validation_alias=AliasChoices("WORKER_PORT", "PORT"))
 
     # ── Admin SSE ─────────────────────────────────────────────────────────
     admin_sse_queue_size: int = 64

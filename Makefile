@@ -22,15 +22,16 @@ $(NODE_STAMP): frontend/package-lock.json
 	cd frontend && npm ci --no-audit --no-fund
 	@touch $(NODE_STAMP)
 
-# Postgres, Redis, migrations, API, mock enterprise API, frontend (http://localhost:3000)
+# Postgres, Redis, migrations, API, worker, mock enterprise API, frontend (http://localhost:3000)
 dev: .env
 	$(COMPOSE) --profile frontend up -d --build --wait
 
 down:
 	$(COMPOSE) --profile frontend --profile test down
 
+# Throwaway Postgres (5433) and Redis (6380) for the tests.
 db-test: .env
-	$(COMPOSE) up -d --wait db-test
+	$(COMPOSE) --profile test up -d --wait db-test redis-test
 
 test: $(VENV) db-test
 	$(PY) -m pytest tests/ -v --tb=short

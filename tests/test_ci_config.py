@@ -90,6 +90,7 @@ def test_ci_has_postgres_and_frontend_jobs() -> None:
     """CI runs the suite on Postgres, checks types and lint, and builds the frontend."""
     jobs = _yaml(".github/workflows/ci.yml")["jobs"]
     assert jobs["test"]["services"]["postgres"]["image"].startswith("postgres:16")
+    assert jobs["test"]["services"]["redis"]["image"].startswith("redis:7")
     python = _commands(jobs["test"])
     for needed in ("make lint", "make typecheck", "pytest tests/"):
         assert needed in python
@@ -124,8 +125,9 @@ def test_make_frontend_installs_into_an_empty_node_modules(tmp_path: Path) -> No
 def test_compose_has_the_local_stack() -> None:
     """Postgres, Redis and the app run locally; tests use their own database server."""
     services = _yaml("docker-compose.yml")["services"]
-    assert {"db", "db-test", "redis", "migrate", "backend", "enterprise-api", "frontend"} <= set(services)
+    assert {"db", "db-test", "redis", "redis-test", "migrate", "backend", "worker", "enterprise-api", "frontend"} <= set(services)
     assert services["db-test"]["tmpfs"] and services["db-test"]["profiles"] == ["test"]
+    assert services["redis-test"]["profiles"] == ["test"]
     assert "DATABASE_URL" not in services["db-test"].get("environment", {})
 
 

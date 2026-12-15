@@ -2,7 +2,6 @@
 
 import asyncio
 import io
-import json
 import secrets
 from collections.abc import AsyncGenerator
 from datetime import UTC, datetime, timedelta
@@ -57,30 +56,6 @@ admin_router = APIRouter(prefix="/admin", tags=["admin"])
 # (in-process queues would only reach admins on the same worker).
 
 _SSE_POLL_SECONDS: float = 1.5
-# Delete delivered events older than this on publish so the table stays small.
-_SSE_EVENT_TTL_SECONDS: int = 3600
-
-
-def _publish_sse(org_id: str, event_data: dict) -> None:
-    """Persist a ticket event for org_id so every admin SSE connection sees it.
-
-    Opens a short-lived session and never raises — ticket processing must not
-    fail because the dashboard feed is unavailable.
-    """
-    db = new_session()
-    try:
-        db.add(AdminEventModel(org_id=org_id, payload=json.dumps(event_data)))
-        # Opportunistic prune of old, already-delivered events.
-        cutoff = datetime.now(UTC) - timedelta(seconds=_SSE_EVENT_TTL_SECONDS)
-        db.query(AdminEventModel).filter(AdminEventModel.created_at < cutoff).delete()
-        db.commit()
-    except Exception:
-        db.rollback()
-        log.warning("admin.sse.publish_failed", org_id=org_id)
-    finally:
-        db.close()
-
-
 def _require_admin(user: UserModel) -> None:
     """Raise 403 if the user is not an org admin."""
     if user.role != "admin":

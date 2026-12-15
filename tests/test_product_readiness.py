@@ -254,12 +254,12 @@ def test_escalated_ticket_hides_the_ai_draft_from_the_employee(test_client, db_e
 
 def test_live_stream_does_not_carry_unconfirmed_drafts() -> None:
     """Per-node WebSocket events only carry a reply once the ticket is resolved."""
-    from api.main import _public_node_output
+    from core.tickets import public_step_output
 
     knowledge_event = {"status": "acting", "resolution": "Use the temporary password.", "category": "password_reset"}
-    assert "resolution" not in _public_node_output(knowledge_event)
+    assert "resolution" not in public_step_output(knowledge_event)
     resolved_event = {"status": "resolved", "resolution": "Done."}
-    assert _public_node_output(resolved_event)["resolution"] == "Done."
+    assert public_step_output(resolved_event)["resolution"] == "Done."
 
 
 # ── Misc ─────────────────────────────────────────────────────────────────────
@@ -298,10 +298,9 @@ def test_security_headers_on_every_response(test_client) -> None:
 
 def test_failure_messages_are_written_for_employees() -> None:
     """'Recovered: graph execution did not complete' means nothing to an employee."""
-    from api import main
+    from worker.runs import FAILED_MESSAGE
 
-    for msg in (main._FAILED_MESSAGE,):
-        assert "graph" not in msg.lower() and "support team" in msg.lower()
+    assert "graph" not in FAILED_MESSAGE.lower() and "support team" in FAILED_MESSAGE.lower()
 
 
 def test_unreadable_pdf_error_does_not_leak_parser_details(test_client) -> None:

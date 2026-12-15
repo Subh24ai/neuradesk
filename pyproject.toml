@@ -89,7 +89,7 @@ dev = [
 ]
 
 [tool.hatch.build.targets.wheel]
-packages = ["agents", "api", "audit", "core", "events", "notifications", "services", "rag", "dspy_modules", "tracing"]
+packages = ["agents", "api", "audit", "core", "events", "notifications", "services", "rag", "dspy_modules", "tracing", "worker"]
 
 [tool.ruff]
 target-version = "py311"
