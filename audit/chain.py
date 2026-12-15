@@ -16,6 +16,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
 from audit.actions import ACTIONS
+from core import trace
 from core.db.models import AuditChainHeadModel, AuditEventModel
 from core.redaction import redact_pii
 
@@ -62,7 +63,7 @@ def row_hash(prev_hash: bytes, fields: dict[str, Any]) -> bytes:
 def append(
     session: Session, *, org_id: str | None, actor: Actor, action: str,
     object_type: str | None = None, object_id: str | None = None, ticket_id: str | None = None,
-    reason: str | None = None, data: dict[str, Any] | None = None, trace_id: str | None = None,
+    reason: str | None = None, data: dict[str, Any] | None = None,
 ) -> None:
     """Add one event to the org's chain, in the caller's transaction.
 
@@ -81,11 +82,14 @@ def append(
     seq, prev = session.execute(
         select(heads.seq, heads.head_hash).where(heads.chain_id == chain).with_for_update()
     ).one()
-    common = dict.fromkeys(HASHED_FIELDS) | {"chain_id": chain, "org_id": org_id, "hash_version": 1, "data": {}}
+    common = dict.fromkeys(HASHED_FIELDS) | {
+        "chain_id": chain, "org_id": org_id, "hash_version": 1, "data": {},
+        "trace_id": trace.trace_id(),
+    }
     events = [{
         "actor_type": actor.type, "actor_id": actor.id, "action": action,
         "object_type": object_type, "object_id": object_id, "ticket_id": ticket_id,
-        "reason": redact_pii(reason), "data": redact_pii(data or {}), "trace_id": trace_id,
+        "reason": redact_pii(reason), "data": redact_pii(data or {}),
     }]
     if seq == 0:
         events.insert(0, {"actor_type": "system", "actor_id": "system:audit", "action": "chain.opened"})

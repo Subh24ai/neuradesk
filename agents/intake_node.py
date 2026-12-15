@@ -12,6 +12,7 @@ import structlog
 from agents.state import TicketState
 from agents.targets import RESOURCE_PHRASE, names_someone_else
 from core.config import get_settings
+from core.redaction import mask_pii
 from core.security import apply_injection_guard, input_guard
 from dspy_modules.triage import classify
 from tracing.langsmith import traceable
@@ -90,7 +91,7 @@ def _extract_text_from_image(image_b64: str, api_key: str, typed_text: str = "")
                                 "in 1–2 sentences. Copy product names, error codes and error "
                                 "messages exactly as they are written in the image; never guess "
                                 "or substitute a similar name. If text is unreadable, say so."
-                                + (f'\nThe employee wrote: "{typed_text[:500]}"' if typed_text.strip() else "")
+                                + (f'\nThe employee wrote: "{mask_pii(typed_text[:500])}"' if typed_text.strip() else "")
                             ),
                         },
                     ],
@@ -444,7 +445,7 @@ def intake_node(state: TicketState) -> TicketState:
     # classification and only re-derive the deterministic, regex-based fields.
     if state.get("category") and state.get("intent"):
         resume_text: str = state.get("extracted_text") or raw_text
-        updates = {
+        resumed = {
             "created_at": state.get("created_at") or datetime.now(UTC),
             "entities": _extract_entities(resume_text),
             "priority": state.get("priority") or _assign_priority(state["category"], resume_text),
@@ -455,7 +456,7 @@ def intake_node(state: TicketState) -> TicketState:
             ticket_id=state.get("ticket_id"),
             category=state.get("category"),
         )
-        return {**state, **updates}  # type: ignore[return-value]
+        return {**state, **resumed}  # type: ignore[return-value]
 
     # ── Vision extraction ──────────────────────────────────────────────────────
     if channel == "image" and raw_image_b64:

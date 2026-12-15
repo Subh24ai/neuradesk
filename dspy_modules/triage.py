@@ -18,6 +18,7 @@ import structlog
 from dotenv import load_dotenv
 
 from core.dspy_config import configure_dspy
+from core.redaction import mask_pii
 from dspy_modules.training_data import TRAINING_EXAMPLES
 
 # Auto-configure the DSPy LM when this module is imported outside FastAPI.
@@ -167,7 +168,7 @@ def classify(text: str) -> tuple[str, float]:
     """
     classifier = _get_classifier()
     try:
-        prediction = classifier(ticket_text=text)
+        prediction = classifier(ticket_text=mask_pii(text))
     except Exception as exc:
         # DSPy's adapter raises if it cannot parse a typed output field (e.g.
         # confidence: float when the LM returns a non-numeric string).  Fall

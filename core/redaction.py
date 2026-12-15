@@ -65,11 +65,14 @@ def redact(value: Any) -> Any:
 
 
 _EMAIL = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}\b")
-# International numbers, numbers written in groups (+91 98765 43210, (020) 555-0199) and bare
-# ten-digit mobiles. Dates, UUIDs, IP addresses and decimals don't match.
+# Numbers with a country or area code, numbers in three groups, and ten-digit mobiles (98765 43210).
+# Dates, UUIDs, IP addresses and decimals don't match.
 _PHONE = re.compile(
-    r"(?<![\w.+-])(?:\+\d{1,3}[ -]?)?(?:\(\d{2,4}\) ?)?\d{3,5}[ -]\d{3,4}(?:[ -]?\d{3,4})?(?![\w-]|\.\d)"
-    r"|(?<![\w.])\+\d{10,14}(?!\w)|(?<![\w.+-])[6-9]\d{9}(?![\w-]|\.\d)"
+    r"(?<![\w.+-])(?:"
+    r"(?:\+\d{1,3}|\(\d{2,4}\))(?:[ -]?\d{2,5}){2,4}"
+    r"|\d{3,5}[ -]\d{3,4}[ -]\d{3,4}"
+    r"|[6-9]\d{4}[ -]?\d{5}"
+    r")(?![\w-]|\.\d)"
 )
 
 

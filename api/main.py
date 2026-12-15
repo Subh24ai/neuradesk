@@ -39,6 +39,7 @@ from api.a2a import router as a2a_router
 from api.admin import _publish_sse, admin_router
 from api.auditing import record, record_refusal
 from api.auth import _decode_token, auth_router, get_current_user
+from api.middleware import TraceMiddleware
 from api.models import (
     CommentListResponse,
     CommentResponse,
@@ -62,6 +63,7 @@ from core.db.session import new_session
 from core.db_schema import assert_schema_at_head
 from core.dspy_config import configure_dspy
 from core.env import is_development
+from core.logging import json_format, use_json_for_standard_logs
 from core.ratelimit import make_limiter
 from notifications.email import send_ticket_notification
 from storage.gcs import upload_image_b64
@@ -255,6 +257,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     Shutdown: cancel recovery loop, release checkpointer connection.
     """
     global langgraph_graph
+    if json_format():
+        use_json_for_standard_logs()
     assert_schema_at_head(engine, _ALEMBIC_DIR)
     configure_dspy()
 
@@ -349,6 +353,7 @@ async def _security_headers(request: Request, call_next: Callable[[Request], Awa
     return response
 
 
+app.add_middleware(TraceMiddleware)  # added last, so it runs first
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
