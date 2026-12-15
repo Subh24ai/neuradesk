@@ -9,15 +9,18 @@ import structlog
 from redis.exceptions import RedisError
 from sqlalchemy import or_
 
+import audit
 from core.config import get_settings
 from core.db.models import TicketModel
 from core.db.session import new_session
 from events import outbox
-from worker.runs import FAILED_MESSAGE
+from worker.runs import FAILED_MESSAGE, set_status
 
 log = structlog.get_logger(__name__)
 
 _RELAY_SECONDS: float = 2.0
+
+RECONCILER = audit.Actor("system", "system:reconciler")
 
 # Statuses a ticket only holds while a runner is working on it. A ticket left in
 # one of these after its run should have finished belongs to a dead run.
@@ -71,8 +74,8 @@ def fail_stale_tickets() -> None:
             .all()
         )
         for ticket in stale:
-            ticket.status = "failed"
             ticket.escalation_reason = FAILED_MESSAGE
+            set_status(db, ticket, "failed", RECONCILER, why="no_result_in_time")
             log.warning("stale_ticket_recovery.recovered", ticket_id=ticket.id)
         db.commit()
 

@@ -17,6 +17,7 @@ import structlog
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
+import audit
 from agents.graph import build_graph, build_initial_state
 from agents.state import TicketState
 from core.config import get_settings
@@ -53,6 +54,22 @@ _GRAPH_END_STATUSES: frozenset[str] = frozenset(
 )
 
 
+AGENT = audit.Actor("agent", "agent:v1")
+WORKER = audit.Actor("system", "system:worker")
+
+
+def set_status(db: Session, ticket: TicketModel, status: str, actor: audit.Actor, **data: Any) -> None:
+    """Change a ticket's status and record it, in the open transaction."""
+    before, ticket.status = ticket.status, status
+    _record(db, ticket, actor, "ticket.status_changed", data={"before": before, "after": status, **data})
+
+
+def _record(db: Session, ticket: TicketModel, actor: audit.Actor, action: str, **event: Any) -> None:
+    """Add an event about a ticket, in the open transaction."""
+    audit.append(db, org_id=ticket.org_id, actor=actor, action=action, object_type="ticket", object_id=ticket.id,
+                 ticket_id=ticket.id, **event)
+
+
 @dataclass(frozen=True)
 class MessageRef:
     """The queue message a run belongs to: its consumer group and its key."""
@@ -74,15 +91,14 @@ def claim(ticket_id: str) -> datetime | None:
     None for everyone else. The lease is the ticket's ``updated_at``: only a run that still holds it
     may save a result. Raises if the database can't answer; the message then stays in the queue.
     """
-    lease = datetime.now(UTC)
     with new_session() as db:
-        updated = (
-            db.query(TicketModel)
-            .filter(TicketModel.id == ticket_id, TicketModel.status == "pending")
-            .update({"status": "processing", "updated_at": lease}, synchronize_session=False)
-        )
+        ticket = db.get(TicketModel, ticket_id, with_for_update=True)
+        if ticket is None or ticket.status != "pending":
+            return None
+        ticket.updated_at = lease = datetime.now(UTC)
+        set_status(db, ticket, "processing", WORKER)
         db.commit()
-    return lease if updated == 1 else None
+    return lease
 
 
 def _load_org_context(db: Session, ticket: TicketModel) -> dict[str, Any]:
@@ -121,10 +137,12 @@ def _queue_extra_requests(db: Session, ticket: TicketModel, extra: list[str]) ->
         child_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"{ticket.id}:{text}"))
         if db.get(TicketModel, child_id) is not None:
             continue
-        db.add(TicketModel(
+        child = TicketModel(
             id=child_id, user_id=ticket.user_id, org_id=ticket.org_id,
             raw_text=text[:4000], channel="text", status="pending",
-        ))
+        )
+        db.add(child)
+        _record(db, child, AGENT, "ticket.created", data={"channel": "text", "split_from": ticket.id})
         outbox.add(db, RUNS_STREAM, RunCommand(command="start", ticket_id=child_id, org_id=ticket.org_id,
                                                reason="new_ticket"))
     if not texts:
@@ -198,7 +216,7 @@ def _save(
             return {"status": ticket.status}
         if failed:
             log.error("ticket.incomplete_run", ticket_id=ticket_id, last_status=final_status)
-        ticket.status = "failed" if failed else str(final_status)
+        status = "failed" if failed else str(final_status)
         ticket.category = final_state.get("category")
         ticket.intent = final_state.get("intent")
         ticket.confidence = final_state.get("confidence")
@@ -208,7 +226,7 @@ def _save(
         ticket.priority = final_state.get("priority")
         ticket.trace_url = trace_url or final_state.get("trace_url")
         ticket.pending_action = (
-            final_state.get("pending_action") if ticket.status.startswith("awaiting_") else None
+            final_state.get("pending_action") if status.startswith("awaiting_") else None
         )
         if ticket.pending_action:
             # A new question needs a new answer: an earlier go-ahead doesn't carry over.
@@ -217,10 +235,20 @@ def _save(
             note = _queue_extra_requests(db, ticket, final_state.get("extra_requests") or [])
             if note:
                 # Tell the employee where the rest of their message went.
-                if ticket.status in EMPLOYEE_VISIBLE_REPLY:
+                if status in EMPLOYEE_VISIBLE_REPLY:
                     ticket.resolution = f"{ticket.resolution or ''} {note}".strip()
                 else:
                     ticket.escalation_reason = f"{ticket.escalation_reason or ''} {note}".strip()
+        refusal = final_state.get("refusal")
+        if refusal and not failed:
+            _record(db, ticket, AGENT, "executor.refused", reason=refusal["reason"],
+                    data={"intent": refusal["intent"], "authorized": refusal["authorized"]})
+        set_status(db, ticket, status, AGENT, category=ticket.category)
+        if ticket.pending_action:
+            _record(db, ticket, AGENT, "approval.requested", data={
+                "kind": status.removeprefix("awaiting_"), "intent": ticket.pending_action["intent"],
+                "resources": ticket.pending_action["resources"],
+            })
         db.commit()
         log.info("ticket.processed", ticket_id=ticket_id, status=ticket.status)
         result = {
@@ -245,7 +273,7 @@ def _requeue(ticket_id: str, lease: datetime) -> None:
         ticket = db.get(TicketModel, ticket_id, with_for_update=True)
         if ticket is None or ticket.status != "processing" or ticket.updated_at != lease:
             return
-        ticket.status = "pending"
+        set_status(db, ticket, "pending", WORKER, why="worker_stopped")
         outbox.add(db, RUNS_STREAM, RunCommand(command="start", ticket_id=ticket_id, org_id=ticket.org_id,
                                                reason="lease_expired"))
         db.commit()

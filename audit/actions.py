@@ -14,8 +14,9 @@ _BY_KIND: dict[str, tuple[str, ...]] = {
         "ticket.created", "ticket.status_changed", "ticket.comment_added",
         "kb.document.created", "kb.document.deleted",
     ),
-    "approval": ("approval.approved", "approval.declined"),
-    "denial": ("auth.forbidden",),
+    "approval": ("approval.requested", "approval.approved", "approval.declined"),
+    "denial": ("auth.forbidden", "executor.refused"),
+    "tool_call": ("tool.call.started", "tool.call.succeeded", "tool.call.failed"),
     "sensitive_read": ("data.read_sensitive",),
     # Written once by the v2_01_audit migration, from v1 history.
     "legacy": (

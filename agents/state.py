@@ -33,6 +33,14 @@ class PendingAction(TypedDict):
     calls: list[EnterpriseCall]
 
 
+class Refusal(TypedDict):
+    """An action that was not allowed to run. Saved as an audit event together with the hand-off."""
+
+    reason: str            # a code, such as "no_real_system"
+    intent: str
+    authorized: bool       # someone had already confirmed or approved it
+
+
 class TicketState(TypedDict):
     """State of one ticket run. It is traced and checkpointed, so it never holds a secret."""
 
@@ -67,6 +75,7 @@ class TicketState(TypedDict):
     pending_action: PendingAction | None # what the owner was asked to confirm
     action_confirmed: bool | None        # explicit confirmation for destructive ops
     action_approved: bool | None         # an admin (not the requester) approved an access request
+    refusal: Refusal | None              # why the action was refused, for the audit log
     resolution: str | None              # human-readable resolution summary
 
     # ── Escalation node output ────────────────────────────────────────────

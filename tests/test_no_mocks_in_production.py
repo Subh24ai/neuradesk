@@ -95,7 +95,7 @@ async def test_the_call_itself_refuses_outside_development(monkeypatch: pytest.M
     monkeypatch.setenv("APP_ENV", "production")
     call = {"endpoint": "/itsm/reset-password", "payload": {}, "idempotency_key": "k"}
     with pytest.raises(action_mod.MockInProductionError):
-        await action_mod._execute(call, "t", "http://localhost:8001")
+        await action_mod._execute(call, "t", "http://localhost:8001", None)
 
 
 @pytest.mark.parametrize("path, body", [
