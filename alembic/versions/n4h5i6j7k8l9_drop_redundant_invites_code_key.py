@@ -29,9 +29,8 @@ depends_on: str | Sequence[str] | None = None
 
 
 def upgrade() -> None:
-    """Drop invites_code_key if it exists (Postgres only; SQLite never reports it by name)."""
-    if op.get_bind().dialect.name == "postgresql":
-        op.execute("ALTER TABLE invites DROP CONSTRAINT IF EXISTS invites_code_key")
+    """Drop invites_code_key if it exists."""
+    op.execute("ALTER TABLE invites DROP CONSTRAINT IF EXISTS invites_code_key")
 
 
 def downgrade() -> None:

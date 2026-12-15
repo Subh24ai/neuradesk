@@ -1,5 +1,4 @@
-version: "3.9"
-
+# Host ports can be changed, e.g. POSTGRES_PORT=5442 API_PORT=8100 make dev.
 networks:
   neuradesk-net:
     driver: bridge
@@ -22,9 +21,45 @@ services:
     networks:
       - neuradesk-net
     ports:
-      - "5432:5432"
+      - "${POSTGRES_PORT:-5432}:5432"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U neuradesk -d neuradesk"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # ── PostgreSQL for tests (port 5433) ──────────────────────────────────────
+  # Throwaway: data lives in memory and durability is off. `make test` starts it.
+  # Tests create and drop their own databases here, never on `db`.
+  db-test:
+    image: postgres:16-alpine
+    command: postgres -c fsync=off -c synchronous_commit=off -c full_page_writes=off -c max_connections=200
+    environment:
+      POSTGRES_USER: neuradesk
+      POSTGRES_PASSWORD: neuradesk
+      POSTGRES_DB: neuradesk_test
+    tmpfs:
+      - /var/lib/postgresql/data
+    ports:
+      - "127.0.0.1:${TEST_POSTGRES_PORT:-5433}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U neuradesk -d neuradesk_test"]
+      interval: 2s
+      timeout: 5s
+      retries: 20
+    profiles:
+      - test
+
+  # ── Redis (used from B2: queue, rate limits) ──────────────────────────────
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    networks:
+      - neuradesk-net
+    ports:
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
       interval: 5s
       timeout: 5s
       retries: 10
@@ -69,7 +104,12 @@ services:
       ENTERPRISE_API_BASE_URL: http://enterprise-api:8001
       MIGRATE_ON_START: "false"   # the migrate service already did it
     ports:
-      - "8000:8000"
+      - "${API_PORT:-8000}:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 36
     networks:
       - neuradesk-net
     depends_on:
@@ -93,7 +133,7 @@ services:
     environment:
       MIGRATE_ON_START: "false"   # the mock API has no database
     ports:
-      - "8001:8001"
+      - "${ENTERPRISE_PORT:-8001}:8001"
     networks:
       - neuradesk-net
 
@@ -101,11 +141,14 @@ services:
   frontend:
     image: node:20-alpine
     working_dir: /app
-    command: sh -c "npm install && npm run dev"
+    command: sh -c "npm ci --no-audit --no-fund && npm run dev -- --host 0.0.0.0"
+    environment:
+      API_URL: http://backend:8000
     volumes:
       - ./frontend:/app
+      - /app/node_modules   # Linux packages stay in the container, not in your checkout
     ports:
-      - "3000:3000"
+      - "${FRONTEND_PORT:-3000}:3000"
     networks:
       - neuradesk-net
     depends_on:

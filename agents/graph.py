@@ -48,7 +48,7 @@ def get_checkpointer() -> Any | None:
     """Return an AsyncPostgresSaver context manager for DATABASE_URL, or None.
 
     Requires: pip install langgraph-checkpoint-postgres psycopg[binary]
-    Returns None when the package is absent or DATABASE_URL targets SQLite.
+    Returns None when the package is absent or DATABASE_URL is unset.
     Caller must use the return value as an async context manager and call
     await checkpointer.setup() before compiling the graph with it.
     """
@@ -57,7 +57,7 @@ def get_checkpointer() -> Any | None:
     db_url = db_url.replace("postgresql+psycopg2://", "postgresql://").replace(
         "postgresql+psycopg://", "postgresql://"
     )
-    if not db_url or db_url.startswith("sqlite"):
+    if not db_url:
         return None
     try:
         from langgraph.checkpoint.postgres.aio import (

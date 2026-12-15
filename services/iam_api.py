@@ -66,6 +66,7 @@ def _envelope(action: str, result: dict[str, Any]) -> dict[str, Any]:
     """Wrap result data in the standard enterprise API response shape (always destructive)."""
     return {
         "success": True,
+        "is_mock": True,  # T13: nothing real happened
         "action": action,
         "destructive": True,
         "result": result,

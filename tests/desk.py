@@ -10,13 +10,12 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 import agents.action_node as action_mod
 import api.main as main_mod
 import api.models as models_mod
-from api.models import Base, OrganizationModel, TicketModel, UserModel
+from api.models import OrganizationModel, TicketModel, UserModel
 
 REQUESTER = "ada@corp.com"
 
@@ -66,11 +65,9 @@ class Desk:
 
 
 @pytest.fixture()
-def desk(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> Iterator[Desk]:
+def desk(monkeypatch: pytest.MonkeyPatch, make_engine: Any) -> Iterator[Desk]:
     """An org whose members are Ada (the requester), Bob Smith, Will Grant and Priya Shah."""
-    engine = create_engine(f"sqlite:///{tmp_path / 'targets.db'}", connect_args={"check_same_thread": False})
-    Base.metadata.create_all(engine)
-    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    factory = sessionmaker(bind=make_engine(), expire_on_commit=False)
     monkeypatch.setattr(main_mod, "SessionLocal", factory)
     monkeypatch.setattr(models_mod, "SessionLocal", factory)
     with factory() as db:
@@ -83,4 +80,3 @@ def desk(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> Iterator[Desk]:
                              is_verified=True, org_id=org.id, role="member"))
         db.commit()
     yield Desk(factory)
-    engine.dispose()

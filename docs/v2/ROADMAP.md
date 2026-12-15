@@ -65,7 +65,7 @@ What the plan does about it: Subhash signs in to the Okta org in the same weekly
 | B | Name | Feature IDs | Days | Built from | Depends on | Status |
 |---|---|---|---|---|---|---|
 | M0 | Take v1 offline and rotate secrets (Subhash runs it) | Decision 11 | outside the cap | — | — | Done (2026-12-15) |
-| B1 | Postgres-only stack, CI baseline, no mocks in production | P7 (local), P8 (part), P9 (part), T13 | 3 | M1 | M0 merge | Not started |
+| B1 | Postgres-only stack, CI baseline, no mocks in production | P7 (local), P8 (part), P9 (part), T13 | 3 | M1 | M0 merge | Built on `v2/b1`; CI run pending the push |
 | B2 | Hash-chained audit, queue, worker split | S10, S13, O2, P1, P2, C8, P10 (slim) | 4 | M3 + M4 | B1 | Not started |
 | B3 | LLM gateway, telemetry, deterministic eval gate | L1, L2, L3 (slim), L5, L6, O9, O1, O3, O4, O5 (slim), O8, L7 (slim), L8, S16 (harness) | 4 | M5 + M6 + M7 | B2 | Not started |
 | B4 | Run engine, tool registry, executor | A5, A6, A9, A10, A12, T1, T14, S3, S12, P6 (local) | 5 | M8 + M9 | B3 | Not started |
@@ -102,6 +102,10 @@ Each entry gives **Features**, **Files**, **Tests**, **Demo** and **Exit check**
   - The Phase 0 suite passes on Postgres in Docker, with no SQLite left (Q4).
   - CI has Postgres and frontend jobs.
   - mypy runs per package with a baseline that may only shrink.
+- **Differences from M1 (approved Dec 15, 2026):**
+  - `scripts/migrate_db.py` stays: docker-compose and the image entrypoint use it.
+  - The database image stays `postgres:16-alpine`. pgvector comes with v2.1, and a different base image can break text indexes in existing data.
+  - Hand-offs outside development are logged, not audited. B2 adds the audit events (list under B2).
 
 **B2: Hash-chained audit, queue, worker split (4 days)**
 - **Features:** S10, S13, O2, P1, P2, C8, P10 (app-level, Redis-backed).
@@ -110,6 +114,12 @@ Each entry gives **Features**, **Files**, **Tests**, **Demo** and **Exit check**
 - **Tests:**
   - M3 audit tests and M4 queue tests.
   - `test_audit_covers_policy_approvals_denials_sensitive_reads` (Q13): the list of audited actions is checked against the code.
+- **Must emit audit events.** These paths were built before the audit chain existed, so they only write a log line today. B2 isn't done until each one writes an S10 event, with a test:
+
+  | From | Path | Where | Today's log event |
+  |---|---|---|---|
+  | B1 | Outside development, a v1 action is handed to a person because no real system is behind it (T13). Covers all 8 actions, and actions already confirmed or approved | `agents/action_node.py`, gate 3d | `action_node.no_real_system` |
+  | B1 | The enterprise call itself is refused outside development, if a later change ever skips that gate (T13) | `agents/action_node.py`, `_execute` (`MockInProductionError`) | `action_node.error` |
 - **Demo:** kill the worker mid-ticket and it finishes once. Tamper with an audit row and `verify` names its `seq`.
 - **Exit check:**
   - Every state-changing v1 route writes an audit event.

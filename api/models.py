@@ -22,24 +22,17 @@ from sqlalchemy import (
 from sqlalchemy import true as sa_true
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 
+from core.db_url import require_database_url
+
 load_dotenv()
 
-_DATABASE_URL: str = os.getenv("DATABASE_URL", "sqlite:///./neuradesk.db")
-_is_sqlite = _DATABASE_URL.startswith("sqlite")
-_connect_args: dict[str, Any] = {"check_same_thread": False} if _is_sqlite else {}
-
-# Connection pool tuning: SQLite doesn't pool; PostgreSQL benefits from explicit limits.
-_pool_kwargs: dict[str, Any] = (
-    {}
-    if _is_sqlite
-    else {
-        "pool_size": int(os.getenv("DB_POOL_SIZE", "10")),
-        "max_overflow": int(os.getenv("DB_MAX_OVERFLOW", "20")),
-        "pool_recycle": 3600,   # avoid stale connections after 1h
-        "pool_pre_ping": True,  # test connections before handing them out
-    }
+engine = create_engine(
+    require_database_url(),
+    pool_size=int(os.getenv("DB_POOL_SIZE", "10")),
+    max_overflow=int(os.getenv("DB_MAX_OVERFLOW", "20")),
+    pool_recycle=3600,   # avoid stale connections after 1h
+    pool_pre_ping=True,  # test connections before handing them out
 )
-engine = create_engine(_DATABASE_URL, connect_args=_connect_args, echo=False, **_pool_kwargs)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
 
@@ -323,8 +316,7 @@ def get_db() -> Generator[Session, None, None]:
 class UTCResponse(BaseModel):
     """Base for response schemas: every datetime is sent as explicit UTC.
 
-    SQLite returns timezone-naive datetimes even for ``DateTime(timezone=True)``
-    columns, which serialised as e.g. ``2026-11-24T12:00:00`` with no offset.
+    A timezone-naive datetime would be serialised as e.g. ``2026-11-24T12:00:00`` with no offset.
     Browsers read that as *local* time, so tickets appeared hours old outside UTC.
     """
 

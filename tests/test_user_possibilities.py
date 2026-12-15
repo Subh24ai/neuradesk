@@ -17,19 +17,16 @@ from agents.intake_node import _extract_entities, parse_leave_dates
 
 
 @pytest.fixture()
-def processing_db_factory(monkeypatch, tmp_path):
+def processing_db_factory(monkeypatch, make_engine):
     """Isolated DB with one pending ticket for _process_ticket tests."""
-    from sqlalchemy import create_engine
     from sqlalchemy.orm import sessionmaker
 
     import api.main as main_mod
     import api.models as models_mod
-    from api.models import Base, OrganizationModel, TicketModel, UserModel
+    from api.models import OrganizationModel, TicketModel, UserModel
 
     def make(text: str):
-        engine = create_engine(f"sqlite:///{tmp_path / 'p.db'}", connect_args={"check_same_thread": False})
-        Base.metadata.create_all(bind=engine)
-        S = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+        S = sessionmaker(autocommit=False, autoflush=False, bind=make_engine())
         monkeypatch.setattr(main_mod, "SessionLocal", S)
         monkeypatch.setattr(models_mod, "SessionLocal", S)
         db = S()

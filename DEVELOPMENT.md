@@ -11,7 +11,7 @@ product overview and API reference, see [README.md](README.md).
 |---|---|---|
 | Python | **3.11** (`>=3.11,<3.12`) | pinned in `pyproject.toml` |
 | Node.js | 20+ | frontend only |
-| Docker + Docker Compose | recent | optional — SQLite works without it |
+| Docker + Docker Compose | recent | Postgres for the app and the tests |
 | A Groq API key | — | default LLM provider; swappable to Anthropic/OpenAI |
 
 First run downloads two sentence-transformers models (~120 MB total) into
@@ -50,18 +50,17 @@ so start that first.
 ### Option A — Docker (closest to production)
 
 ```bash
-docker-compose up --build
-# Postgres + backend (8000) + enterprise mock (8001).
-# Frontend is a separate profile:
-docker-compose --profile frontend up frontend   # → localhost:3000
+make dev    # Postgres, Redis, migrations, backend (8000), enterprise mock (8001), frontend (3000)
+make down   # stop it; the database volume is kept
 ```
 
-### Option B — Local, no Docker (SQLite fallback)
+Redis has no user until B2. Host ports can be changed: see the top of `docker-compose.yml`.
 
-Set `DATABASE_URL=sqlite:///./neuradesk_local.db` in `.env` first (the
-`.env.example` default points at Postgres in Docker, which this option doesn't use).
+### Option B — App on your machine, Postgres in Docker
 
 ```bash
+docker compose up -d --wait db
+
 # Terminal 1 — enterprise mock API (destructive-op stubs + audit log)
 source .venv/bin/activate
 uvicorn services.enterprise_api:app --port 8001
@@ -74,8 +73,8 @@ python -m scripts.migrate_db && uvicorn api.main:app --reload --port 8000
 cd frontend && npm install && npm run dev
 ```
 
-With no `DATABASE_URL`, the backend uses `sqlite:///./neuradesk.db`. Either way,
-run `python -m scripts.migrate_db` after pulling new code (see §7).
+The app and Alembic refuse to start unless `DATABASE_URL` is a Postgres URL.
+Run `python -m scripts.migrate_db` after pulling new code (see §7).
 
 > **Single vs. multiple workers:** the admin SSE feed is now DB-backed, so you
 > can run multiple uvicorn/gunicorn workers safely. (Before v1.3 it only worked
@@ -132,12 +131,15 @@ if all pass:
    anyone else escalates, and so does one where that can't be ruled out.
 5. **Which system** → names must match `RESOURCE_CATALOG`. Nothing is guessed: without
    a clear system the ticket escalates and asks which one.
-6. **Access is default-deny** → unless every requested system is in
+6. **No real system** → unless `APP_ENV` is exactly `development`, the ticket goes to a
+   person. v1 only has mock enterprise APIs, so nothing could really be done [T13]. This
+   holds for confirmed and approved actions too, and for orgs with their own `itsm_url`.
+7. **Access is default-deny** → unless every requested system is in
    `AUTO_GRANT_RESOURCES`, the ticket halts at `awaiting_approval` until another org
    admin calls `POST /admin/tickets/{id}/approve` (or `/reject`).
-7. **Destructive intent** (`access_revoke`, `account_lock`, `account_delete`)
+8. **Destructive intent** (`access_revoke`, `account_lock`, `account_delete`)
    not yet confirmed → `awaiting_confirmation` (halts the graph).
-8. Otherwise → call the mapped enterprise endpoint. Each call carries an
+9. Otherwise → call the mapped enterprise endpoint. Each call carries an
    `Idempotency-Key` (ticket id + action) and is recorded in `action_executions`, so a
    re-run never repeats an action that worked. Only `"success": true` counts as done.
 
@@ -160,7 +162,8 @@ if all pass:
 ## 5. Testing
 
 ```bash
-pytest tests/ -v                      # full unit + integration suite (250 tests)
+make test                             # full suite; starts the test database first
+pytest tests/ -v                      # the same, once `make db-test` has run
 pytest tests/test_action_node.py -v   # one file
 pytest tests/ -k "confirm or otp"     # by keyword
 ```
@@ -174,9 +177,11 @@ pytest tests/ -k "confirm or otp"     # by keyword
   and an **autouse fixture mocks `_post_enterprise`** so no test makes a real
   enterprise HTTP call.
 - **The suite is hermetic.** `conftest.py` points `DATABASE_URL` at a throwaway
-  SQLite file and blanks every LLM API key before the app is imported, so tests
-  never read/write your real database, never spend API quota, and pass even when
-  Postgres or the network is down. (Live-model quality checks live in
+  Postgres database and blanks every LLM API key before the app is imported, so tests
+  never read/write your real database and never spend API quota. Each test that needs
+  data gets its own copy of a migrated template (`tests/pg.py`), dropped afterwards.
+  The server is docker-compose `db-test` (port 5433, in memory); set `TEST_POSTGRES_URL`
+  to use another one. Its database name must end in `_test`. (Live-model quality checks live in
   `tests/eval_rag.py`, not pytest.)
 
 **Knowledge coverage (labelled, live LLM)** — 20 questions the sample policies
@@ -201,12 +206,18 @@ python tests/load_test.py             # concurrency + latency percentiles
 **Lint / type-check:**
 
 ```bash
-ruff check .          # style + bug lints (CI gate)
+make lint             # ruff (CI gate)
 ruff check --fix .    # auto-fix the safe ones
-mypy .                # strict type-check (config in pyproject)
+make typecheck        # strict mypy, one package at a time (CI gate)
+make check            # lint, types, tests and frontend build
 ```
 
-CI (`.github/workflows/ci.yml`) runs `pytest` (ignoring `eval_rag.py`) and `ruff`;
+Errors that v1 code already had are listed in `mypy-baseline.txt`. The list only shrinks:
+a new error fails, and after fixing one run `python -m scripts.mypy_check --shrink`.
+`tests/test_layering.py` holds the import rule and v1's known exceptions, which also
+only shrink.
+
+CI (`.github/workflows/ci.yml`) runs ruff, mypy and `pytest` on Postgres, and a frontend build;
 RAGAS runs only when a `GROQ_API_KEY` secret is present.
 
 ### Manual check: live timeline after a dropped connection
@@ -230,9 +241,9 @@ The frontend has no test runner, so check this by hand after changing
 
 | Var | Default | Purpose |
 |---|---|---|
-| `APP_ENV` | production | Only the exact value `development` turns on developer mode: no rate limits, personal emails allowed, API docs on, sign-in codes returned as `dev_otp` when SMTP is unset. Unset or anything else is production and needs `API_SECRET_KEY` |
+| `APP_ENV` | production | Only the exact value `development` turns on developer mode: no rate limits, personal emails allowed, API docs on, sign-in codes returned as `dev_otp` when SMTP is unset, and v1 actions run against the mock APIs instead of going to a person. Unset or anything else is production and needs `API_SECRET_KEY` |
 | `API_SECRET_KEY` | — | **Required in prod** — JWT signing secret |
-| `DATABASE_URL` | `sqlite:///./neuradesk.db` | Postgres in prod (`postgresql://…`) |
+| `DATABASE_URL` | — | **Required.** Postgres only (`postgresql://…`) |
 | `DB_POOL_SIZE` / `DB_MAX_OVERFLOW` | 10 / 20 | Postgres pool tuning |
 | `WORKER_CONCURRENCY` | 4 | Tickets each server process runs at once; capped at `DB_POOL_SIZE` − 1 |
 | `RESOURCE_CATALOG` | see `core/config.py` | JSON: systems a ticket may name, with their other names |
@@ -240,7 +251,7 @@ The frontend has no test runner, so check this by hand after changing
 | `LLM_PROVIDER` | `groq` | `groq` \| `anthropic` \| `openai` |
 | `GROQ_API_KEY` / `GROQ_MODEL` | — / `openai/gpt-oss-20b` | Groq LLM (Groq retires models — check `GET /openai/v1/models` if calls 404) |
 | `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` | — | alternate providers |
-| `ENTERPRISE_API_BASE_URL` | `http://localhost:8001` | mock enterprise API base |
+| `ENTERPRISE_API_BASE_URL` | `http://localhost:8001` | mock enterprise API base; used only with `APP_ENV=development` |
 | `ENTERPRISE_API_SECRET` | — | bearer secret shared with the mock API |
 | `A2A_API_KEY` | — | **optional** — required only to use the A2A endpoints |
 | `SMTP_HOST` / `SMTP_USER` / `SMTP_PASS` / `SMTP_PORT` / `SMTP_FROM` | — / — / — / 587 / — | OTP + notification email; unset → OTP returned inline as `dev_otp`, only with `APP_ENV=development` |
@@ -279,7 +290,7 @@ app created is stamped if it matches the models, or the script stops and lists
 missing columns instead of guessing. On Postgres it holds an advisory lock, so
 several instances starting together migrate one after the other.
 
-Plain `alembic upgrade head` also builds an empty SQLite or Postgres database.
+Plain `alembic upgrade head` also builds an empty database.
 `DATABASE_URL` may contain URL-encoded characters such as `%40`.
 
 The app never creates tables. At startup it compares the database with the newest
@@ -297,13 +308,7 @@ alembic downgrade -1          # roll back one
 **Writing a migration:** set `down_revision` to the current `alembic heads`
 output so the chain stays linear (single head). Models live in `api/models.py`;
 keep the ORM model and the migration in sync. `tests/test_migrations.py` fails when
-they differ. To run those tests on Postgres too (CI always does), use a throwaway
-database, because they drop every table in it:
-
-```bash
-docker run -d --rm --name nd-test-pg -e POSTGRES_PASSWORD='p%w@x' -e POSTGRES_DB=nd -p 55432:5432 postgres:16-alpine
-TEST_POSTGRES_URL='postgresql://postgres:p%25w%40x@localhost:55432/nd' pytest tests/test_migrations.py
-```
+they differ, and when any revision can't be downgraded and upgraded again.
 
 ---
 
@@ -423,6 +428,7 @@ neuradesk/
 ├── frontend/        # React + TypeScript + Vite SPA
 ├── infra/           # Dockerfile, Cloud Run config
 ├── tests/           # pytest suite + RAGAS eval + load test
+├── Makefile         # dev, test, lint, typecheck, check, migrate
 ├── mcp_server.py    # MCP stdio tool server (Claude Desktop, etc.)
 └── docker-compose.yml
 ```

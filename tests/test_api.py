@@ -924,7 +924,7 @@ class TestHealth:
 
 
 def test_response_datetimes_are_explicit_utc() -> None:
-    """Naive DB datetimes (SQLite) are serialised with a UTC offset, never as bare local time."""
+    """Naive datetimes are serialised with a UTC offset, never as bare local time."""
     from datetime import datetime
 
     from api.models import TicketResponse

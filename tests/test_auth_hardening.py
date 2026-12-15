@@ -9,6 +9,7 @@ from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
@@ -179,10 +180,10 @@ def test_code_is_returned_in_explicit_development(
     assert test_client.post("/auth/forgot-password", json={"email": _EMAIL}).json()["dev_otp"]
 
 
-def test_unset_app_env_behaves_like_production(tmp_path: Path) -> None:
+def test_unset_app_env_behaves_like_production(tmp_path: Path, make_database: Any) -> None:
     """Unset means production: limits on, API docs off, and no start without a signing key."""
     env = {k: v for k, v in os.environ.items() if k not in ("APP_ENV", "API_SECRET_KEY")}
-    env.update(PYTHONPATH=str(_REPO_ROOT), DATABASE_URL=f"sqlite:///{tmp_path / 'x.db'}")
+    env.update(PYTHONPATH=str(_REPO_ROOT), DATABASE_URL=make_database())
     # tmp_path as working directory and dotenv off: a developer's .env must not leak in.
     prelude = "import dotenv; dotenv.load_dotenv = lambda *a, **k: False\n"
     no_key = subprocess.run([sys.executable, "-c", prelude + "import api.auth"], cwd=tmp_path,
