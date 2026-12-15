@@ -59,10 +59,12 @@ worker = [
     "faiss-cpu==1.9.0",
     "rank-bm25==0.2.2",
     "sentence-transformers==3.3.1",
+    "torch",  # sentence-transformers needs it; named here so that Linux gets the CPU build (tool.uv below)
     "numpy>=1.24.0",
 
     # DSPy
     "dspy==2.5.17",
+    "litellm==1.49.1",  # no longer on PyPI: vendor/wheels/README.md. B3 replaces it
 
     # MCP (Model Context Protocol stdio tool server).
     # Ceiling <1.13 is required: mcp 1.13+ requires pydantic>=2.11, which
@@ -88,6 +90,19 @@ dev = [
     "mypy==1.13.0",
     "types-psycopg2==2.9.21.20241019",
 ]
+
+# `make lock` writes requirements/*.lock from this file; images, CI and `make` install from those with hash checks.
+[tool.uv]
+environments = ["sys_platform == 'linux'", "sys_platform == 'darwin'"]
+
+[tool.uv.sources]
+litellm = { path = "vendor/wheels/litellm-1.49.1-py3-none-any.whl" }
+torch = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
 
 [tool.hatch.build.targets.wheel]
 packages = ["agents", "api", "audit", "core", "events", "notifications", "services", "rag", "dspy_modules", "tracing", "worker"]

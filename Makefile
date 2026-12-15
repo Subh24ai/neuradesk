@@ -4,7 +4,7 @@ COMPOSE ?= docker compose
 # With another PY (CI), the virtual environment is not needed.
 VENV := $(filter .venv/bin/python,$(PY))
 
-.PHONY: dev down test db-test lint typecheck frontend check migrate
+.PHONY: dev down test db-test lint typecheck frontend check migrate lock install
 
 .env:
 	cp .env.example .env
@@ -13,7 +13,20 @@ VENV := $(filter .venv/bin/python,$(PY))
 # Only when there is no virtual environment yet; an existing one is never changed.
 .venv/bin/python:
 	python3.11 -m venv .venv
-	.venv/bin/pip install -e ".[dev]"
+	$(MAKE) install PY=.venv/bin/python
+
+# Exactly the locked versions, each checked against its hash.
+install:
+	$(PY) -m pip install --require-hashes --only-binary :all: \
+		--extra-index-url https://download.pytorch.org/whl/cpu -r requirements/dev.lock
+
+# After changing dependencies in pyproject.toml. Needs uv (https://docs.astral.sh/uv). Keeps every version
+# that still fits; to move one, run it with UV_ARGS="--upgrade-package <name>".
+UV ?= uv
+lock:
+	$(foreach g,api worker dev,$(UV) pip compile -q pyproject.toml --universal --python-version 3.11 \
+		--generate-hashes --custom-compile-command "make lock" $(if $(filter api,$(g)),,--extra $(g)) \
+		$(UV_ARGS) -o requirements/$(g).lock &&) true
 
 # npm writes this file last. The folder alone proves nothing: docker-compose creates it empty.
 NODE_STAMP := frontend/node_modules/.package-lock.json

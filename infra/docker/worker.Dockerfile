@@ -3,10 +3,11 @@
 
 FROM python:3.11-slim AS packages
 WORKDIR /build
-# The CPU build of torch; the default one brings several GB of GPU libraries.
-RUN pip install --no-cache-dir --prefix=/install torch --index-url https://download.pytorch.org/whl/cpu
-COPY pyproject.toml .
-RUN PYTHONPATH=/install/lib/python3.11/site-packages pip install --no-cache-dir --prefix=/install ".[worker]"
+COPY requirements/worker.lock requirements/
+COPY vendor/wheels vendor/wheels
+# The second index has the CPU build of torch; the default one brings several GB of GPU libraries.
+RUN pip install --no-cache-dir --prefix=/install --require-hashes --only-binary :all: \
+    --extra-index-url https://download.pytorch.org/whl/cpu -r requirements/worker.lock
 
 FROM python:3.11-slim
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PYTHONPATH=/app HOME=/tmp HF_HOME=/models

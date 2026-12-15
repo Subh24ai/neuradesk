@@ -13,9 +13,9 @@ RUN npm run build
 # ── Python packages ───────────────────────────────────────────────────────────
 FROM python:3.11-slim AS packages
 WORKDIR /build
-COPY pyproject.toml .
-# The base dependencies only: the ML stack is the `worker` extra, test tools are `dev`.
-RUN pip install --no-cache-dir --prefix=/install .
+# The base dependencies only: the ML stack is in worker.lock, test tools are in dev.lock.
+COPY requirements/api.lock requirements/
+RUN pip install --no-cache-dir --prefix=/install --require-hashes --only-binary :all: -r requirements/api.lock
 
 # ── Runtime ───────────────────────────────────────────────────────────────────
 FROM python:3.11-slim
