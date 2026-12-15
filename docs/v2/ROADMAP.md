@@ -64,7 +64,7 @@ What the plan does about it: Subhash signs in to the Okta org in the same weekly
 
 | B | Name | Feature IDs | Days | Built from | Depends on | Status |
 |---|---|---|---|---|---|---|
-| M0 | Take v1 offline and rotate secrets (Subhash runs it) | Decision 11 | outside the cap | — | — | Not started |
+| M0 | Take v1 offline and rotate secrets (Subhash runs it) | Decision 11 | outside the cap | — | — | Done (2026-12-15) |
 | B1 | Postgres-only stack, CI baseline, no mocks in production | P7 (local), P8 (part), P9 (part), T13 | 3 | M1 | M0 merge | Not started |
 | B2 | Hash-chained audit, queue, worker split | S10, S13, O2, P1, P2, C8, P10 (slim) | 4 | M3 + M4 | B1 | Not started |
 | B3 | LLM gateway, telemetry, deterministic eval gate | L1, L2, L3 (slim), L5, L6, O9, O1, O3, O4, O5 (slim), O8, L7 (slim), L8, S16 (harness) | 4 | M5 + M6 + M7 | B2 | Not started |
@@ -362,7 +362,7 @@ Each item names what is checked and how. "Audited" means the expected S10 events
 
 | M | Name | Feature IDs | Days | Depends on | Status |
 |---|---|---|---|---|---|
-| M0 | Take v1 offline and rotate secrets (Subhash runs it) | Decision 11 | 1 | — | Not started |
+| M0 | Take v1 offline and rotate secrets (Subhash runs it) | Decision 11 | 1 | — | Done (2026-12-15) |
 | M1 | Postgres-only stack and CI baseline | P7 (local), P8 (part), P9 (part) | 4 | M0 merge (Q5) | Not started |
 | M2 | Roles, API keys, integration identities | R1, R2, R3, R4, R6, C4 (auth) | 4 | M1 | Not started |
 | M3 | Hash-chained audit and redaction | S10, S13, O2 | 4 | M2 | Not started |
