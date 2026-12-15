@@ -1,4 +1,8 @@
-"""Action node — calls mock enterprise APIs to fulfil resolved tickets."""
+"""Action node — fulfils tickets through the mock enterprise APIs, in development only.
+
+No v1 action has a real system behind it, so everywhere else (``APP_ENV`` is anything but
+"development") a ticket that needs one goes to a person [T13]. v2 connectors replace this.
+"""
 
 from __future__ import annotations
 
@@ -15,6 +19,7 @@ from agents import executions
 from agents.state import EnterpriseCall, PendingAction, TicketState
 from agents.targets import TargetResources, resolve_resources, resolve_user
 from core.config import get_settings
+from core.env import is_development
 from core.redaction import redact
 from tracing.langsmith import traceable
 
@@ -96,8 +101,19 @@ class ActionRejectedError(Exception):
     """The enterprise API answered, but did not confirm that the action was done."""
 
 
+class MockInProductionError(RuntimeError):
+    """A v1 enterprise call was attempted outside development."""
+
+
 async def _execute(call: EnterpriseCall, ticket_id: str, base_url: str) -> dict[str, Any]:
-    """Run one enterprise call at most once per key, recording its outcome."""
+    """Run one enterprise call at most once per key, recording its outcome.
+
+    Raises:
+        MockInProductionError: Outside development. ``action_node`` hands off before
+            this, so it only guards against a later change that skips that gate.
+    """
+    if not is_development():
+        raise MockInProductionError(f"{call['endpoint']} is a mock and APP_ENV is not development")
     key = call["idempotency_key"]
     stored = await asyncio.to_thread(executions.begin, key, ticket_id, call["endpoint"])
     if stored is not None:
@@ -392,7 +408,8 @@ async def action_node(state: TicketState) -> TicketState:
       - "unknown" intent → escalate immediately, no API call.
       - Destructive intents (access_revoke, account_lock, account_delete) →
         blocked until action_confirmed=True.
-      - Mapped intents → POST to enterprise API via _post_enterprise().
+      - Any action outside development → escalate, no API call [T13].
+      - Mapped intents → POST to the mock enterprise API via _post_enterprise().
 
     Reads:  intent, entities, resolution_template, action_confirmed, user_id, priority
     Writes: action_taken, action_result, action_confirmed, resolution, status,
@@ -517,7 +534,15 @@ async def action_node(state: TicketState) -> TicketState:
                                         "a support agent will check the exact name with you.")
         plan = _plan_action(intent, state, resources)
 
-    # 3d. Access is default-deny: only systems on the low-risk allow-list are granted
+    # 3d. No real system — outside development nothing here can be carried out, so a person
+    #     gets the ticket before anyone is asked to confirm or approve it [T13]. An org's
+    #     own itsm_url doesn't change that: nothing proves what it points at.
+    if not is_development():
+        log.warning("action_node.no_real_system", ticket_id=state.get("ticket_id"), intent=intent)
+        return _escalate(state, "This can't be done automatically yet, so nothing was changed. "
+                                "A support agent will take care of it.")
+
+    # 3e. Access is default-deny: only systems on the low-risk allow-list are granted
     #     without an administrator.
     if intent == "access_request" and not confirmed and not _auto_grantable(plan["resources"]):
         log.warning("action_node.awaiting_approval", ticket_id=state.get("ticket_id"), resources=plan["resources"])
