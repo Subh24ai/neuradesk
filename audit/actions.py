@@ -6,7 +6,16 @@
 from __future__ import annotations
 
 _BY_KIND: dict[str, tuple[str, ...]] = {
-    "state_change": ("chain.opened", "ticket.created"),
+    "state_change": (
+        "chain.opened", "org.created", "org.invite_regenerated",
+        "user.registered", "user.verified", "user.profile_updated", "user.deactivated", "user.reactivated",
+        "role.granted", "role.revoked", "invite.created", "invite.revoked",
+        "auth.code_issued", "auth.code_tried", "auth.password_changed", "auth.session_started", "auth.session_ended",
+        "ticket.created", "ticket.status_changed", "ticket.comment_added",
+        "kb.document.created", "kb.document.deleted",
+    ),
+    "approval": ("approval.approved", "approval.declined"),
+    "denial": ("auth.forbidden",),
     # Written once by the v2_01_audit migration, from v1 history.
     "legacy": (
         "legacy.approval.approved", "legacy.ticket.resolved",

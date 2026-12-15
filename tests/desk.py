@@ -49,7 +49,7 @@ class Desk:
         retriever.search.return_value = []
         if confirmed:
             with self.session() as db:
-                assert main_mod._queue_confirmed(db, tid, db.get(TicketModel, tid).user_id)
+                assert main_mod._queue_confirmed(db, tid, db.get(UserModel, db.get(TicketModel, tid).user_id))
         assert main_mod._claim_ticket(tid)
         with patch("agents.intake_node.classify", return_value=(category, 0.95)), \
              patch("agents.knowledge_node.get_retriever", return_value=retriever), \

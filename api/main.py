@@ -37,6 +37,7 @@ from agents.graph import graph as langgraph_graph
 from agents.state import TicketState
 from api.a2a import router as a2a_router
 from api.admin import _publish_sse, admin_router
+from api.auditing import record, record_refusal
 from api.auth import _decode_token, auth_router, get_current_user
 from api.models import (
     CommentListResponse,
@@ -570,6 +571,8 @@ def create_ticket(
             status="pending",
         )
         db.add(ticket)
+        record(db, current_user, "ticket.created", object_type="ticket", object_id=ticket_id, ticket_id=ticket_id,
+               data={"channel": ticket.channel})
         db.commit()
         db.refresh(ticket)
         log.info("tickets.create.pending", ticket_id=ticket.id)
@@ -638,13 +641,8 @@ def confirm_action(
     Returns 404 if the ticket does not exist or is not owned by the caller.
     Returns 409 if the ticket is not awaiting confirmation (or is already being confirmed).
     """
-    ticket = db.get(TicketModel, ticket_id)
-    if ticket is None or ticket.user_id != current_user.id:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail={"error": "Ticket not found", "code": "TICKET_NOT_FOUND"},
-        )
-    if not _queue_confirmed(db, ticket_id, current_user.id):
+    ticket = _owner_only(db, db.get(TicketModel, ticket_id), current_user)
+    if not _queue_confirmed(db, ticket_id, current_user):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail={"error": "Ticket is not awaiting confirmation", "code": "INVALID_TICKET_STATUS"},
@@ -654,17 +652,32 @@ def confirm_action(
     return _orm_to_response(ticket)
 
 
-def _queue_confirmed(db: Session, ticket_id: str, owner_id: str) -> bool:
+def _owner_only(db: Session, ticket: TicketModel | None, user: UserModel) -> TicketModel:
+    """Return the ticket if ``user`` owns it, else 404. A colleague's attempt is audited."""
+    if ticket is not None and ticket.user_id == user.id:
+        return ticket
+    if ticket is not None and user.org_id and ticket.org_id == user.org_id:
+        record_refusal(db, user, ticket.id, "not_the_requester")
+    raise HTTPException(
+        status_code=status.HTTP_404_NOT_FOUND,
+        detail={"error": "Ticket not found", "code": "TICKET_NOT_FOUND"},
+    )
+
+
+def _queue_confirmed(db: Session, ticket_id: str, owner: UserModel) -> bool:
     """Record the owner's go-ahead and queue the ticket. True only for the one call that did it."""
     now = datetime.now(UTC)
     changed = (
         db.query(TicketModel)
         .filter(TicketModel.id == ticket_id, TicketModel.status == "awaiting_confirmation")
         .update({
-            "status": "pending", "authorized_by": owner_id, "authorized_at": now,
+            "status": "pending", "authorized_by": owner.id, "authorized_at": now,
             "escalation_reason": None, "updated_at": now,
         }, synchronize_session=False)
     )
+    if changed:
+        record(db, owner, "approval.approved", object_type="ticket", object_id=ticket_id, ticket_id=ticket_id,
+               data={"kind": "confirmation", "before": "awaiting_confirmation", "after": "pending"})
     db.commit()
     return changed == 1
 
@@ -685,12 +698,7 @@ def cancel_action(
     Returns 404 if the ticket does not exist or is not owned by the caller.
     Returns 409 if the ticket is not in 'awaiting_confirmation' status.
     """
-    ticket = db.get(TicketModel, ticket_id)
-    if ticket is None or ticket.user_id != current_user.id:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail={"error": "Ticket not found", "code": "TICKET_NOT_FOUND"},
-        )
+    ticket = _owner_only(db, db.get(TicketModel, ticket_id, with_for_update=True), current_user)
     if ticket.status != "awaiting_confirmation":
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -701,6 +709,8 @@ def cancel_action(
     ticket.status = "cancelled"
     ticket.escalation_reason = None
     ticket.resolution = "You cancelled this request. Nothing was changed."
+    record(db, current_user, "approval.declined", object_type="ticket", object_id=ticket_id, ticket_id=ticket_id,
+           data={"kind": "confirmation", "before": "awaiting_confirmation", "after": "cancelled"})
     db.commit()
     db.refresh(ticket)
 

@@ -14,6 +14,7 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
+from api.auditing import record, record_refusal
 from api.auth import (
     STREAM_SCOPE,
     STREAM_TOKEN_TTL_SECONDS,
@@ -224,7 +225,7 @@ def resolve_ticket(
             detail={"error": "Ticket not found", "code": "TICKET_NOT_FOUND"},
         )
 
-    ticket.status = req.status
+    before, ticket.status = ticket.status, req.status
     if req.admin_note:
         ticket.admin_note = req.admin_note
         if req.status == "resolved":
@@ -234,6 +235,8 @@ def resolve_ticket(
             ticket.resolution = req.admin_note
     ticket.resolved_by = current_user.id
     ticket.updated_at = datetime.now(UTC)
+    record(db, current_user, "ticket.status_changed", object_type="ticket", object_id=ticket_id, ticket_id=ticket_id,
+           data={"before": before, "after": req.status, "note_added": bool(req.admin_note)})
     db.commit()
     db.refresh(ticket)
 
@@ -245,14 +248,19 @@ def resolve_ticket(
 
 def _decide_access(ticket_id: str, admin: UserModel, db: Session, values: dict[str, Any]) -> TicketModel:
     """Atomically move an org ticket out of 'awaiting_approval'. 404 / 409 when that isn't possible."""
-    _require_admin(admin)
     ticket = db.get(TicketModel, ticket_id)
-    if not ticket or ticket.org_id != admin.org_id:
+    in_org = ticket is not None and ticket.org_id == admin.org_id
+    if in_org and admin.role != "admin":
+        record_refusal(db, admin, ticket_id, "not_an_approver")
+    _require_admin(admin)
+    if ticket is None or not in_org:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail={"error": "Ticket not found", "code": "TICKET_NOT_FOUND"},
         )
-    if values["status"] == "pending" and ticket.user_id == admin.id:
+    approving = values["status"] == "pending"
+    if approving and ticket.user_id == admin.id:
+        record_refusal(db, admin, ticket_id, "own_request")
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail={"error": "Another administrator must approve your own request.", "code": "SELF_APPROVAL"},
@@ -262,6 +270,10 @@ def _decide_access(ticket_id: str, admin: UserModel, db: Session, values: dict[s
         .filter(TicketModel.id == ticket_id, TicketModel.status == "awaiting_approval")
         .update({**values, "updated_at": datetime.now(UTC)}, synchronize_session=False)
     )
+    if changed:
+        record(db, admin, "approval.approved" if approving else "approval.declined", object_type="ticket",
+               object_id=ticket_id, ticket_id=ticket_id,
+               data={"kind": "approval", "before": "awaiting_approval", "after": values["status"]})
     db.commit()
     if not changed:
         raise HTTPException(
@@ -342,6 +354,8 @@ def add_comment(
         is_admin_note=True,
     )
     db.add(comment)
+    db.flush()
+    record(db, current_user, "ticket.comment_added", object_type="comment", object_id=comment.id, ticket_id=ticket_id)
     db.commit()
     db.refresh(comment)
     log.info("admin.comment_added", ticket_id=ticket_id, comment_id=comment.id)
@@ -415,6 +429,9 @@ def create_kb_doc(
         source_type="manual",
     )
     db.add(doc)
+    db.flush()
+    record(db, current_user, "kb.document.created", object_type="kb_document", object_id=doc.id,
+           data={"source": doc.source_type})
     db.commit()
     db.refresh(doc)
     log.info("admin.kb_doc_created", doc_id=doc.id, org_id=current_user.org_id)
@@ -524,6 +541,9 @@ async def upload_kb_doc(
         file_name=filename,
     )
     db.add(doc)
+    db.flush()
+    record(db, current_user, "kb.document.created", object_type="kb_document", object_id=doc.id,
+           data={"source": doc.source_type})
     db.commit()
     db.refresh(doc)
     log.info("admin.kb_doc_uploaded", doc_id=doc.id, filename=filename, org_id=current_user.org_id)
@@ -575,6 +595,7 @@ def delete_kb_doc(
             detail={"error": "Document not found", "code": "KB_DOC_NOT_FOUND"},
         )
     db.delete(doc)
+    record(db, current_user, "kb.document.deleted", object_type="kb_document", object_id=doc_id)
     db.commit()
     log.info("admin.kb_doc_deleted", doc_id=doc_id, org_id=current_user.org_id)
 
@@ -605,6 +626,9 @@ def create_invite(
         expires_at=datetime.now(UTC) + timedelta(days=req.expires_days),
     )
     db.add(invite)
+    db.flush()
+    record(db, current_user, "invite.created", object_type="invite", object_id=invite.id,
+           data={"expires_days": req.expires_days})
     db.commit()
     db.refresh(invite)
     log.info("admin.invite_created", invite_id=invite.id, org_id=current_user.org_id)
@@ -671,6 +695,7 @@ def revoke_invite(
             detail={"error": "Cannot revoke a used invite", "code": "INVITE_ALREADY_USED"},
         )
     db.delete(invite)
+    record(db, current_user, "invite.revoked", object_type="invite", object_id=invite_id)
     db.commit()
     log.info("admin.invite_revoked", invite_id=invite_id, org_id=current_user.org_id)
 
