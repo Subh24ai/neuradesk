@@ -4,13 +4,13 @@ on:
   push:
     branches: ["**"]
   pull_request:
-    branches: [main]
+    branches: [mainV2]
 
 jobs:
   test:
     runs-on: ubuntu-latest
 
-    # Migration tests also run on Postgres. The password holds a "%" on purpose.
+    # Every test runs on Postgres. The password holds a "%" on purpose.
     services:
       postgres:
         image: postgres:16-alpine
@@ -33,6 +33,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # the mypy baseline is compared with mainV2
 
       - uses: actions/setup-python@v5
         with:
@@ -41,6 +43,13 @@ jobs:
 
       - name: Install dependencies
         run: pip install -e ".[dev]"
+
+      # ── Lint and types ────────────────────────────────────────────────────
+      - name: ruff
+        run: make lint PY=python
+
+      - name: mypy (per package, against the baseline)
+        run: make typecheck PY=python
 
       # ── Unit + integration tests ──────────────────────────────────────────
       - name: pytest
@@ -56,6 +65,18 @@ jobs:
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
         run: python tests/eval_rag.py
 
-      # ── Lint ──────────────────────────────────────────────────────────────
-      - name: ruff
-        run: ruff check .
+  frontend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install
+        working-directory: frontend
+        run: npm ci --no-audit --no-fund
+      - name: Type-check and build
+        working-directory: frontend
+        run: npm run build
