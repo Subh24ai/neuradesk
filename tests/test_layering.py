@@ -15,8 +15,9 @@ _REPO_ROOT: Path = Path(__file__).resolve().parent.parent
 # v1 names stand for their v2 layer: rag = knowledge, notifications = connectors, dspy_modules = llm,
 # services and mcp_server.py = mcp_servers. tracing and storage are helpers on the core side.
 _ALLOWED: dict[str, set[str]] = {
-    "api": {"notifications", "rag", "storage", "tracing", "core"},
-    "agents": {"dspy_modules", "notifications", "rag", "tracing", "core"},
+    "audit": {"core"},
+    "api": {"audit", "notifications", "rag", "storage", "tracing", "core"},
+    "agents": {"audit", "dspy_modules", "notifications", "rag", "tracing", "core"},
     "dspy_modules": {"core"},
     "notifications": {"core"},
     "rag": {"core"},

@@ -8,16 +8,28 @@ from typing import Any
 
 from sqlalchemy import (
     JSON,
+    BigInteger,
     Boolean,
+    CheckConstraint,
+    Connection,
     DateTime,
     Float,
     ForeignKey,
+    Identity,
+    Index,
     Integer,
+    LargeBinary,
+    SmallInteger,
     String,
     Text,
+    event,
+    text,
 )
 from sqlalchemy import true as sa_true
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+from core.db.audit_ddl import PROTECT
 
 
 class Base(DeclarativeBase):
@@ -282,3 +294,63 @@ class AdminEventModel(Base):
         DateTime(timezone=True), nullable=False, index=True,
         default=lambda: datetime.now(UTC),
     )
+
+
+# ── Audit chain [S10]. Written only by audit/chain.py ─────────────────────────
+
+
+class AuditChainHeadModel(Base):
+    """The newest link of one chain: ``org:<org id>`` or ``platform``."""
+
+    __tablename__ = "audit_chain_heads"
+
+    chain_id: Mapped[str] = mapped_column(String(50), primary_key=True)
+    seq: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    head_hash: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("now()")
+    )
+
+
+class AuditEventModel(Base):
+    """One audit event. Rows are append-only (core/db/audit_ddl.py) and hold IDs, never names or emails."""
+
+    __tablename__ = "audit_events"
+    __table_args__ = (
+        Index("ux_audit_events_chain_seq", "chain_id", "seq", unique=True),
+        CheckConstraint("actor_type IN ('user','agent','integration','system')", name="ck_audit_events_actor_type"),
+        Index("ix_audit_events_org_time", "org_id", "occurred_at"),
+        Index("ix_audit_events_ticket", "ticket_id"),
+        Index("ix_audit_events_action_time", "action", "occurred_at"),
+        Index("ix_audit_events_actor_time", "actor_id", "occurred_at"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    chain_id: Mapped[str] = mapped_column(String(50), nullable=False)
+    seq: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    # No foreign keys: deleting rows elsewhere must never touch the chain.
+    org_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    actor_type: Mapped[str] = mapped_column(String(12), nullable=False)
+    actor_id: Mapped[str] = mapped_column(String(100), nullable=False)
+    action: Mapped[str] = mapped_column(String(60), nullable=False)
+    object_type: Mapped[str | None] = mapped_column(String(30), nullable=True)
+    object_id: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    ticket_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    run_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    plan_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    approval_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    policy_decision_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    data: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, server_default=text("'{}'::jsonb"))
+    trace_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    hash_version: Mapped[int] = mapped_column(SmallInteger, nullable=False, server_default=text("1"))
+    prev_hash: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    row_hash: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+
+
+@event.listens_for(AuditEventModel.__table__, "after_create")
+def _protect_audit_tables(target: Any, connection: Connection, **_: Any) -> None:
+    """``create_all`` protects the audit tables exactly as the migration does."""
+    for statement in PROTECT:
+        connection.execute(text(statement))

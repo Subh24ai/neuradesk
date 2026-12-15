@@ -19,13 +19,15 @@ from pathlib import Path
 
 import pytest
 from sqlalchemy import Engine, UniqueConstraint, inspect, text
+from sqlalchemy.orm import Session
 
+import audit
 from alembic import command
 from alembic.autogenerate import compare_metadata
 from alembic.config import Config
 from alembic.migration import MigrationContext
 from alembic.script import ScriptDirectory
-from api.models import Base, OrganizationModel
+from core.db.models import AuditEventModel, Base, OrganizationModel
 from scripts.migrate_db import migrate
 
 _REPO_ROOT: Path = Path(__file__).resolve().parent.parent
@@ -253,3 +255,39 @@ def test_image_migrates_before_serving() -> None:
     script = (_REPO_ROOT / "infra" / "docker-entrypoint.sh").read_text()
     assert "set -e" in script
     assert script.index("python -m scripts.migrate_db") < script.index('exec "$@"')
+
+
+# ── Audit chain backfill [S10] ────────────────────────────────────────────────
+
+
+def test_audit_backfill_verifies(empty_engine: Engine) -> None:
+    """Every org and the platform get a chain, v1 history becomes legacy events in time order, and all verify."""
+    _run(empty_engine, "upgrade", "q7k8l9m0n1o2")
+    with empty_engine.begin() as conn:
+        for statement in (
+            "INSERT INTO organizations (id, name, slug, invite_code, created_at) VALUES "
+            "('o1', 'One', 'one', 'i1', now()), ('o2', 'Two', 'two', 'i2', now())",
+            "INSERT INTO users (id, email, hashed_password, is_verified, org_id, role, created_at) VALUES "
+            "('u', 'ada@corp.com', 'x', true, 'o1', 'member', now()), ('a', 'bob@corp.com', 'x', true, 'o1', 'admin', now())",
+            "INSERT INTO tickets (id, user_id, org_id, raw_text, channel, status, authorized_by, authorized_at, "
+            "resolved_by, created_at, updated_at) VALUES "
+            "('t1', 'u', 'o1', 'secret text', 'text', 'resolved', 'a', '2026-01-02', NULL, '2026-01-01', '2026-01-05'), "
+            "('t2', 'u', 'o1', 'x', 'text', 'resolved', NULL, NULL, 'a', '2026-01-01', '2026-01-03')",
+            "INSERT INTO action_executions (id, idempotency_key, ticket_id, endpoint, status, created_at, updated_at) VALUES "
+            "('e1', 't1:access_request', 't1', '/itsm/provision-access', 'succeeded', '2026-01-04', '2026-01-04'), "
+            "('e2', 'gone:x', 'gone', '/itsm/reset-password', 'failed', '2026-01-04', '2026-01-04')",
+        ):
+            conn.execute(text(statement))
+    _run(empty_engine, "upgrade", "head")
+    with Session(empty_engine) as db:
+        results = {r.chain_id: r for r in audit.verify_all(db)}
+        assert {c: (r.ok, r.checked_rows) for c, r in results.items()} == {
+            "org:o1": (True, 4), "org:o2": (True, 1), "platform": (True, 2)}
+        rows = db.query(AuditEventModel).filter_by(chain_id="org:o1").order_by(AuditEventModel.seq).all()
+        assert [(r.action, r.actor_id) for r in rows[1:]] == [
+            ("legacy.approval.approved", "a"), ("legacy.ticket.resolved", "a"), ("legacy.tool.call.succeeded", "agent:v1")]
+        assert all(r.data["source"] == "backfill" for r in rows[1:])
+        assert "corp.com" not in str([r.data for r in rows])
+        # The live writer continues the chain the migration started.
+        audit.append(db, org_id="o1", actor=audit.Actor("user", "u"), action="ticket.created")
+        assert audit.verify(db, "org:o1").ok
