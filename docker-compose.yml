@@ -85,7 +85,7 @@ services:
   migrate:
     build:
       context: .
-      dockerfile: infra/Dockerfile
+      dockerfile: infra/docker/api.Dockerfile
     restart: "no"
     command: python -m scripts.migrate_db
     volumes:
@@ -106,7 +106,7 @@ services:
   backend:
     build:
       context: .
-      dockerfile: infra/Dockerfile
+      dockerfile: infra/docker/api.Dockerfile
     restart: unless-stopped
     command: uvicorn api.main:app --host 0.0.0.0 --port 8000 --reload
     volumes:
@@ -137,7 +137,7 @@ services:
   worker:
     build:
       context: .
-      dockerfile: infra/Dockerfile
+      dockerfile: infra/docker/worker.Dockerfile
     restart: unless-stopped
     command: python -m worker
     volumes:
@@ -170,7 +170,7 @@ services:
   enterprise-api:
     build:
       context: .
-      dockerfile: infra/Dockerfile
+      dockerfile: infra/docker/api.Dockerfile
     restart: unless-stopped
     command: uvicorn services.enterprise_api:app --host 0.0.0.0 --port 8001 --reload
     volumes:

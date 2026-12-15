@@ -251,7 +251,7 @@ def test_app_refuses_to_serve_an_unmigrated_database(empty_engine: Engine) -> No
 
 def test_image_migrates_before_serving() -> None:
     """The image entrypoint runs the migrations, stops on failure, then execs the server."""
-    assert 'ENTRYPOINT ["sh", "/app/infra/docker-entrypoint.sh"]' in (_REPO_ROOT / "infra" / "Dockerfile").read_text()
+    assert 'ENTRYPOINT ["sh", "/app/infra/docker-entrypoint.sh"]' in (_REPO_ROOT / "infra" / "docker" / "api.Dockerfile").read_text()
     script = (_REPO_ROOT / "infra" / "docker-entrypoint.sh").read_text()
     assert "set -e" in script
     assert script.index("python -m scripts.migrate_db") < script.index('exec "$@"')

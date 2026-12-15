@@ -7,6 +7,7 @@ name = "neuradesk"
 version = "0.1.0"
 description = "Agentic IT/HR service platform powered by LangGraph"
 requires-python = ">=3.11,<3.12"
+# What the API needs. No ML or LLM libraries here: tests/test_ci_config.py checks.
 dependencies = [
     # Web framework
     "fastapi==0.115.5",
@@ -14,28 +15,8 @@ dependencies = [
     "python-multipart==0.0.20",
     "slowapi==0.1.9",  # for its `limits` library (core/ratelimit.py)
 
-    # LangGraph / LangChain
-    "langchain-core>=1.4.0",
-    "langchain-groq>=1.0.0",
-    "langchain-huggingface>=1.0.0",
-    "langgraph>=1.2.0",
-    "langsmith>=0.8.0",
-    "groq>=0.11.0",
-
-    # RAG
-    "faiss-cpu==1.9.0",
-    "rank-bm25==0.2.2",
-    "sentence-transformers==3.3.1",
-    "numpy>=1.24.0",
-
-    # DSPy
-    "dspy==2.5.17",
-
     # Database
     "sqlalchemy==2.0.36",
-    # To enable Postgres crash-recovery checkpointing, install:
-    # langgraph-checkpoint-postgres and psycopg[binary] (psycopg3).
-    # Currently disabled — graph falls back to in-memory checkpointer.
     "psycopg2-binary==2.9.10",
     "alembic==1.14.0",
 
@@ -61,14 +42,33 @@ dependencies = [
     "httpx>=0.27.0",
     "structlog==24.4.0",
     "typing-extensions>=4.0.0",
+]
+
+[project.optional-dependencies]
+# The agents and their models: everything `python -m worker` needs beyond the base. Never in the API image [P1].
+worker = [
+    # LangGraph / LangChain
+    "langchain-core>=1.4.0",
+    "langchain-groq>=1.0.0",
+    "langchain-huggingface>=1.0.0",
+    "langgraph>=1.2.0",
+    "langsmith>=0.8.0",
+    "groq>=0.11.0",
+
+    # RAG
+    "faiss-cpu==1.9.0",
+    "rank-bm25==0.2.2",
+    "sentence-transformers==3.3.1",
+    "numpy>=1.24.0",
+
+    # DSPy
+    "dspy==2.5.17",
 
     # MCP (Model Context Protocol stdio tool server).
     # Ceiling <1.13 is required: mcp 1.13+ requires pydantic>=2.11, which
     # conflicts with the pinned pydantic==2.10.4 and fastapi 0.115.5 stack.
     "mcp>=1.12,<1.13",
 ]
-
-[project.optional-dependencies]
 anthropic = [
     "anthropic>=0.40.0",
     "langchain-anthropic>=0.3.0",
@@ -78,6 +78,7 @@ openai = [
     "langchain-openai>=0.3.0",
 ]
 dev = [
+    "neuradesk[worker]",
     "pytest==8.3.4",
     "pytest-asyncio==0.24.0",
     "pytest-httpx==0.35.0",

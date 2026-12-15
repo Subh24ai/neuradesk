@@ -86,3 +86,13 @@ jobs:
       - name: Type-check and build
         working-directory: frontend
         run: npm run build
+
+  # The API image must stay free of ML libraries [P1].
+  api-image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: docker build -f infra/docker/api.Dockerfile -t neuradesk-api .
+      - name: No ML libraries inside
+        run: sh scripts/check_api_image.sh neuradesk-api

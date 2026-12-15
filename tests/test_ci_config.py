@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+import tomllib
 from collections import Counter
 from pathlib import Path
 from typing import Any
@@ -131,9 +132,52 @@ def test_compose_has_the_local_stack() -> None:
     assert "DATABASE_URL" not in services["db-test"].get("environment", {})
 
 
-def test_every_image_is_built_from_the_one_dockerfile() -> None:
-    """There is a single Dockerfile, and everything that names one points at it."""
+def test_one_dockerfile_per_service() -> None:
+    """The API and the worker have their own image, and compose uses exactly those."""
+    images = {"infra/docker/api.Dockerfile", "infra/docker/worker.Dockerfile"}
     tracked = subprocess.run(["git", "ls-files", "*Dockerfile*"], cwd=_REPO_ROOT, capture_output=True, text=True)
-    assert tracked.stdout.split() == ["infra/Dockerfile"]
-    services = _yaml("docker-compose.yml")["services"].values()
-    assert {s["build"]["dockerfile"] for s in services if "build" in s} == {"infra/Dockerfile"}
+    assert set(tracked.stdout.split()) == images
+    services = _yaml("docker-compose.yml")["services"]
+    assert {s["build"]["dockerfile"] for s in services.values() if "build" in s} == images
+    assert services["worker"]["build"]["dockerfile"] == "infra/docker/worker.Dockerfile"
+    assert services["backend"]["build"]["dockerfile"] == "infra/docker/api.Dockerfile"
+
+
+_ML = {"torch", "faiss-cpu", "sentence-transformers", "transformers", "numpy", "rank-bm25", "dspy", "langgraph",
+       "langsmith", "groq", "mcp", "openai", "anthropic", "litellm"}
+
+
+def test_api_dependencies_have_no_ml_libraries() -> None:
+    """The API image installs the base dependencies, so nothing heavy may be among them [P1]."""
+    project = tomllib.loads((_REPO_ROOT / "pyproject.toml").read_text())["project"]
+    base = {re.split(r"[\[<>=]", d)[0] for d in project["dependencies"]}
+    assert not base & _ML and not [d for d in base if d.startswith("langchain")]
+    assert "neuradesk[worker]" in project["optional-dependencies"]["dev"]
+
+
+def test_images_hold_only_their_own_code() -> None:
+    """No agents in the API image, no mock services or test tools in either, and every package a service imports."""
+    copied = {}
+    for name in ("api", "worker"):
+        dockerfile = (_REPO_ROOT / "infra" / "docker" / f"{name}.Dockerfile").read_text()
+        assert "[dev]" not in dockerfile and "COPY . ." not in dockerfile and "COPY --chown=appuser:appgroup . ." not in dockerfile
+        copied[name] = set(re.findall(r"^COPY --chown=\S+ (\w+) \./", dockerfile, re.MULTILINE))
+    from tests.test_layering import _ALLOWED
+
+    assert copied["api"] == {"api", "alembic", "scripts"} | _ALLOWED["api"]
+    assert copied["worker"] == {"worker", "alembic"} | _ALLOWED["worker"]
+
+
+def test_worker_image_bakes_in_the_configured_models() -> None:
+    """The image is offline for models, so the names must match the settings."""
+    from core.config import Settings
+
+    dockerfile = (_REPO_ROOT / "infra" / "docker" / "worker.Dockerfile").read_text()
+    fields = Settings.model_fields
+    assert fields["embed_model"].default in dockerfile and fields["cross_encoder_model"].default in dockerfile
+
+
+def test_ci_checks_the_api_image() -> None:
+    """CI builds the API image and looks inside it."""
+    commands = _commands(_yaml(".github/workflows/ci.yml")["jobs"]["api-image"])
+    assert "infra/docker/api.Dockerfile" in commands and "scripts/check_api_image.sh" in commands
