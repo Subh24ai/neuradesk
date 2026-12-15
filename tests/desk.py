@@ -14,7 +14,6 @@ from sqlalchemy.orm import sessionmaker
 
 import agents.action_node as action_mod
 import api.main as main_mod
-import api.models as models_mod
 from api.models import OrganizationModel, TicketModel, UserModel
 
 REQUESTER = "ada@corp.com"
@@ -68,8 +67,7 @@ class Desk:
 def desk(monkeypatch: pytest.MonkeyPatch, make_engine: Any) -> Iterator[Desk]:
     """An org whose members are Ada (the requester), Bob Smith, Will Grant and Priya Shah."""
     factory = sessionmaker(bind=make_engine(), expire_on_commit=False)
-    monkeypatch.setattr(main_mod, "SessionLocal", factory)
-    monkeypatch.setattr(models_mod, "SessionLocal", factory)
+    monkeypatch.setattr("core.db.session.SessionLocal", factory)
     with factory() as db:
         org = OrganizationModel(name="Corp", slug="corp", invite_code="corp-invite-1")
         db.add(org)

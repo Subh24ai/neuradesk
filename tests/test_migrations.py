@@ -1,7 +1,7 @@
 """Alembic migration chain tests.
 
 The chain must build the full schema on an empty database, tear it down again,
-and rebuild it, and the result must equal the ORM models in ``api/models.py``.
+and rebuild it, and the result must equal the ORM models in ``core/db/models.py``.
 ``scripts/migrate_db.py`` must build empty databases through the migrations and
 stamp (not re-create) databases that the app's ``create_all`` already built.
 

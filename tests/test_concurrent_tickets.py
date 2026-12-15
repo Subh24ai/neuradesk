@@ -22,7 +22,6 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import QueuePool
 
 import api.main as main_mod
-import api.models as models_mod
 from api.auth import create_access_token
 from api.models import OrganizationModel, TicketModel, UserModel, get_db
 
@@ -60,8 +59,7 @@ def server(monkeypatch: pytest.MonkeyPatch, make_engine: Any) -> Iterator[tuple[
     """The running app: base URL, a member's auth header, the fake LLM and a session factory."""
     engine = make_engine(poolclass=QueuePool, pool_size=_POOL_SIZE, max_overflow=0, pool_timeout=3)
     factory = sessionmaker(bind=engine, autoflush=False)
-    monkeypatch.setattr(main_mod, "SessionLocal", factory)
-    monkeypatch.setattr(models_mod, "SessionLocal", factory)
+    monkeypatch.setattr("core.db.session.SessionLocal", factory)
     with factory() as db:
         org = OrganizationModel(name="Burst", slug="burst", invite_code="burst-invite-1")
         db.add(org)

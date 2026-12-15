@@ -33,7 +33,7 @@ def test_production_without_smtp_refuses_to_send_otp(monkeypatch) -> None:
 
 def test_production_never_logs_email_bodies(monkeypatch) -> None:
     """A verification or reset code must never reach the logs in production."""
-    from api import email
+    from notifications import email
 
     monkeypatch.setenv("APP_ENV", "production")
     for k in ("SMTP_HOST", "SMTP_USER", "SMTP_PASS"):

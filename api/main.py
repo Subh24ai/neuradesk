@@ -38,14 +38,12 @@ from agents.state import TicketState
 from api.a2a import router as a2a_router
 from api.admin import _publish_sse, admin_router
 from api.auth import _decode_token, auth_router, get_current_user
-from api.email import send_ticket_notification
 from api.models import (
     CommentListResponse,
     CommentResponse,
     OrganizationModel,
     OrgConfigModel,
     OrgKnowledgeDocModel,
-    SessionLocal,
     TicketCommentModel,
     TicketCreateRequest,
     TicketListResponse,
@@ -58,10 +56,12 @@ from api.models import (
 )
 from api.org import org_router
 from core.config import get_settings
+from core.db.session import new_session
 from core.db_schema import assert_schema_at_head
 from core.dspy_config import configure_dspy
 from core.env import is_development
 from core.ratelimit import make_limiter
+from notifications.email import send_ticket_notification
 from storage.gcs import upload_image_b64
 from tracing.langsmith import get_trace_url
 
@@ -129,7 +129,7 @@ def _recover_stale_tickets() -> None:
     now = datetime.now(UTC)
     run_cutoff = now - timedelta(seconds=_GRAPH_EXECUTION_TIMEOUT)
     queue_cutoff = now - timedelta(seconds=_cfg.pending_ticket_max_age_seconds)
-    db = SessionLocal()
+    db = new_session()
     try:
         stale = (
             db.query(TicketModel)
@@ -200,7 +200,7 @@ def _worker_slots(pool: Pool) -> int:
 
 def _queued_ticket_ids(limit: int) -> list[str]:
     """The oldest queued tickets."""
-    with SessionLocal() as db:
+    with new_session() as db:
         rows = (
             db.query(TicketModel.id).filter(TicketModel.status == "pending")
             .order_by(TicketModel.created_at.asc()).limit(limit).all()
@@ -378,7 +378,7 @@ def health_deep() -> dict:
 
     # Database check
     try:
-        db = SessionLocal()
+        db = new_session()
         db.execute(sa_text("SELECT 1"))
         db.close()
         checks["db"] = "ok"
@@ -812,7 +812,7 @@ def _claim_ticket(ticket_id: str) -> bool:
     Returns True only for the single caller that won the claim, so two server
     processes never run the same ticket.
     """
-    db = SessionLocal()
+    db = new_session()
     try:
         updated = (
             db.query(TicketModel)
@@ -840,7 +840,7 @@ def _load_run(ticket_id: str) -> tuple[TicketState, str] | None:
     A ticket with a stored action that someone has since confirmed or approved resumes
     from its saved triage, so the LLM never re-classifies it.
     """
-    with SessionLocal() as db:
+    with new_session() as db:
         ticket = db.get(TicketModel, ticket_id)
         if ticket is None:
             return None
@@ -878,7 +878,7 @@ def _save_run(ticket_id: str, final_state: dict[str, Any], trace_url: str | None
     """
     final_status = final_state.get("status")
     failed = final_status not in _GRAPH_END_STATUSES
-    with SessionLocal() as db:
+    with new_session() as db:
         ticket = db.get(TicketModel, ticket_id, with_for_update=True)
         if ticket is None:
             return {"status": "failed"}
@@ -934,7 +934,7 @@ def _outcome(ticket: TicketModel) -> dict[str, Any]:
 
 def _requeue(ticket_id: str) -> None:
     """Put a ticket back in the queue when the server stops in the middle of its run."""
-    with SessionLocal() as db:
+    with new_session() as db:
         db.query(TicketModel).filter(
             TicketModel.id == ticket_id, TicketModel.status == "processing"
         ).update({"status": "pending", "updated_at": datetime.now(UTC)}, synchronize_session=False)
@@ -998,7 +998,7 @@ async def _process_ticket(ticket_id: str) -> dict[str, Any]:
 
 def _read_outcome(ticket_id: str) -> dict[str, Any] | None:
     """A ticket's current outcome, or None if it doesn't exist."""
-    with SessionLocal() as db:
+    with new_session() as db:
         ticket = db.get(TicketModel, ticket_id)
         return _outcome(ticket) if ticket else None
 
@@ -1115,7 +1115,7 @@ async def websocket_ticket(
 
 def _ws_refusal(ticket_id: str, token: str) -> tuple[str, str] | None:
     """Check the token and the ticket's owner. Returns (message, code) to refuse, or None."""
-    with SessionLocal() as db:
+    with new_session() as db:
         try:
             claims = _decode_token(token)
             jti = claims.get("jti")

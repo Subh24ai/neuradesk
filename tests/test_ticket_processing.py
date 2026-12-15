@@ -13,7 +13,6 @@ import pytest
 from sqlalchemy.orm import sessionmaker
 
 import api.main as main_mod
-import api.models as models_mod
 from api.main import _claim_ticket, _process_ticket
 from api.models import OrganizationModel, TicketModel, UserModel
 
@@ -22,8 +21,7 @@ from api.models import OrganizationModel, TicketModel, UserModel
 def processing_db(monkeypatch, make_engine):
     """Point the module-level SessionLocal(s) at an isolated DB and seed a ticket."""
     TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=make_engine())
-    monkeypatch.setattr(main_mod, "SessionLocal", TestingSessionLocal)
-    monkeypatch.setattr(models_mod, "SessionLocal", TestingSessionLocal)
+    monkeypatch.setattr("core.db.session.SessionLocal", TestingSessionLocal)
 
     db = TestingSessionLocal()
     org = OrganizationModel(name="Proc Org", slug="proc-org", invite_code="proc-invite-123")

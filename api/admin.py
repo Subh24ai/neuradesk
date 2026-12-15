@@ -22,6 +22,7 @@ from api.auth import (
     get_current_user,
 )
 from api.models import (
+    AdminEventModel,
     CommentCreate,
     CommentListResponse,
     CommentResponse,
@@ -41,6 +42,7 @@ from api.models import (
     UserModel,
     get_db,
 )
+from core.db.session import new_session
 
 log = structlog.get_logger(__name__)
 
@@ -62,9 +64,7 @@ def _publish_sse(org_id: str, event_data: dict) -> None:
     Opens a short-lived session and never raises — ticket processing must not
     fail because the dashboard feed is unavailable.
     """
-    from api.models import AdminEventModel, SessionLocal
-
-    db = SessionLocal()
+    db = new_session()
     try:
         db.add(AdminEventModel(org_id=org_id, payload=json.dumps(event_data)))
         # Opportunistic prune of old, already-delivered events.
@@ -685,12 +685,10 @@ async def _sse_event_stream(org_id: str, start_after_id: int) -> AsyncGenerator[
     events it already saw. Emits a keepalive ping during idle periods. Works
     across any number of web workers because the source of truth is the DB.
     """
-    from api.models import AdminEventModel, SessionLocal
-
     last_id = start_after_id
     idle = 0.0
     while True:
-        db = SessionLocal()
+        db = new_session()
         try:
             rows = (
                 db.query(AdminEventModel)
@@ -766,7 +764,6 @@ async def admin_stream(
     org_id: str = user.org_id
 
     # Only stream events created from now on — skip the backlog already persisted.
-    from api.models import AdminEventModel
     start_after_id: int = (
         db.query(func.max(AdminEventModel.id))
         .filter(AdminEventModel.org_id == org_id)

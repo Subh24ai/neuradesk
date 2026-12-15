@@ -21,14 +21,11 @@ def processing_db_factory(monkeypatch, make_engine):
     """Isolated DB with one pending ticket for _process_ticket tests."""
     from sqlalchemy.orm import sessionmaker
 
-    import api.main as main_mod
-    import api.models as models_mod
     from api.models import OrganizationModel, TicketModel, UserModel
 
     def make(text: str):
         S = sessionmaker(autocommit=False, autoflush=False, bind=make_engine())
-        monkeypatch.setattr(main_mod, "SessionLocal", S)
-        monkeypatch.setattr(models_mod, "SessionLocal", S)
+        monkeypatch.setattr("core.db.session.SessionLocal", S)
         db = S()
         org = OrganizationModel(name="O", slug="o", invite_code="inv-o-1")
         db.add(org)

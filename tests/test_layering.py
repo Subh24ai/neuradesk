@@ -24,20 +24,15 @@ _ALLOWED: dict[str, set[str]] = {
     "mcp_server": {"core"},
     "storage": {"core"},
     "tracing": {"core"},
-    "scripts": {"api", "core"},  # command-line entry points
+    "scripts": {"core"},  # command-line entry points
     "core": set(),
 }
 
 _KNOWN_INVERSIONS: set[tuple[str, str]] = {
-    ("agents/escalation_node.py", "api"),
-    ("agents/executions.py", "api"),
-    ("agents/targets.py", "api"),
     ("api/a2a.py", "agents"),
     ("api/main.py", "agents"),
-    ("mcp_server.py", "api"),
     ("mcp_server.py", "dspy_modules"),
     ("mcp_server.py", "rag"),
-    ("notifications/slack.py", "api"),
     ("rag/retriever.py", "agents"),
 }
 

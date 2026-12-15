@@ -47,9 +47,8 @@ def test_websocket_rejects_signed_out_token(test_client, db_engine, monkeypatch)
     """A logged-out token cannot open (or run) a ticket over the WebSocket."""
     from sqlalchemy.orm import sessionmaker
 
-    import api.main as main_mod
 
-    monkeypatch.setattr(main_mod, "SessionLocal", sessionmaker(bind=db_engine))  # WS uses the module session
+    monkeypatch.setattr("core.db.session.SessionLocal", sessionmaker(bind=db_engine))  # WS uses the module session
     tok = _signup(test_client, "ws@corp.dev")
     tid = test_client.post("/tickets", json={"text": "hello"}, headers=_h(tok)).json()["ticket_id"]
     test_client.post("/auth/logout", headers=_h(tok))
@@ -60,10 +59,10 @@ def test_websocket_rejects_signed_out_token(test_client, db_engine, monkeypatch)
 
 def test_notification_email_escapes_html() -> None:
     """Ticket/AI text is escaped in email HTML so it can't inject links or scripts."""
-    from api.email import send_escalation_alert, send_ticket_notification
+    from notifications.email import send_escalation_alert, send_ticket_notification
 
     evil = "<script>alert(1)</script><a href='http://evil'>click</a>"
-    with patch("api.email._send") as s:
+    with patch("notifications.email.send") as s:
         send_ticket_notification("u@x.dev", "t1", "resolved", evil, None)
         send_ticket_notification("u@x.dev", "t1", "escalated", None, evil)
         send_escalation_alert("t1", evil, "tier-1-support", "HIGH", evil, "support@x.dev")
@@ -152,12 +151,11 @@ def test_resend_otp_does_not_reveal_which_emails_exist(test_client) -> None:
 
 def test_deep_health_does_not_leak_error_details(test_client, monkeypatch) -> None:
     """A failing dependency reports 'error', never the exception text (hosts, paths, SQL)."""
-    import api.main as main_mod
 
     def boom() -> None:
         raise RuntimeError("could not connect to db-host-10.0.0.5:5432 user=prod_admin")
 
-    monkeypatch.setattr(main_mod, "SessionLocal", boom)
+    monkeypatch.setattr("core.db.session.SessionLocal", boom)
     r = test_client.get("/health/deep")
     assert r.status_code == 503
     assert "db-host" not in r.text and "prod_admin" not in r.text

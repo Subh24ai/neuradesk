@@ -19,7 +19,8 @@ from mcp.server.fastmcp import FastMCP
 # api.models runs load_dotenv() at import, so DATABASE_URL is loaded before the
 # engine is created. Importing it first also means env is set before triage's
 # module-level DSPy configuration runs.
-from api.models import OrgKnowledgeDocModel, SessionLocal, TicketModel
+from core.db.models import OrgKnowledgeDocModel, TicketModel
+from core.db.session import SessionLocal
 from dspy_modules.triage import VALID_CATEGORIES
 from rag.retriever import get_retriever
 

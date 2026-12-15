@@ -7,7 +7,6 @@ import json
 import pytest
 from sqlalchemy.orm import sessionmaker
 
-import api.models as models
 from api.admin import _publish_sse, _sse_event_stream
 from api.models import AdminEventModel
 
@@ -16,8 +15,8 @@ from api.models import AdminEventModel
 def sse_session(monkeypatch, make_engine):
     """Point the module-level SessionLocal at an isolated DB with admin_events."""
     TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=make_engine())
-    # _publish_sse / _sse_event_stream import SessionLocal from api.models at call time.
-    monkeypatch.setattr(models, "SessionLocal", TestingSessionLocal)
+    # _publish_sse / _sse_event_stream open sessions through core.db.session.
+    monkeypatch.setattr("core.db.session.SessionLocal", TestingSessionLocal)
     return TestingSessionLocal
 
 

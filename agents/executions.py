@@ -12,6 +12,8 @@ from typing import Any
 
 import structlog
 
+from core.db.models import ActionExecutionModel
+from core.db.session import new_session
 from core.redaction import redact
 
 log = structlog.get_logger(__name__)
@@ -30,12 +32,10 @@ def begin(key: str, ticket_id: str, endpoint: str) -> dict[str, Any] | None:
     again), otherwise None. Raises if it can't be recorded: an unrecorded action could
     be repeated later, so it must not run.
     """
-    from api import models  # here, not at the top: api.main imports the agents
-
-    with models.SessionLocal() as db:
-        row = db.query(models.ActionExecutionModel).filter_by(idempotency_key=key).one_or_none()
+    with new_session() as db:
+        row = db.query(ActionExecutionModel).filter_by(idempotency_key=key).one_or_none()
         if row is None:
-            db.add(models.ActionExecutionModel(idempotency_key=key, ticket_id=ticket_id, endpoint=endpoint))
+            db.add(ActionExecutionModel(idempotency_key=key, ticket_id=ticket_id, endpoint=endpoint))
         elif row.status == "succeeded":
             return dict(row.response or {"success": True})
         else:
@@ -50,11 +50,9 @@ def finish(key: str, response: dict[str, Any] | None) -> None:
     Never raises: the action itself is over. If a success can't be stored, a re-run
     still sends the same key, and the enterprise API replays its answer.
     """
-    from api import models
-
     try:
-        with models.SessionLocal() as db:
-            row = db.query(models.ActionExecutionModel).filter_by(idempotency_key=key).one()
+        with new_session() as db:
+            row = db.query(ActionExecutionModel).filter_by(idempotency_key=key).one()
             row.status = "succeeded" if response is not None else "failed"
             row.response = redact(response) if response is not None else None
             db.commit()

@@ -705,7 +705,7 @@ class TestConfirmCancel:
 
         ticket_id, token = self._create_awaiting_ticket(test_client, db_engine, "confirm@action.ai", "Confirm Org")
         self._as_triaged_delete(db_engine, ticket_id)
-        monkeypatch.setattr(main_mod, "SessionLocal", sessionmaker(bind=db_engine))
+        monkeypatch.setattr("core.db.session.SessionLocal", sessionmaker(bind=db_engine))
         llm = MagicMock()
         llm.invoke.return_value = MagicMock(content="Your account deletion is complete, {username}.")
         retr = MagicMock()

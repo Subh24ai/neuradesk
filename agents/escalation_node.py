@@ -3,7 +3,7 @@
 import structlog
 
 from agents.state import TicketState
-from api.email import send_escalation_alert, send_ticket_notification
+from notifications.email import send_escalation_alert, send_ticket_notification
 from notifications.slack import org_webhook_url, send_slack_escalation
 from tracing.langsmith import traceable
 

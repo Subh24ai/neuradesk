@@ -15,7 +15,7 @@ if config.config_file_name is not None:
     fileConfig(config.config_file_name, disable_existing_loggers=False)
 
 # Wire in the app's ORM models for autogenerate support
-from api.models import Base  # noqa: E402
+from core.db.models import Base  # noqa: E402
 from core.db_url import mask_db_url, require_database_url  # noqa: E402
 
 target_metadata = Base.metadata
