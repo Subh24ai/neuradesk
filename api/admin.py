@@ -6,7 +6,7 @@ import json
 import secrets
 from collections.abc import AsyncGenerator
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, Literal
 
 import structlog
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
@@ -44,6 +44,8 @@ from api.models import (
     get_db,
 )
 from core.db.session import new_session
+from events import outbox
+from events.schemas import RUNS_STREAM, RunCommand
 
 log = structlog.get_logger(__name__)
 
@@ -237,11 +239,19 @@ def resolve_ticket(
     ticket.updated_at = datetime.now(UTC)
     record(db, current_user, "ticket.status_changed", object_type="ticket", object_id=ticket_id, ticket_id=ticket_id,
            data={"before": before, "after": req.status, "note_added": bool(req.admin_note)})
+    if req.status == "pending":
+        _queue_run(db, ticket, "analyst_resume")
     db.commit()
+    outbox.publish_soon(db)
     db.refresh(ticket)
 
     log.info("admin.ticket_resolved", ticket_id=ticket_id, status=req.status, admin=current_user.id)
     return _orm_to_response(ticket, db)
+
+
+def _queue_run(db: Session, ticket: TicketModel, reason: Literal["approved", "analyst_resume"]) -> None:
+    """Queue the ticket in the open transaction."""
+    outbox.add(db, RUNS_STREAM, RunCommand(command="resume", ticket_id=ticket.id, org_id=ticket.org_id, reason=reason))
 
 
 # ── Access approval ───────────────────────────────────────────────────────────
@@ -274,7 +284,10 @@ def _decide_access(ticket_id: str, admin: UserModel, db: Session, values: dict[s
         record(db, admin, "approval.approved" if approving else "approval.declined", object_type="ticket",
                object_id=ticket_id, ticket_id=ticket_id,
                data={"kind": "approval", "before": "awaiting_approval", "after": values["status"]})
+        if approving:
+            _queue_run(db, ticket, "approved")
     db.commit()
+    outbox.publish_soon(db)
     if not changed:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,

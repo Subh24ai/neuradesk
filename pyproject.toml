@@ -39,6 +39,9 @@ dependencies = [
     "psycopg2-binary==2.9.10",
     "alembic==1.14.0",
 
+    # Queue (Streams), live timeline, shared rate limits. limits (slowapi) needs <8.
+    "redis>=7.4,<8",
+
     # Auth
     "PyJWT==2.9.0",
     "bcrypt==4.2.0",
@@ -86,7 +89,7 @@ dev = [
 ]
 
 [tool.hatch.build.targets.wheel]
-packages = ["agents", "api", "audit", "core", "notifications", "services", "rag", "dspy_modules", "tracing"]
+packages = ["agents", "api", "audit", "core", "events", "notifications", "services", "rag", "dspy_modules", "tracing"]
 
 [tool.ruff]
 target-version = "py311"

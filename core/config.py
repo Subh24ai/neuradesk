@@ -102,6 +102,12 @@ class Settings(BaseSettings):
     # ── Auth ──────────────────────────────────────────────────────────────
     token_expire_minutes: int = 480
 
+    # ── Redis (queue, live timeline, shared rate limits) ──────────────────
+    # May hold a password: never log it or return it from an endpoint.
+    redis_url: str = "redis://localhost:6379/0"
+    # Put in front of every key, for a Redis shared by several environments.
+    redis_key_prefix: str = ""
+
     # ── Admin SSE ─────────────────────────────────────────────────────────
     admin_sse_queue_size: int = 64
 

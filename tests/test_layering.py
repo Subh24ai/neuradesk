@@ -16,9 +16,10 @@ _REPO_ROOT: Path = Path(__file__).resolve().parent.parent
 # services and mcp_server.py = mcp_servers. tracing and storage are helpers on the core side.
 _ALLOWED: dict[str, set[str]] = {
     "audit": {"core"},
-    "api": {"audit", "notifications", "rag", "storage", "tracing", "core"},
+    "api": {"audit", "events", "notifications", "rag", "storage", "tracing", "core"},
     "agents": {"audit", "dspy_modules", "notifications", "rag", "tracing", "core"},
     "dspy_modules": {"core"},
+    "events": {"core"},
     "notifications": {"core"},
     "rag": {"core"},
     "services": {"core"},

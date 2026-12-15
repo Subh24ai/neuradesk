@@ -23,7 +23,7 @@ BASELINE: Path = REPO_ROOT / "mypy-baseline.txt"
 
 # Checked one at a time. tests/test_ci_config.py fails if a package is missing here.
 PACKAGES: tuple[str, ...] = (
-    "agents", "api", "audit", "core", "dspy_modules", "mcp_server.py", "notifications",
+    "agents", "api", "audit", "core", "dspy_modules", "events", "mcp_server.py", "notifications",
     "rag", "scripts", "services", "storage", "tracing",
 )
 

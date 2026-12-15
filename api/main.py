@@ -15,9 +15,11 @@ from dotenv import load_dotenv
 from fastapi import (
     Depends,
     FastAPI,
+    Header,
     HTTPException,
     Query,
     Request,
+    Response,
     WebSocket,
     WebSocketDisconnect,
     status,
@@ -29,6 +31,7 @@ from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from sqlalchemy import func, or_
 from sqlalchemy import text as sa_text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import Pool, QueuePool
 
@@ -59,12 +62,16 @@ from api.models import (
 from api.org import org_router
 from api.routers.audit import router as audit_router
 from core.config import get_settings
+from core.db.models import InboundEventModel
 from core.db.session import new_session
 from core.db_schema import assert_schema_at_head
 from core.dspy_config import configure_dspy
 from core.env import is_development
 from core.logging import json_format, use_json_for_standard_logs
 from core.ratelimit import make_limiter
+from events import outbox
+from events.intake import accept_portal_ticket, find_by_key
+from events.schemas import RUNS_STREAM, RunCommand
 from notifications.email import send_ticket_notification
 from storage.gcs import upload_image_b64
 from tracing.langsmith import get_trace_url
@@ -551,39 +558,39 @@ def ticket_summary(
 @limiter.limit("30/minute")
 def create_ticket(
     request: Request,
+    response: Response,
     req: TicketCreateRequest,
+    idempotency_key: str | None = Header(None, min_length=1, max_length=200),
     current_user: UserModel = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> TicketResponse:
-    """Persist a pending ticket and return immediately.
+    """Persist a pending ticket, queue it and return immediately.
 
-    Processing is decoupled from the client: a background worker runs the agent
-    graph whether or not a WebSocket connects. ``/ws/{ticket_id}`` streams the live
-    per-node timeline; the result is always persisted and visible in ticket history.
+    Processing is decoupled from the client: the worker runs the agent graph whether or
+    not a WebSocket connects. ``/ws/{ticket_id}`` streams the live per-node timeline; the
+    result is always persisted and visible in ticket history.
+
+    With an ``Idempotency-Key`` header, repeating the request returns the first ticket
+    (and ``Idempotent-Replay: true``) instead of creating another.
     """
     ticket_id = str(uuid.uuid4())
+    external_id = f"{current_user.id}:{idempotency_key}" if idempotency_key else ticket_id
+    org_id = current_user.org_id
     try:
-        image_url: str | None = None
-        if req.image_b64:
-            image_url = upload_image_b64(ticket_id, req.image_b64)
-
-        ticket = TicketModel(
-            id=ticket_id,
-            user_id=current_user.id,
-            org_id=current_user.org_id,
-            raw_text=req.text,
-            raw_image_b64=req.image_b64,
-            image_url=image_url,
-            channel="image" if req.image_b64 else "text",
-            status="pending",
-        )
-        db.add(ticket)
-        record(db, current_user, "ticket.created", object_type="ticket", object_id=ticket_id, ticket_id=ticket_id,
-               data={"channel": ticket.channel})
-        db.commit()
-        db.refresh(ticket)
-        log.info("tickets.create.pending", ticket_id=ticket.id)
-        return _orm_to_response(ticket)
+        first = find_by_key(db, org_id, "portal", external_id) if idempotency_key else None
+        if first is None:
+            try:
+                return _orm_to_response(_store_ticket(db, current_user, req, ticket_id, external_id))
+            except IntegrityError:
+                # Another request with the same key was stored a moment ago.
+                db.rollback()
+                first = find_by_key(db, org_id, "portal", external_id)
+                if first is None:
+                    raise
+        response.headers["Idempotent-Replay"] = "true"
+        return _orm_to_response(_replayed(db, first, req))
+    except HTTPException:
+        raise
     except Exception as exc:
         db.rollback()
         log.exception("tickets.create.error", ticket_id=ticket_id)
@@ -591,6 +598,42 @@ def create_ticket(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail={"error": "Request could not be processed.", "code": "TICKET_CREATE_FAILED", "ticket_id": ticket_id},
         ) from exc
+
+
+def _store_ticket(
+    db: Session, user: UserModel, req: TicketCreateRequest, ticket_id: str, external_id: str
+) -> TicketModel:
+    """Save a ticket, its intake event, its queue message and its audit event together, then publish."""
+    ticket = TicketModel(
+        id=ticket_id,
+        user_id=user.id,
+        org_id=user.org_id,
+        raw_text=req.text,
+        raw_image_b64=req.image_b64,
+        image_url=upload_image_b64(ticket_id, req.image_b64) if req.image_b64 else None,
+        channel="image" if req.image_b64 else "text",
+        status="pending",
+    )
+    db.add(ticket)
+    accept_portal_ticket(db, ticket, external_id)
+    record(db, user, "ticket.created", object_type="ticket", object_id=ticket_id, ticket_id=ticket_id,
+           data={"channel": ticket.channel})
+    db.commit()
+    outbox.publish_soon(db)
+    log.info("tickets.create.pending", ticket_id=ticket_id)
+    return ticket
+
+
+def _replayed(db: Session, first: InboundEventModel, req: TicketCreateRequest) -> TicketModel:
+    """Return the ticket an earlier request with this key created; 422 if that request asked for something else."""
+    ticket = db.get(TicketModel, first.ticket_id)
+    if ticket is None or (ticket.raw_text, ticket.raw_image_b64) != (req.text, req.image_b64):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={"error": "This Idempotency-Key was already used for a different request.",
+                    "code": "IDEMPOTENCY_KEY_REUSED"},
+        )
+    return ticket
 
 
 @app.get(
@@ -685,7 +728,10 @@ def _queue_confirmed(db: Session, ticket_id: str, owner: UserModel) -> bool:
     if changed:
         record(db, owner, "approval.approved", object_type="ticket", object_id=ticket_id, ticket_id=ticket_id,
                data={"kind": "confirmation", "before": "awaiting_confirmation", "after": "pending"})
+        outbox.add(db, RUNS_STREAM, RunCommand(command="resume", ticket_id=ticket_id, org_id=owner.org_id,
+                                               reason="confirmed"))
     db.commit()
+    outbox.publish_soon(db)
     return changed == 1
 
 
@@ -815,6 +861,8 @@ def _queue_extra_requests(db: Session, ticket: TicketModel, extra: list[str]) ->
             id=child_id, user_id=ticket.user_id, org_id=ticket.org_id,
             raw_text=text[:4000], channel="text", status="pending",
         ))
+        outbox.add(db, RUNS_STREAM, RunCommand(command="start", ticket_id=child_id, org_id=ticket.org_id,
+                                               reason="new_ticket"))
     if not texts:
         return ""
     log.info("ticket.extra_requests_queued", ticket_id=ticket.id, count=len(texts))

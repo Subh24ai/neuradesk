@@ -45,6 +45,7 @@ from api.models import (
     get_db,
 )
 from core.config import get_settings
+from core.db.models import OrgControlsModel
 from core.env import is_development
 from core.ratelimit import client_ip, make_limiter
 
@@ -556,6 +557,7 @@ def register(request: Request, req: RegisterRequest, db: Session = Depends(get_d
             )
             db.add(org)
             db.flush()  # populate org.id before creating user
+            db.add(OrgControlsModel(org_id=org.id))
             role = "admin"
 
         otp = generate_otp()

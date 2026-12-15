@@ -25,6 +25,7 @@ from sqlalchemy import (
     event,
     text,
 )
+from sqlalchemy import false as sa_false
 from sqlalchemy import true as sa_true
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
@@ -113,6 +114,14 @@ class TicketModel(Base):
     """Persisted ticket record — created as 'pending' on POST, updated after the WS graph run."""
 
     __tablename__ = "tickets"
+    __table_args__ = (
+        CheckConstraint("kind IN ('request','question','incident')", name="ck_tickets_kind"),
+        CheckConstraint("source IN ('portal','api','alert','a2a','servicenow','slack','email')", name="ck_tickets_source"),
+        CheckConstraint("requester_type IN ('user','integration')", name="ck_tickets_requester_type"),
+        # One open ticket per alert [C8].
+        Index("ux_tickets_dedup", "org_id", "dedup_key", unique=True,
+              postgresql_where=text("dedup_key IS NOT NULL AND status NOT IN ('resolved','cancelled')")),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     user_id: Mapped[str] = mapped_column(
@@ -124,6 +133,13 @@ class TicketModel(Base):
     raw_text: Mapped[str] = mapped_column(Text, nullable=False)
     raw_image_b64: Mapped[str | None] = mapped_column(Text, nullable=True)
     channel: Mapped[str] = mapped_column(String(20), nullable=False, default="text")
+    kind: Mapped[str] = mapped_column(String(12), nullable=False, default="request", server_default="request")
+    source: Mapped[str] = mapped_column(String(20), nullable=False, default="portal", server_default="portal")
+    requester_type: Mapped[str] = mapped_column(String(12), nullable=False, default="user", server_default="user")
+    inbound_source_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("inbound_sources.id"), nullable=True
+    )
+    dedup_key: Mapped[str | None] = mapped_column(String(255), nullable=True)
     status: Mapped[str] = mapped_column(String(30), nullable=False, default="pending")
     category: Mapped[str | None] = mapped_column(String(50), nullable=True)
     intent: Mapped[str | None] = mapped_column(String(100), nullable=True)
@@ -294,6 +310,83 @@ class AdminEventModel(Base):
         DateTime(timezone=True), nullable=False, index=True,
         default=lambda: datetime.now(UTC),
     )
+
+
+# ── Queue and intake [P2, C8, S11] ────────────────────────────────────────────
+
+
+class OutboxModel(Base):
+    """A queue message, stored with the change that caused it. Written only by events/outbox.py."""
+
+    __tablename__ = "outbox"
+    __table_args__ = (Index("ix_outbox_unpublished", "id", postgresql_where=text("published_at IS NULL")),)
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    stream: Mapped[str] = mapped_column(String(30), nullable=False)
+    payload: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    traceparent: Mapped[str | None] = mapped_column(String(55), nullable=True)
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class ProcessedMessageModel(Base):
+    """A message whose work is done, saved in the same transaction as that work."""
+
+    __tablename__ = "processed_messages"
+
+    consumer: Mapped[str] = mapped_column(String(30), primary_key=True)
+    message_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    processed_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("now()")
+    )
+
+
+class InboundSourceModel(Base):
+    """A monitoring system allowed to send alerts. ``secret_ref`` names the secret; it never holds it."""
+
+    __tablename__ = "inbound_sources"
+    __table_args__ = (CheckConstraint("type IN ('alertmanager','grafana')", name="ck_inbound_sources_type"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    org_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    type: Mapped[str] = mapped_column(String(20), nullable=False)
+    name: Mapped[str] = mapped_column(String(100), nullable=False)
+    secret_ref: Mapped[str] = mapped_column(String(255), nullable=False)
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=sa_true())
+
+
+class InboundEventModel(Base):
+    """One thing that came in. The unique key is the de-duplication guarantee [C8]."""
+
+    __tablename__ = "inbound_events"
+    __table_args__ = (
+        CheckConstraint("outcome IN ('created','attached','duplicate','rejected')", name="ck_inbound_events_outcome"),
+        # People without an organisation share the null org, so nulls must count as equal.
+        Index("ux_inbound_events_key", "org_id", "source_type", "external_id", unique=True,
+              postgresql_nulls_not_distinct=True),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    org_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    source_type: Mapped[str] = mapped_column(String(20), nullable=False)
+    source_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    external_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    signature_ok: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    payload: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    ticket_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    outcome: Mapped[str] = mapped_column(String(20), nullable=False)
+
+
+class OrgControlsModel(Base):
+    """An org's kill switch. Nothing reads it before the policy engine (B5)."""
+
+    __tablename__ = "org_controls"
+
+    org_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    autonomy_paused: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=sa_false())
+    paused_by: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    paused_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    reason: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
 # ── Audit chain [S10]. Written only by audit/chain.py ─────────────────────────
