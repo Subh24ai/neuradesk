@@ -6,7 +6,7 @@ Dec 15, 2026. **Plan of record: option D** (FEATURES.md Decision 10): 12 milesto
 
 - **One milestone per session** (CLAUDE.md). A session never starts the next milestone, even if it finishes early.
 - **Local only (Decision 11):** no milestone deploys anything. Deploy jobs stay disabled until B12 passes.
-- **Branching (Q5):** `fix/phase0-hardening` is merged into `main` first (M0, Subhash runs the merge). Each milestone then has one branch from `main` (`v2/B03-gateway`) and **one pull request**. Several sessions may work on it, with one commit per finished task.
+- **Branching (Q5):** `main` is frozen v1 and is never touched. The v2 base branch is `mainV2`. `fix/phase0-hardening` is merged into `mainV2` first (M0, Subhash runs the merge). Each milestone then has one branch cut from `mainV2` (`v2/B03-gateway`) and **one pull request** back into `mainV2`. Several sessions may work on it, with one commit per finished task.
 - **Entry check:** the previous milestones it depends on are merged, and the questions it lists are answered. If not, the session stops and asks.
 - **Exit check:** done when its exit check passes **and** the definition of done in CLAUDE.md holds: tests, eval gate, docs, and an audit event for every new action path.
 - **Status:** update the Status column here when a milestone starts and finishes. There is no separate PROGRESS.md (RC-29).
@@ -52,9 +52,9 @@ What the plan does about it:
 3. **Re-provisioning as code.** Everything NeuraDesk needs in the PDI lives in `scripts/servicenow_seed.py`: CMDB CIs for the sandbox services, assignment groups and the integration user's roles. The script is idempotent and uses the REST Table API. A reclaimed or new PDI is rebuilt by requesting a new instance and running the script; the target is under one hour. Only the instance URL and credentials change.
 4. **Tests never depend on the PDI.** CI uses recorded fixtures. A real-PDI contract test runs on demand and in B12.
 
-**Okta Integrator org note.** Checked on Dec 15, 2026 against Okta's reference page, [Okta Integrator Free Plan org configurations](https://developer.okta.com/docs/reference/org-defaults/).
-- **Deactivation:** the org doesn't expire, but it is deactivated if **no users sign in for 90 consecutive days**, unless an app has been submitted to the Okta Integration Network (OIN). Some Okta support answers say 180 days; plan for 90.
-- **Deactivated means start again:** support posts describe a warning email about 7 days before, no dependable way to recover the org, and an admin email that can't be reused for a new one. These points are **unverified**.
+**Okta Integrator org note.** Checked on Dec 15, 2026 against Okta's own pages: the [org configurations reference](https://developer.okta.com/docs/reference/org-defaults/), the [Integrator Free Plan agreement](https://developer.okta.com/terms/) (§11.1) and the [pricing FAQ](https://www.okta.com/pricing/).
+- **Deactivation:** the org doesn't expire, but it is deactivated if **no users sign in for 90 consecutive days**, unless an app has been submitted to the Okta Integration Network (OIN). The reference page and the agreement both say 90 days; the pricing FAQ says 180. Plan for 90.
+- **Deactivated means start again:** Okta's pages give no notice period, recovery process or data-retention period. Support posts describe a [warning 7 days before](https://support.okta.com/help/s/question/0D5WR000010y3vd0AA/your-okta-integrator-free-plan-will-be-deactivated-in-7-days) and an [admin email that can't be reused](https://support.okta.com/help/s/question/0D5WR00001bjpe00AA/unable-to-log-into-my-deactivated-okta-integrator-account-however-cannot-sign-up-for-a-new-one-because-okta-says-it-still-exists-with-my-email) for a new org. Those two points are **unverified**.
 - **Unknown:** whether API traffic alone counts as a sign-in. Don't rely on it.
 - **Other limits on that page:** 10 active users, and reduced per-minute API rate limits. Keep the synthetic user pool (B6, B11) within 10; D17 covers `429` answers.
 
@@ -406,9 +406,9 @@ Each entry gives: **Features**, **Files**, **Tests to add**, **Demo**, **Exit ch
   2. Remove the live-demo links from README.md, and mark the demo as offline until v2.0.
   3. Rotate **every** secret: `API_SECRET_KEY`, `ENTERPRISE_API_SECRET`, `A2A_API_KEY`, `ORG_CREATION_SECRET`, the LLM and LangSmith keys, and SMTP.
   4. Replace every real-looking value in `.env.example` with a placeholder such as `change-me`.
-  5. Merge `fix/phase0-hardening` into `main` as the v2 baseline (Q5).
+  5. Merge `fix/phase0-hardening` into `mainV2` as the v2 baseline (Q5). `main` stays frozen.
 - **No deployment.**
-- **Exit check:** the old URLs no longer serve the app; old secret values are rejected by every service that used them; `.env.example` has no real-looking values; `main` contains the Phase 0 commits.
+- **Exit check:** the old URLs no longer serve the app; old secret values are rejected by every service that used them; `.env.example` has no real-looking values; `mainV2` contains the Phase 0 commits.
 
 ### M1: Postgres-only stack and CI baseline
 

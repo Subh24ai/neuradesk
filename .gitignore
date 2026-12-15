@@ -67,7 +67,6 @@ frontend/build/
 *.json.key
 gcp-service-account.json
 *.db
-CLAUDE.md
 interview.md
 
 # Local data backups & runtime artifacts — contain PII, never commit
