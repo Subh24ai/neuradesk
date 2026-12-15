@@ -81,7 +81,7 @@ graph TD
 
 ## Quickstart
 
-**Prerequisites:** Python 3.11, Node.js 20+, a [Groq API key](https://console.groq.com/keys). Docker is optional (only needed for Postgres).
+**Prerequisites:** Python 3.11, Node.js 20+, Docker with Compose, and a [Groq API key](https://console.groq.com/keys) for real triage.
 
 **1. One-time setup**
 ```bash
@@ -100,16 +100,10 @@ cp .env.example .env
 > New to the codebase? See **[DEVELOPMENT.md](DEVELOPMENT.md)** for the full dev
 > workflow, architecture internals, testing, and database migrations.
 
-**2. Choose a database**
-
-- **No Docker (quickest):** use a local SQLite file. Set this in `.env`:
-  ```bash
-  DATABASE_URL=sqlite:///./neuradesk_local.db
-  ```
-- **Postgres in Docker:** keep the default `DATABASE_URL` from `.env.example` and start the database:
-  ```bash
-  docker-compose up -d db        # wait until `docker ps` shows it "(healthy)"
-  ```
+**2. Start Postgres** (keep the `DATABASE_URL` from `.env.example`; no other database is supported)
+```bash
+docker compose up -d --wait db
+```
 
 **3. Run it — three terminals, each from the repo root**
 ```bash
@@ -130,11 +124,11 @@ Both Python services read `ENTERPRISE_API_SECRET` from `.env`, so they always ma
 
 **Try every agent:** upload the four sample policies in [`samples/knowledge_base/`](samples/knowledge_base/) (Admin → Knowledge) and follow the ticket list in its [README](samples/knowledge_base/README.md).
 
-**Backend services in Docker instead** (Postgres + backend + mock APIs, migrations run automatically):
+**Everything in Docker instead** (Postgres, Redis, migrations, backend, mock APIs and frontend):
 ```bash
-docker-compose up --build
+make dev        # creates .env from .env.example if you have none; stop with: make down
 ```
-Then run only Terminal 3 (`cd frontend && npm run dev`) and open http://localhost:3000.
+Then open http://localhost:3000. If a port is taken, set another one, for example `API_PORT=8100 make dev` (see the top of `docker-compose.yml`).
 
 **Troubleshooting:** `http proxy error … ECONNREFUSED` in the frontend terminal means the backend (Terminal 2) isn't running. Check Terminal 2 for errors — usually the database in `DATABASE_URL` isn't reachable.
 
@@ -187,13 +181,11 @@ Then restart Terminals 1–3.
 
 **Database**
 ```bash
-docker-compose up -d db               # start Postgres (if DATABASE_URL points to it)
+docker compose up -d --wait db        # start Postgres
 docker ps                             # should show neuradesk-db-1 "(healthy)"
 python -m scripts.migrate_db          # safe for empty, old or current databases
 alembic current                       # which migration the database is at
 ```
-No Docker? Set `DATABASE_URL=sqlite:///./neuradesk_local.db` in `.env` and skip `docker-compose`.
-
 **Check it's working**
 ```bash
 curl http://localhost:8000/health        # backend is running
@@ -203,10 +195,11 @@ curl http://localhost:8001/docs          # mock enterprise API is running
 
 **Tests and code quality**
 ```bash
-pytest tests/ -v                      # 250 backend tests (offline; no API key needed)
-ruff check .                          # Python lint (same as CI)
-(cd frontend && npx tsc --noEmit)     # TypeScript type check
-(cd frontend && npm run build)        # production frontend build
+make check                            # everything CI runs: lint, types, tests, frontend
+make test                             # backend tests on a throwaway Postgres (no API key needed)
+make lint                             # ruff
+make typecheck                        # mypy per package; fails on any new error
+make frontend                         # TypeScript check and production build
 python tests/eval_rag.py              # RAGAS quality eval (needs GROQ_API_KEY)
 python tests/load_test.py             # load test (start Terminals 1–2 first)
 ```
@@ -215,7 +208,8 @@ python tests/load_test.py             # load test (start Terminals 1–2 first)
 | Symptom | Fix |
 |---|---|
 | Frontend shows `http proxy error … ECONNREFUSED` | Backend (Terminal 2) isn't running — check it for errors |
-| Backend hangs or fails at `migrate_db` | Database unreachable: run `docker ps`; restart Docker Desktop, or switch to SQLite |
+| Backend hangs or fails at `migrate_db` | Database unreachable: run `docker ps`; restart Docker Desktop |
+| `DATABASE_URL must be a Postgres URL` | SQLite is no longer supported: copy `DATABASE_URL` from `.env.example` |
 | `column … does not exist` errors | Run `python -m scripts.migrate_db` |
 | Every ticket escalates as "unknown" | Groq model retired or key invalid — check Terminal 2 logs for `404`/`401` |
 | `Address already in use` | Another process uses the port: `lsof -i :8000` then stop it |
@@ -241,7 +235,8 @@ neuradesk/
 ├── tracing/             # LangSmith @traceable helpers, trace URL utilities
 ├── tests/               # pytest suite — agents, API, RAG, security
 ├── infra/               # Dockerfile, GCP Cloud Run config
-└── docker-compose.yml   # PostgreSQL · backend · enterprise mock API
+├── Makefile             # dev, test, lint, typecheck, check, migrate
+└── docker-compose.yml   # PostgreSQL · Redis · backend · enterprise mock API
 ```
 
 ## API Reference
@@ -317,7 +312,7 @@ virtualenv Python and repo paths:
       "command": "/ABS/PATH/neuradesk/.venv/bin/python",
       "args": ["/ABS/PATH/neuradesk/mcp_server.py"],
       "env": {
-        "DATABASE_URL": "sqlite:////ABS/PATH/neuradesk/neuradesk.db"
+        "DATABASE_URL": "postgresql://neuradesk:neuradesk@localhost:5432/neuradesk"
       }
     }
   }
@@ -388,12 +383,12 @@ Figures above were measured with Groq `llama-3.3-70b-versatile` / `llama-3.1-8b-
 | ✅ Confirming a destructive action crashed (`No synchronous function provided to "action_node"`) | Confirm runs the async graph through the shared processing path; atomic claim prevents double execution |
 | ✅ IAM endpoints (revoke/lock/delete) returned 500 whenever the secret came from `.env` | Enterprise secret is read per request, not at import time |
 | ✅ Policy questions escalated even when the org's handbook answered them | KB-grounded answers resolve `unknown` tickets without any API call; KB gaps no longer block well-understood actions |
-| ✅ Test suite wrote to the developer's real database and called the live LLM | Tests use a throwaway SQLite DB and no LLM keys — hermetic and quota-free |
+| ✅ Test suite wrote to the developer's real database and called the live LLM | Tests use throwaway Postgres databases and no LLM keys — hermetic and quota-free |
 | ✅ Misc | Constant-time secret compares, `/health/deep` LLM check wired to the UI status badge, retrieval query cleanups |
 
 ### Remaining
 
-- Mock enterprise APIs — `services/enterprise_api.py` stubs only; no real ITSM/HR integration
+- Mock enterprise APIs — `services/enterprise_api.py` stubs only; no real ITSM/HR integration. Used only with `APP_ENV=development`; anywhere else these requests go to a person
 - Groq single point of failure — no fallback LLM configured
 - Audit log: RotatingFileHandler, 10 MB max, 5 backups (~60 MB cap)
 - RAG answer relevancy 0.44 — corpus too small; improves with more KB documents

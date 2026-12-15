@@ -607,10 +607,10 @@ flowchart LR
 | `notifications/slack.py` | **Refactor** | `mcp_servers/notify/` [T10] |
 | `tracing/langsmith.py` | **Refactor** | `core/telemetry.py`: OTel plus redacted LangSmith [O1, O9] |
 | `storage/gcs.py` | **Keep** | Attachments and KB originals [C10, K3] |
-| `scripts/migrate_db.py`, `migrate_multi_tenant.py`, `migrate_otp_columns.py` | **Replace** | Alembic via the migration job only (Phase 0 #8). The legacy scripts are deleted in M1 |
-| `Dockerfile` (root) | **Replace** | One Dockerfile per service in `infra/docker/`, without dev dependencies (audit finding 9) |
+| `scripts/migrate_db.py` | **Keep** | Runs the Alembic chain under a lock; used by docker-compose and the image entrypoint. `migrate_multi_tenant.py` and `migrate_otp_columns.py` were deleted in B1 |
+| `Dockerfile` (root) | **Deleted in B1** | It was a copy of `infra/Dockerfile`. Later: one Dockerfile per service in `infra/docker/`, without dev dependencies (audit finding 9) |
 | `infra/Dockerfile`, `infra/docker-entrypoint.sh` | **Refactor** | The migration step becomes its own job [P8] |
-| `docker-compose.yml` | **Refactor** | Adds pgvector Postgres, Redis, worker, MCP servers and mocks [P7] |
+| `docker-compose.yml` | **Refactor** | B1 added Redis and a throwaway test Postgres. Still to come: worker, MCP servers and mocks; pgvector in v2.1 [P7] |
 | `alembic/` | **Keep** | Expand/contract migrations (DATA_MODEL §5) |
 | `.github/workflows/ci.yml` | **Refactor** | Full P8 pipeline |
 | `frontend/src/components/TicketForm.tsx` | **Refactor** | U1 chat thread [C1] |

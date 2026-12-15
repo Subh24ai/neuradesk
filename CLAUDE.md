@@ -112,12 +112,11 @@ Until a milestone moves a module, its v1 location (rag/, services/,
 tracing/, notifications/, dspy_modules/) stays valid.
 
 ## Key commands
-- Local stack: make dev (docker-compose: Postgres+pgvector, Redis, api, worker, mocks)
+- Local stack: make dev (docker-compose: Postgres, Redis, api, mocks, frontend; worker from B2)
 - Tests: make test   (pytest tests/ -v against Postgres)
 - All checks: make check
-- Evals: make eval (spends LLM quota: ask first) / make eval-offline
-- Migrations: make migrate (alembic upgrade head)
-- Until M1 lands: uvicorn api.main:app --reload; pytest tests/ -v; ruff check .
+- Evals (from B3): make eval (spends LLM quota: ask first) / make eval-offline
+- Migrations: make migrate (scripts.migrate_db, which runs alembic upgrade head)
 
 ## Never do (Claude Code)
 - Push, deploy, run terraform apply, or kubectl/helm against staging or production.
