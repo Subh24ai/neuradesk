@@ -192,16 +192,16 @@ Allowed types: PNG, JPEG and PDF. Images are re-encoded (metadata stripped) befo
 | Column | Type | Notes |
 |---|---|---|
 | `id` | `varchar(36) pk` | |
-| `org_id` | `varchar(36) not null` | |
+| `org_id` | `varchar(36) null` | Null for a portal user without an organisation |
 | `source_type`, `source_id` | `varchar(20) not null`, `varchar(36) null` | |
-| `external_id` | `varchar(255) not null` | Alert: group key + fingerprint + `startsAt`. API: `Idempotency-Key`. Portal: ticket id |
+| `external_id` | `varchar(255) not null` | Alert: group key + fingerprint + `startsAt`. API and portal: `<user id>:<Idempotency-Key>`, or the ticket id when no key was sent |
 | `received_at` | `timestamptz not null` | |
 | `signature_ok` | `boolean not null` | Unsigned or failed events are rejected and never stored |
 | `payload` | `jsonb not null` | Redacted normalised event (API §6.1) |
 | `ticket_id` | `varchar(36) null` | |
 | `outcome` | `varchar(20) not null` | `CHECK in ('created','attached','duplicate','rejected')` |
 
-Unique `(org_id, source_type, external_id)`, the de-duplication guarantee [C8].
+Unique `(org_id, source_type, external_id)` with `NULLS NOT DISTINCT`, the de-duplication guarantee [C8].
 
 **`sla_policies` (new)** [C12]: `org_id`, `priority` (`CHECK in P1..P4`), `ack_minutes int not null`, `resolve_minutes int not null`; PK `(org_id, priority)`. Defaults are seeded per org.
 
@@ -566,9 +566,9 @@ Unique `(org_id, question_hash)`.
 
 ### 3.10 Queue, demo and leases [P2, D1, D3]
 
-**`outbox` (new)**: `id bigint identity pk`, `stream varchar(30) not null`, `payload jsonb not null`, `traceparent varchar(55) null`, `published_at timestamptz null`. Index `(id) where published_at is null`. Published rows are deleted after 7 days.
+**`outbox` (new)**: `id bigint identity pk`, `stream varchar(30) not null`, `payload jsonb not null`, `traceparent varchar(55) null`, `published_at timestamptz null`. Indexes: `(id) where published_at is null`, and `(payload ->> 'ticket_id')`, which the reconciler uses to find a ticket's messages. Published rows are deleted after 7 days.
 
-**`processed_messages` (new)**: `consumer varchar(30)`, `message_id varchar(64)`, `processed_at timestamptz`; PK both. Rows are deleted after 7 days.
+**`processed_messages` (new)**: `consumer varchar(30)`, `message_id varchar(64)`, `processed_at timestamptz`; PK both. Rows are deleted after 7 days. `consumer` is `worker`; `message_id` is the message's `idempotency_key`, which a dead-letter retry keeps.
 
 **`sandbox_leases` (new)** [D1, D3, Q12]
 
@@ -602,7 +602,7 @@ PK `(resource_type, resource_key)`. Leasing is `UPDATE … WHERE org_id IS NULL 
 | `occurred_at` | `timestamptz not null` | Set by the app; part of the hash |
 | `actor_type` | `varchar(12) not null` | `CHECK in ('user','agent','integration','system')` |
 | `actor_id` | `varchar(100) not null` | User ID, `agent:<name>`, API key ID, or `system:<job>`. **Never an email or name** (RC-25, S14) |
-| `action` | `varchar(60) not null` | Dotted: `ticket.created`, `plan.proposed`, `policy.decided`, `approval.approved`, `tool.call.succeeded`, `rollback.ran`, `killswitch.on`, `role.granted`, `connector.updated`, `policy.version_created`, `kb.document.quarantined`, `chain.opened`, `org_chain.closed`, and **`data.read_sensitive`** (Q13); full list in §4.1a |
+| `action` | `varchar(60) not null` | Dotted: `ticket.created`, `plan.proposed`, `policy.decided`, `approval.approved`, `tool.call.succeeded`, `rollback.ran`, `killswitch.on`, `role.granted`, `connector.updated`, `policy.version_created`, `kb.document.quarantined`, `chain.opened`, `org_chain.closed`, and **`data.read_sensitive`** (Q13). `audit/actions.py` is the full list for what is built, and `audit.append` refuses any other action |
 | `object_type`, `object_id` | `varchar(30)`, `varchar(100)` | |
 | `ticket_id`, `run_id`, `plan_id`, `approval_id`, `policy_decision_id` | `varchar(36) null` | |
 | `reason` | `text null` | Why: policy reason, approver comment |
@@ -621,6 +621,7 @@ Every one of these writes an event in the same transaction as the change, or, fo
 - **State changes:** tickets, runs, plans, roles, connectors, policy versions, catalogue entries, kill switch, budgets.
 - **Policy decisions:** every one, including `auto`, so "why did this run?" has an answer. Action `policy.decided`.
 - **Approvals and confirmations:** requested, approved, declined, expired, superseded.
+- **Queue:** a dead letter queued again by an admin, `queue.message_retried`.
 - **Denials:** `executor.refused` (scope, schema, hash, kill switch, budget, missing grant), `policy.denied`, `auth.forbidden` on approval endpoints (separation-of-duties attempts).
 - **Tool calls:** every act, validate, rollback and preview call.
 - **Sensitive reads** (`data.read_sensitive`, `object_type` says what was read; the data itself is never copied into the event):
@@ -630,6 +631,10 @@ Every one of these writes an event in the same transaction as the change, or, fo
   - Ticket attachments and OCR text (v2.1).
   - An admin viewing another member's sessions.
   - Downloading a knowledge document original (v2.1).
+
+**Built in B2:** every state-changing v1 route, v1 approvals and confirmations, `executor.refused` (v1's T13 refusals), `tool.call.started|succeeded|failed`, DLQ retries and audit log reads. `policy.decided` and `policy.denied` come with the policy engine (B5).
+
+**Fail closed:** if the event can't be written, the change isn't made and the action isn't sent. `tool.call.started` is committed before the external call. If the call succeeded but its result can't be recorded, the ticket goes to a person and is never shown as resolved.
 
 ### 4.2 Hash rule
 
@@ -651,8 +656,16 @@ genesis    : seq = 1, action = 'chain.opened', prev_hash = 32 zero bytes
 
 ### 4.4 Protection
 
-- Trigger `audit_events_immutable` `BEFORE UPDATE OR DELETE`: raises, unless `current_user = 'neuradesk_maint'` and `current_setting('neuradesk.audit_maintenance', true) = 'on'`.
-- Grants: the app role gets `SELECT, INSERT` on `audit_events`, and `SELECT, INSERT, UPDATE` on `audit_chain_heads`. The maintenance role is used only by the demo clean-up job and the contract migration.
+- Trigger `audit_events_immutable` `BEFORE UPDATE OR DELETE`, plus a `BEFORE TRUNCATE` trigger: raise, unless `current_user = 'neuradesk_maint'` and `current_setting('neuradesk.audit_maintenance', true) = 'on'`.
+- Grants, tested by connecting as each role:
+
+  | Role | `audit_events` | `audit_chain_heads` |
+  |---|---|---|
+  | `neuradesk_app` | `SELECT, INSERT` | `SELECT, INSERT, UPDATE` |
+  | `neuradesk_maint` | `SELECT, INSERT, DELETE` | `SELECT, INSERT, UPDATE, DELETE` |
+
+  The maintenance role is used only by the demo clean-up job and the contract migration; its rights on an org's other tables come with that job (B11). The app still logs in as the database owner until B10, so until then the triggers protect the log, not the grants. A downgrade keeps both roles, because they belong to the server.
+
 - **Verify** (`python -m audit verify [--org]`, `GET /v2/audit/verify`, hourly job): recompute every row in `seq` order. Report the first broken `seq`, compare the last hash with the head, and set the metric `audit_chain_verify_ok` [O5].
 - **Anchor (recommended):** the daily job writes all chain heads to a GCS object with a retention lock. Then a rewrite of a whole chain, including its head, is still detectable. It costs about one day; it's in M24, and can be cut.
 
@@ -684,8 +697,8 @@ The current head is `q7k8l9m0n1o2` (`add_action_executions`). Rules:
 | # | Revision | Milestone | Creates or changes | Backfill |
 |---|---|---|---|---|
 | 1 | `v2_01_roles_keys` | M2 | `user_roles`, `api_keys` | Every `users` row with an org: `member` → `requester`; `admin` → `requester`, `approver`, `admin` (RC-22) |
-| 2 | `v2_02_audit` | M3 | `audit_chain_heads`, `audit_events`, trigger, grants, `neuradesk_maint` role | One `chain.opened` per org and one platform chain. Then `legacy.*` events from existing data, in time order: `tickets.authorized_by/at` → `legacy.approval.approved`; `action_executions` → `legacy.tool.call.*`; `tickets.resolved_by` → `legacy.ticket.resolved`, each with `data.source = 'backfill'`. `services/audit.jsonl` is the mock server's local file: archive it, don't import it |
-| 3 | `v2_03_queue_intake` | M4 | `outbox`, `processed_messages`, `inbound_sources`, `inbound_events`, `org_controls`; `tickets.kind`, `source`, `requester_type`, `api_key_id`, `inbound_source_id`, `dedup_key` | `org_controls` row per org (`autonomy_paused = false`); `tickets.kind = 'request'`, `source = 'portal'` |
+| 2 | `v2_01_audit` (built in B2) | M3 | `audit_chain_heads`, `audit_events`, trigger, grants, `neuradesk_maint` role | One `chain.opened` per org and one platform chain. Then `legacy.*` events from existing data, in time order: `tickets.authorized_by/at` → `legacy.approval.approved`; `action_executions` → `legacy.tool.call.*`; `tickets.resolved_by` → `legacy.ticket.resolved`, each with `data.source = 'backfill'`. `services/audit.jsonl` is the mock server's local file: archive it, don't import it |
+| 3 | `v2_02_queue_intake` (built in B2, without `api_key_id`) | M4 | `outbox`, `processed_messages`, `inbound_sources`, `inbound_events`, `org_controls`; `tickets.kind`, `source`, `requester_type`, `api_key_id`, `inbound_source_id`, `dedup_key` | `org_controls` row per org (`autonomy_paused = false`); `tickets.kind = 'request'`, `source = 'portal'` |
 | 4 | `v2_04_llm` | M5 | `llm_calls`, `org_budgets` | Current-month row per org from config defaults |
 | 5 | `v2_05_runs` | M8 | `runs`, `run_events`, `plans`, `plan_steps`, `ticket_messages`; `tickets.current_run_id`, `parent_ticket_id`, `assignee_user_id`; status `CHECK` | Status mapping (§3.2). `ticket_comments` → `ticket_messages` (`kind = 'note'`, `visibility = 'internal'` if `is_admin_note`, else `public`). The migration job calls the LangGraph checkpointer `setup()` in schema `langgraph` |
 | 6 | `v2_06_tools` | M9 | `tool_versions`, `connectors`, `org_tool_settings`, `agent_tool_grants`, `tool_calls`, `external_identities` | `action_executions` → `tool_calls` (endpoint → mock tool name, `purpose = 'act'`, status mapped, key kept). `org_configs.itsm_url`, `hr_url`, `iam_url` → disabled `connectors` with `is_mock = true`. **Script** `scripts/v2_move_org_secrets.py` (idempotent, prints names only) moves `smtp_pass` and `slack_webhook_url` into the secret backend and sets `secret_ref`. Until it runs, those connectors stay disabled (fail closed) |

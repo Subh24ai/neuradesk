@@ -35,7 +35,8 @@ from sqlalchemy import Engine, inspect, text
 
 from alembic import command
 from alembic.config import Config
-from api.models import Base, engine
+from core.db.models import Base
+from core.db.session import engine
 from core.db_url import mask_db_url
 
 _ALEMBIC_INI: Path = Path(__file__).resolve().parent.parent / "alembic.ini"

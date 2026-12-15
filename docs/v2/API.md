@@ -29,9 +29,9 @@ This document specifies the full v2 API. v2.0 ships this subset; the rest follow
   - `Source`: webhook auth [C8].
   - Every row below names the role (R1–R4) or key scope required. Requests from another org's resource return `404`, never `403`, so IDs can't be probed.
 - **Identity** always comes from the token or key (Principle 3). No request body accepts `user_id`, `requester` or `org_id` for the caller.
-- **Writes:** every `POST` that creates something accepts an `Idempotency-Key` header. Repeating a key within 24 h returns the first response [C4, T14].
+- **Writes:** every `POST` that creates something accepts an `Idempotency-Key` header. Repeating a key returns the first result [C4, T14]. Built for `POST /tickets`: the same key and body returns the first ticket with `Idempotent-Replay: true`, at any later time; the same key with another body → `422 IDEMPOTENCY_KEY_REUSED`. Keys are per user.
 - **Errors:** `{"error": str, "code": str, "details": object | null, "trace_id": str}`. Codes are listed in §8.
-- **Rate limits [P10]:** per IP, per org and per API key, Redis-backed. `429` with `Retry-After`.
+- **Rate limits [P10]:** per IP (`RATE_LIMIT_PER_IP`, 600/minute), per org (`RATE_LIMIT_PER_ORG`, 3000/minute) and, with API keys in v2.1, per key. `429` with `Retry-After`. `POST /tickets` also allows 30/minute per IP and 120/minute per org; `/auth` keeps its own stricter limits. Counters are in Redis; while it is down each process counts in memory.
 - **Pagination:** `?limit=` (max 100) and `?cursor=`. Responses carry `next_cursor`.
 - **Long work:** never done in the request. Endpoints that start or resume work return `202 Accepted` with the current status [P1, P2].
 
@@ -193,7 +193,7 @@ Every channel produces this before anything else. It is stored in `inbound_event
 ```json
 {"schema": "neuradesk.run/1", "command": "start|resume|cancel",
  "run_id": "uuid|null", "ticket_id": "uuid", "org_id": "uuid",
- "reason": "new_ticket|requester_answered|confirmed|approved|declined|analyst_resume|lease_expired|expired",
+ "reason": "new_ticket|requester_answered|confirmed|approved|declined|analyst_resume|lease_expired|expired|dlq_retry",
  "ref": {"approval_id": "…", "message_id": "…"}, "traceparent": "…", "attempt": 1}
 ```
 
@@ -202,7 +202,16 @@ Every channel produces this before anything else. It is stored in `inbound_event
  "action": "ingest|reembed|rescan", "traceparent": "…"}
 ```
 
-**DLQ entries (`nd:dlq`):** `{original_stream, original_id, payload, error_code, error, deliveries, failed_at}`. Secrets are never in payloads.
+**DLQ entries (`nd:dlq`):** `{original_stream, original_id, key, payload, org_id, ticket_id, error_code, error, deliveries, failed_at}`. `key` is the original message's idempotency key; `error_code` is `too_many_deliveries` or `malformed_message`. Secrets are never in payloads.
+
+**DLQ endpoints** (org admins only):
+
+| Method and path | Response |
+|---|---|
+| `GET /v2/dlq?limit=` | `{items: [{id, ticket_id, original_stream, error_code, error, deliveries, failed_at}]}`, newest first, the caller's org only. The payload isn't shown. There is no cursor: only the newest 1,000 entries on the server are searched |
+| `POST /v2/dlq/{id}/retry` | `202 {ticket_id, status: "pending"}`. The ticket and the message keep their idempotency keys, so finished work isn't repeated. Audited as `queue.message_retried`. `404` for an unknown entry or another org's; `409 ALREADY_HANDLED` if the ticket is no longer `failed` |
+
+Both return `503 QUEUE_UNAVAILABLE` while Redis is down.
 
 ### 6.3 Run events: timeline [U2, S15]
 
@@ -299,7 +308,7 @@ Each is a `run_events` row and a WebSocket frame. Envelope: `{"seq": n, "ticket_
 | Method and path | Auth | Response |
 |---|---|---|
 | `GET /health` | none | Liveness: `{status: "ok"}` |
-| `GET /health/deep` (changed) | none (no detail) / R4 (detail) | `{status: "ok|degraded|down", checks: {db, redis, queue_age_s, worker_heartbeat, llm: {route: {primary: ok|open, fallback: ok|open}}, connectors: {failing: n}}}`. `200` for ok or degraded, `503` for down [L5] |
+| `GET /health/deep` (changed) | R4 session, or `Authorization: Bearer <INTERNAL_HEALTH_TOKEN>` | `200 {status: "ok", checks: {database: {status, latency_ms}, redis: {status, latency_ms}, queue: {status, oldest_seconds}, worker: {status, last_seen_seconds}, classifier: {status}}}`. `503` with the same checks as the error detail if any isn't `ok`; the queue is `slow` after 600 s; the classifier is `not_loaded` if a worker runs without its compiled file or refused to start because of it in the last 15 min. Never names a host or a connection string. `llm` comes with B3 and `connectors` with B4 [L5] |
 | `GET /metrics` | internal network only | Prometheus format [O3] |
 
 **Webhooks [C2, C8]:**
@@ -319,6 +328,7 @@ Each is a `run_events` row and a WebSocket frame. Envelope: `{"seq": n, "ticket_
 
 **A2A and MCP (changed):**
 
+- **Built in B2:** the API passes each question to a worker over Redis and waits for the answer. Callers see no change, except `503 QUEUE_UNAVAILABLE` while Redis is down. The rest of this list is v2.1.
 - `/tasks/send` and `/tasks/sendSubscribe` accept an API key with the `a2a` scope instead of the single `A2A_API_KEY`. Each task becomes a normal intake event (`source.type = a2a`).
 - `mcp-knowledge` (Streamable HTTP) needs an API key with `knowledge:read`. The agent card at `/.well-known/agent.json` documents the key auth.
 
@@ -333,6 +343,9 @@ Each is a `run_events` row and a WebSocket frame. Envelope: `{"seq": n, "ticket_
 | `PLAN_CHANGED` | 409 | `plan_hash` or `based_on_version` isn't current |
 | `APPROVAL_CLOSED` | 409 | Approval decided, expired or superseded |
 | `INVALID_TICKET_STATUS` | 409 | Action not valid in the current status |
+| `ALREADY_HANDLED` | 409 | DLQ retry of a ticket that is no longer `failed` |
+| `IDEMPOTENCY_KEY_REUSED` | 422 | Same `Idempotency-Key`, different body |
+| `QUEUE_UNAVAILABLE` | 503 | The request needs Redis and it is down |
 | `WIDENS_DEFAULT` | 422 | An admin tried to widen an agent's tool permissions |
 | `VALIDATION_ERROR` | 422 | Body schema |
 | `ATTACHMENT_REJECTED` | 422 | Type, size or content check failed |

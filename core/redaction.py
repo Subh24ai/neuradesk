@@ -62,3 +62,34 @@ def redact(value: Any) -> Any:
     if isinstance(value, list | tuple):
         return [redact(v) for v in value]
     return redact_text(value) if isinstance(value, str) else value
+
+
+_EMAIL = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}\b")
+# Numbers with a country or area code, numbers in three groups, and ten-digit mobiles (98765 43210).
+# Dates, UUIDs, IP addresses and decimals don't match.
+_PHONE = re.compile(
+    r"(?<![\w.+-])(?:"
+    r"(?:\+\d{1,3}|\(\d{2,4}\))(?:[ -]?\d{2,5}){2,4}"
+    r"|\d{3,5}[ -]\d{3,4}[ -]\d{3,4}"
+    r"|[6-9]\d{4}[ -]?\d{5}"
+    r")(?![\w-]|\.\d)"
+)
+
+
+def mask_pii(text: str) -> str:
+    """Return ``text`` with email addresses and phone numbers replaced [S13]."""
+    return _PHONE.sub("[PHONE]", _EMAIL.sub("[EMAIL]", text))
+
+
+def redact_pii(value: Any) -> Any:
+    """Like :func:`redact`, and also masks email addresses and phone numbers."""
+    return _mask(redact(value))
+
+
+def _mask(value: Any) -> Any:
+    """Apply :func:`mask_pii` to every string in ``value``, dict keys included."""
+    if isinstance(value, dict):
+        return {mask_pii(k) if isinstance(k, str) else k: _mask(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_mask(v) for v in value]
+    return mask_pii(value) if isinstance(value, str) else value

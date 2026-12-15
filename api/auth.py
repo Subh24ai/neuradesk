@@ -1,5 +1,6 @@
 """JWT authentication utilities and /auth router."""
 
+import asyncio
 import os
 import re
 import secrets
@@ -14,11 +15,11 @@ from dotenv import load_dotenv
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from jwt.exceptions import ExpiredSignatureError, InvalidTokenError
-from limits import parse as parse_limit
 from pydantic import BaseModel, Field
 from sqlalchemy import func, update
 from sqlalchemy.orm import Session
 
+from api.auditing import record
 from api.email import (
     EmailNotConfiguredError,
     send_otp_email,  # noqa: F401 — re-exported for callers that mock it
@@ -44,8 +45,10 @@ from api.models import (
     get_db,
 )
 from core.config import get_settings
+from core.db.models import OrgControlsModel
 from core.env import is_development
-from core.ratelimit import client_ip, make_limiter
+from core.ratelimit import client_ip
+from core.ratelimit import limiter as _limiter
 
 load_dotenv()
 
@@ -204,6 +207,12 @@ def _record_session(token_str: str, db: Session, request: Request | None = None)
         log.warning("auth.record_session.failed")
 
 
+def _start_session(db: Session, user: UserModel, token_str: str, request: Request, via: str) -> None:
+    """Store the new session and audit it. Not part of ``_record_session``, which ignores errors."""
+    _record_session(token_str, db, request)
+    record(db, user, "auth.session_started", object_type="user", object_id=user.id, data={"via": via})
+
+
 def _deactivated() -> HTTPException:
     """Error for accounts an admin has deactivated."""
     return HTTPException(
@@ -240,6 +249,17 @@ def _active_payload(credentials: HTTPAuthorizationCredentials, db: Session) -> d
             detail={"error": "Token has been revoked", "code": "TOKEN_REVOKED"},
         )
     return payload
+
+
+def _known_user(db: Session, user_id: str) -> UserModel:
+    """Return the account a valid token belongs to; 401 if it has been removed."""
+    user = db.get(UserModel, user_id)
+    if user is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail={"error": "User not found", "code": "USER_NOT_FOUND"},
+        )
+    return user
 
 
 def _revoke_jti(db: Session, jti: str, expires_at: datetime) -> None:
@@ -314,6 +334,7 @@ def _take_otp_attempt(db: Session, user: UserModel) -> None:
         .returning(UserModel.otp_attempts)
         .execution_options(synchronize_session=False)
     ).scalar_one()
+    record(db, user, "auth.code_tried", object_type="user", object_id=user.id, data={"attempt": attempt})
     db.commit()
     db.refresh(user)  # compare with the code as it is now
     if attempt > _MAX_OTP_ATTEMPTS:
@@ -356,8 +377,6 @@ def get_current_user(
 
 # ── Auth router ───────────────────────────────────────────────────────────────
 
-_limiter = make_limiter()  # off only in development; real client IP behind proxies
-
 # Route name -> (limit per client IP, limit per account). Routes not listed use
 # _DEFAULT_AUTH_LIMIT. "Account" is the email in the body, or the token's user.
 _AUTH_LIMITS: dict[str, tuple[str, str]] = {
@@ -396,18 +415,19 @@ async def _limit_auth_request(request: Request) -> None:
         return
     route: str = request.scope["route"].name
     per_ip, per_account = _AUTH_LIMITS.get(route, _DEFAULT_AUTH_LIMIT)
-    checks = [(parse_limit(per_ip), "ip", client_ip(request))]
+    checks = [(per_ip, "ip", client_ip(request))]
     account = await _request_account(request)
     if account:
-        checks.append((parse_limit(per_account), "account", account))
-    for limit, kind, key in checks:
-        if not _limiter.limiter.hit(limit, "auth", route, kind, key):
+        checks.append((per_account, "account", account))
+    for rule, kind, identity in checks:
+        wait = await asyncio.to_thread(_limiter.hit, rule, f"auth:{route}", kind, identity)
+        if wait is not None:
             log.warning("auth.rate_limited", route=route, limited_by=kind)
             raise HTTPException(
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,
                 detail={"error": "Too many attempts. Please wait a few minutes and try again.",
                         "code": "RATE_LIMITED"},
-                headers={"Retry-After": str(limit.get_expiry())},
+                headers={"Retry-After": str(wait)},
             )
 
 
@@ -537,6 +557,7 @@ def register(request: Request, req: RegisterRequest, db: Session = Depends(get_d
             )
             db.add(org)
             db.flush()  # populate org.id before creating user
+            db.add(OrgControlsModel(org_id=org.id))
             role = "admin"
 
         otp = generate_otp()
@@ -552,6 +573,7 @@ def register(request: Request, req: RegisterRequest, db: Session = Depends(get_d
             otp_expires_at=datetime.now(UTC) + timedelta(minutes=_OTP_EXPIRE_MINUTES),
         )
         db.add(user)
+        db.flush()
 
         # Send email BEFORE committing so a delivery failure rolls back cleanly.
         # The user record never lands in the DB if email can't be sent.
@@ -568,6 +590,11 @@ def register(request: Request, req: RegisterRequest, db: Session = Depends(get_d
                 detail={"error": "Failed to send verification email", "code": "EMAIL_FAILED"},
             ) from exc
 
+        # After the email: appending locks the org's chain, and sending can take seconds.
+        if not req.invite_code:
+            record(db, user, "org.created", object_type="org", object_id=org.id)
+        record(db, user, "user.registered", object_type="user", object_id=user.id,
+               data={"role": role, "invite_id": invite.id if req.invite_code and invite else None})
         db.commit()
         db.refresh(user)
         log.info("auth.register.otp_created", user_id=user.id, email=user.email, org_id=org.id, role=role)
@@ -638,7 +665,7 @@ def verify_otp(request: Request, req: OtpVerifyRequest, db: Session = Depends(ge
     user.otp = None
     user.otp_expires_at = None
     user.otp_attempts = 0
-    db.commit()
+    record(db, user, "user.verified", object_type="user", object_id=user.id)
 
     org = db.get(OrganizationModel, user.org_id) if user.org_id else None
     log.info("auth.verify_otp.success", user_id=user.id, org_id=user.org_id)
@@ -646,7 +673,7 @@ def verify_otp(request: Request, req: OtpVerifyRequest, db: Session = Depends(ge
         user.id, user.email, user.org_id or "", org.name if org else "", user.role,
         user.first_name or "", user.last_name or "",
     )
-    _record_session(token_str, db, request)
+    _start_session(db, user, token_str, request, "sign_up_code")
     db.commit()
     return TokenResponse(access_token=token_str)
 
@@ -671,6 +698,7 @@ def resend_otp(request: Request, req: OtpResendRequest, db: Session = Depends(ge
     user.otp = otp
     user.otp_expires_at = datetime.now(UTC) + timedelta(minutes=_OTP_EXPIRE_MINUTES)
     user.otp_attempts = 0
+    record(db, user, "auth.code_issued", object_type="user", object_id=user.id, data={"for": "sign_up"})
     db.commit()
 
     try:
@@ -705,6 +733,7 @@ def forgot_password(request: Request, req: ForgotPasswordRequest, db: Session = 
         user.otp = otp
         user.otp_expires_at = datetime.now(UTC) + timedelta(minutes=_OTP_EXPIRE_MINUTES)
         user.otp_attempts = 0
+        record(db, user, "auth.code_issued", object_type="user", object_id=user.id, data={"for": "password_reset"})
         db.commit()
         try:
             send_otp_email(req.email, otp)
@@ -750,8 +779,9 @@ def reset_password(request: Request, req: ResetPasswordRequest, db: Session = De
     user.otp_expires_at = None
     user.otp_attempts = 0
     # Account recovery: whoever else was signed in (e.g. with a stolen session) loses access.
-    _revoke_other_sessions(db, user.id, keep_jti=None)
-    db.commit()
+    signed_out = _revoke_other_sessions(db, user.id, keep_jti=None)
+    record(db, user, "auth.password_changed", object_type="user", object_id=user.id,
+           data={"via": "reset_code", "sessions_ended": signed_out})
 
     org = db.get(OrganizationModel, user.org_id) if user.org_id else None
     log.info("auth.reset_password.success", user_id=user.id)
@@ -759,7 +789,7 @@ def reset_password(request: Request, req: ResetPasswordRequest, db: Session = De
         user.id, user.email, user.org_id or "", org.name if org else "", user.role,
         user.first_name or "", user.last_name or "",
     )
-    _record_session(token_str, db, request)
+    _start_session(db, user, token_str, request, "reset_code")
     db.commit()
     return TokenResponse(access_token=token_str)
 
@@ -801,7 +831,7 @@ def refresh_token(
     old_jti, old_exp = payload.get("jti"), payload.get("exp")
     if old_jti and old_exp:
         _revoke_jti(db, old_jti, datetime.fromtimestamp(old_exp, tz=UTC))
-    _record_session(token_str, db, request)
+    _start_session(db, user, token_str, request, "refresh")
     db.commit()
     return TokenResponse(access_token=token_str)
 
@@ -859,14 +889,15 @@ def change_password(
         exp = payload.get("exp")
         _revoke_jti(db, old_jti, datetime.fromtimestamp(exp, tz=UTC) if exp
                     else datetime.now(UTC) + timedelta(minutes=_TOKEN_EXPIRE_MINUTES))
-    db.commit()
+    record(db, user, "auth.password_changed", object_type="user", object_id=user.id,
+           data={"via": "current_password", "sessions_ended": others})
     org = db.get(OrganizationModel, user.org_id) if user.org_id else None
     log.info("auth.change_password", user_id=user.id, other_sessions_signed_out=others)
     token_str = create_access_token(
         user.id, user.email, user.org_id or "", org.name if org else "", user.role,
         user.first_name or "", user.last_name or "",
     )
-    _record_session(token_str, db, request)
+    _start_session(db, user, token_str, request, "password_change")
     db.commit()
     return PasswordChangedResponse(access_token=token_str, other_sessions_signed_out=others)
 
@@ -887,6 +918,8 @@ def logout(
             else datetime.now(UTC) + timedelta(minutes=_TOKEN_EXPIRE_MINUTES)
         )
         db.add(TokenBlocklistModel(jti=jti, expires_at=expires_at))
+        user = _known_user(db, str(payload.get("sub")))
+        record(db, user, "auth.session_ended", object_type="user", object_id=user.id, data={"sessions": 1})
         db.commit()
     log.info("auth.logout", jti=jti)
     return {"message": "Logged out successfully"}
@@ -986,6 +1019,8 @@ def revoke_session(
 
     if not db.get(TokenBlocklistModel, jti):
         db.add(TokenBlocklistModel(jti=jti, expires_at=session.expires_at))
+        record(db, _known_user(db, user_id), "auth.session_ended", object_type="user", object_id=user_id,
+               data={"sessions": 1})
         db.commit()
 
     log.info("auth.revoke_session", jti=jti, user_id=user_id)
@@ -1005,6 +1040,9 @@ def revoke_other_sessions(
             detail={"error": "Invalid token", "code": "TOKEN_INVALID"},
         )
     count = _revoke_other_sessions(db, user_id, keep_jti=payload.get("jti"))
+    if count:
+        record(db, _known_user(db, user_id), "auth.session_ended", object_type="user", object_id=user_id,
+               data={"sessions": count})
     db.commit()
     log.info("auth.revoke_other_sessions", user_id=user_id, count=count)
     return {"signed_out": count}
@@ -1024,6 +1062,7 @@ def update_me(
             detail={"error": "First and last name are required", "code": "NAME_REQUIRED"},
         )
     user.first_name, user.last_name = first, last
+    record(db, user, "user.profile_updated", object_type="user", object_id=user.id, data={"fields": ["name"]})
     db.commit()
     org = db.get(OrganizationModel, user.org_id) if user.org_id else None
     log.info("auth.update_me", user_id=user.id)
@@ -1053,7 +1092,7 @@ def login(request: Request, req: LoginRequest, db: Session = Depends(get_db)) ->
         token_str = create_access_token(
             user.id, user.email, user.org_id or "", org.name if org else "", user.role
         )
-        _record_session(token_str, db, request)
+        _start_session(db, user, token_str, request, "password")
         db.commit()
         return TokenResponse(access_token=token_str)
     except HTTPException:

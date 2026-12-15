@@ -8,6 +8,7 @@ pick up test values when the modules are first imported by a fixture.
 import atexit
 import os
 import tempfile
+import uuid
 
 from tests import pg
 
@@ -16,6 +17,8 @@ from tests import pg
 # at a throwaway Postgres database so tests can never read or write a developer's
 # real one (tests/pg.py).
 os.environ["DATABASE_URL"] = pg.create_database()
+# docker-compose `redis-test` (port 6380), or the server named by TEST_REDIS_URL. Never a developer's own.
+os.environ["REDIS_URL"] = os.getenv("TEST_REDIS_URL") or "redis://localhost:6380/0"
 os.environ["APP_ENV"] = "development"  # unset means production (core/env.py)
 os.environ.setdefault("LANGCHAIN_TRACING_V2", "false")
 os.environ.setdefault("ENTERPRISE_API_SECRET", "test-enterprise-secret")
@@ -42,6 +45,7 @@ from unittest.mock import patch
 
 import dspy
 import pytest
+import redis
 from fastapi.testclient import TestClient
 from sqlalchemy import Engine, create_engine
 from sqlalchemy.engine import make_url
@@ -74,6 +78,7 @@ from api.models import (  # noqa: E402
     get_db,
 )
 from api.models import engine as _app_engine  # noqa: E402
+from core.config import get_settings  # noqa: E402
 from scripts.migrate_db import migrate  # noqa: E402
 from tests.desk import desk  # noqa: E402, F401 — fixture shared by several files
 
@@ -128,7 +133,7 @@ def db_engine(make_engine: Callable[..., Engine]) -> Engine:
 @pytest.fixture(autouse=True)
 def _no_checkpointer(monkeypatch: pytest.MonkeyPatch) -> None:
     """Same graph everywhere: the optional Postgres checkpointer may be installed locally but not in CI."""
-    monkeypatch.setattr("api.main.get_checkpointer", lambda: None)
+    monkeypatch.setattr("worker.app.get_checkpointer", lambda: None)
 
 
 @pytest.fixture(scope="function")
@@ -152,6 +157,31 @@ def override_db(db_engine):
     app.dependency_overrides[get_db] = _test_get_db
     yield
     app.dependency_overrides.pop(get_db, None)
+
+
+@pytest.fixture(autouse=True)
+def redis_prefix(monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
+    """Give every test its own Redis keys, and remove them afterwards."""
+    prefix = f"test-{uuid.uuid4().hex[:12]}:"
+    monkeypatch.setattr(get_settings(), "redis_key_prefix", prefix)
+    monkeypatch.setattr("events.outbox._quiet_until", 0.0)
+    url = get_settings().redis_url
+    yield prefix
+    client = redis.Redis.from_url(url)
+    if keys := list(client.scan_iter(f"{prefix}*", count=1000)):
+        client.delete(*keys)
+    client.close()
+
+
+@pytest.fixture()
+def redis_switch(monkeypatch: pytest.MonkeyPatch) -> Callable[[bool], None]:
+    """``redis_switch(False)`` makes Redis unreachable for the app; ``True`` brings it back."""
+    url = get_settings().redis_url
+
+    def _switch(up: bool) -> None:
+        monkeypatch.setattr(get_settings(), "redis_url", url if up else "redis://127.0.0.1:1/0")
+
+    return _switch
 
 
 # ── API clients ───────────────────────────────────────────────────────────────

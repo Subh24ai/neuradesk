@@ -701,11 +701,11 @@ class TestConfirmCancel:
 
         from sqlalchemy.orm import sessionmaker
 
-        import api.main as main_mod
+        from worker import runs
 
         ticket_id, token = self._create_awaiting_ticket(test_client, db_engine, "confirm@action.ai", "Confirm Org")
         self._as_triaged_delete(db_engine, ticket_id)
-        monkeypatch.setattr(main_mod, "SessionLocal", sessionmaker(bind=db_engine))
+        monkeypatch.setattr("core.db.session.SessionLocal", sessionmaker(bind=db_engine))
         llm = MagicMock()
         llm.invoke.return_value = MagicMock(content="Your account deletion is complete, {username}.")
         retr = MagicMock()
@@ -721,8 +721,9 @@ class TestConfirmCancel:
             assert r.status_code == 200, r.text
             assert r.json()["status"] == "pending"  # queued: the background worker runs it
             post.assert_not_called()
-            assert main_mod._claim_ticket(ticket_id)
-            asyncio.run(main_mod._process_ticket(ticket_id))
+            lease = runs.claim(ticket_id)
+            assert lease
+            asyncio.run(runs.process(ticket_id, lease))
         r = test_client.get(f"/tickets/{ticket_id}", headers=auth)
 
         assert r.json()["status"] == "resolved"

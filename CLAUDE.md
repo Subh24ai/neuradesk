@@ -80,6 +80,11 @@ Read these before any v2 work. If code and these docs disagree, stop and ask.
 - Destructive or risky actions follow the policy engine: requester confirms
   only their own low-risk actions; risky ones need an approver who is not the
   requester or plan author. Never auto-execute them.
+- Fail closed on audit: code that acts or changes state doesn't proceed if its
+  audit event can't be written. Write the event in the same transaction as the
+  change; before an external call, commit the `started` event first. A refusal
+  stays a refusal when its event fails. Each new path has a test that breaks
+  `audit.append` and shows that nothing happened.
 - Tracing on every agent node and tool call (LangSmith redacted + OpenTelemetry);
   no silent execution.
 - Agent state is a TypedDict; no raw dicts in LangGraph nodes; no secrets in state.

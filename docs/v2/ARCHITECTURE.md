@@ -196,6 +196,8 @@ neuradesk/
 `worker` → `runtime` → `agents` → `executor`, `policy`, `llm`, `knowledge`, `audit`, `events`, `tools`, `connectors` → `core`
 `mcp_servers/*` → `core` only (schemas and logging), and never each other.
 
+**Today (B2):** `worker` imports the v1 `agents`, `rag`, `dspy_modules`, `notifications` and `tracing`, plus `audit`, `events` and `core`. `api` imports `audit`, `events`, `notifications`, `storage` and `core`, and never the agents or an ML or LLM library. `events` and `audit` import only `core`. `tests/test_layering.py` holds the exact table.
+
 `core/` holds no domain words: categories, intents, tool names and resources come from configuration or the registry.
 
 ## 5. Tool registry and MCP servers
@@ -437,6 +439,12 @@ Tool outputs go back to the agent wrapped as untrusted data, `{"source": "tool:<
 - **Delivery:** consumers `XACK` after their own transaction commits. Unacked messages are reclaimed with `XAUTOCLAIM` after 60 s. After 5 deliveries a message goes to `nd:dlq`, and its ticket is marked `failed` and placed in the analyst queue (fail closed, Principle 2).
 - **Idempotent consumers:** `processed_messages(consumer, message_id)` is inserted in the same transaction as the work. A run also holds a lease (`runs.lease_owner`, `lease_expires_at`, renewed every 15 s), so two workers never run the same run.
 - **Reconciler** (every 30 s): re-enqueues runs whose lease expired, re-publishes old unpublished outbox rows, expires approvals [S4], and fires SLA timers [C12].
+- **As built in B2,** until runs exist (B4):
+  - **Streams:** `nd:runs`, `nd:dlq`, `nd:questions` (A2A questions and their answers) and `nd:live:<ticket>` (the live timeline, short-lived). `nd:ingest` comes with v2.1's ingestion. The portal's intake event is stored and leads straight to a `nd:runs` message.
+  - **Lease:** the ticket's `updated_at`, changed only by compare-and-set. It is renewed every 15 s and expires after 45 s.
+  - **Reconciler:** the relay runs every 2 s and the checks every 30 s. A run with no renewal for 120 s is queued again, at most 5 times. A message unanswered for 600 s is sent again. A ticket still waiting after `PENDING_TICKET_MAX_AGE_SECONDS` is marked `failed`. Audit chains are verified hourly.
+  - **Dead letters** are written through the outbox, in the same transaction that marks the ticket `failed`.
+  - **After a crash the ticket starts again from triage.** An action already sent is recognised by its idempotency key and re-sent with the same key, so the target must honour it. If the model classifies the ticket differently the second time, it can choose another action. Stored plans (B4) close that gap.
 - **Concurrency:** worker concurrency stays below the database pool size (Phase 0 #6 rule). Queue-based autoscaling (P11) is v2.1.
 
 ### 9.1 Redis on the k3s VM: a single point of failure (Q3)
@@ -446,10 +454,11 @@ Redis runs as one instance on the k3s VM. It uses AOF persistence on the VM's pe
 | Function | Behaviour while Redis is down | Recovery |
 |---|---|---|
 | Intake | Tickets and webhooks are still accepted. The outbox row is written in Postgres; publish fails quietly | The relay publishes the backlog when Redis returns |
-| Running agents | Workers can't read the queue, so no new step starts. Runs hold their Postgres lease and checkpoint | The reconciler re-enqueues expired leases |
+| Running agents | Workers can't read the queue, so no new ticket starts. Until B4 a ticket that is already running finishes, because its lease is in Postgres | The reconciler re-enqueues expired leases |
 | Approvals and confirmations | Decisions are recorded in Postgres; the `run.resume` publish waits in the outbox | Published on recovery |
-| Live timeline | No pub/sub wake-ups; clients fall back to polling `GET /v2/tickets/{id}/events` | Automatic |
-| Rate limits | **Fail closed** for demo endpoints (`503`). Auth routes fall back to per-instance in-memory limits | Automatic |
+| Live timeline | No step-by-step updates; the page still gets the final result from Postgres. From B4, clients poll `GET /v2/tickets/{id}/events` | Automatic |
+| Rate limits | Counted in memory, per process. Demo endpoints (B11) **fail closed** (`503`) | Automatic, within 5 s |
+| A2A questions, `GET /v2/dlq` and its retry | `503 QUEUE_UNAVAILABLE` | Automatic |
 | LLM cache | Not used in v2.0 (L4 is v2.1) | — |
 
 - **Same VM:** the VM also hosts the sandbox and runners, so one VM outage stops both incident remediation and the queue.
@@ -583,7 +592,7 @@ flowchart LR
 | `agents/escalation_node.py` | **Refactor** | `runtime/nodes/handoff.py`: assignee group, notify via `mcp-notify` |
 | `agents/targets.py` | **Keep** | Target resolution (Principle 3); extended to `external_identities` |
 | `agents/executions.py` | **Refactor** | Idempotency logic moves into `executor/` over `tool_calls` |
-| `api/main.py` | **Refactor** | Split into routers; background loops leave for `worker/`; no graph imports |
+| `api/main.py` | **Refactor** | Split into routers. B2 moved the background loops to `worker/` and removed the graph imports |
 | `api/auth.py` | **Keep** | Adds roles, API keys and `require(permission)` |
 | `api/admin.py` | **Refactor** | Split into `admin_*` routers [U6–U9]; approve and reject move to `/v2/approvals` |
 | `api/org.py` | **Keep** | Roles in member responses |
@@ -594,23 +603,23 @@ flowchart LR
 | `core/llm.py`, `core/dspy_config.py` | **Replace** | `llm/` gateway [L1] |
 | `core/security.py` | **Refactor** | `core/guardrails.py` input filter [S12] |
 | `core/redaction.py`, `core/logging.py` | **Keep** | Extended for OTel trace IDs and prompts [S13, O2] |
-| `core/ratelimit.py` | **Refactor** | Redis storage; per IP, org and API key [P10] |
+| `core/ratelimit.py` | **Refactored in B2** | Redis storage; per IP and org. Per API key comes with keys (v2.1) [P10] |
 | `core/db_schema.py`, `core/db_url.py`, `core/env.py` | **Keep** | — |
 | `rag/retriever.py` | **Replace** | `knowledge/retriever.py` (pgvector + FTS + rerank) [K1]. The reranker and thresholds carry over. FAISS is kept only as an eval baseline until M11 exits |
 | `rag/loader.py` | **Refactor** | `knowledge/ingest/` [K3] |
 | `rag/data/*.md` | **Refactor** | Demo seed KB (`sandbox/demo_seed/kb/`) [D1] |
-| `dspy_modules/triage.py` | **Refactor** | Recompiled on the §6.4 taxonomy [L12] |
+| `dspy_modules/triage.py` | **Refactor** | Recompiled on the §6.4 taxonomy [L12]. Since B2 the worker refuses to start if `triage_compiled.json` doesn't load, except in development |
 | `dspy_modules/training_data.py` | **Replace** | Versioned datasets in `evals/datasets/triage/` with a held-out split [L7, L12] |
 | `services/enterprise_api.py`, `services/iam_api.py` | **Refactor** | `mcp_servers/mocks/` with the real tool names; tests and offline demo only [T13] |
-| `services/audit_log.py` | **Replace** | `audit/` hash chain [S10] |
+| `services/audit_log.py` | **Replace** | The platform uses the `audit/` hash chain since B2 [S10]. This file is only the mock server's own log |
 | `mcp_server.py` | **Refactor** | `mcp_servers/knowledge/` (Streamable HTTP, API key) |
 | `notifications/slack.py` | **Refactor** | `mcp_servers/notify/` [T10] |
 | `tracing/langsmith.py` | **Refactor** | `core/telemetry.py`: OTel plus redacted LangSmith [O1, O9] |
 | `storage/gcs.py` | **Keep** | Attachments and KB originals [C10, K3] |
 | `scripts/migrate_db.py` | **Keep** | Runs the Alembic chain under a lock; used by docker-compose and the image entrypoint. `migrate_multi_tenant.py` and `migrate_otp_columns.py` were deleted in B1 |
-| `Dockerfile` (root) | **Deleted in B1** | It was a copy of `infra/Dockerfile`. Later: one Dockerfile per service in `infra/docker/`, without dev dependencies (audit finding 9) |
-| `infra/Dockerfile`, `infra/docker-entrypoint.sh` | **Refactor** | The migration step becomes its own job [P8] |
-| `docker-compose.yml` | **Refactor** | B1 added Redis and a throwaway test Postgres. Still to come: worker, MCP servers and mocks; pgvector in v2.1 [P7] |
+| `Dockerfile` (root) | **Deleted in B1** | It was a copy of `infra/Dockerfile`. One Dockerfile per service since B2 |
+| `infra/Dockerfile`, `infra/docker-entrypoint.sh` | **Refactor** | B2 split the Dockerfile into `infra/docker/api.Dockerfile` (no ML or LLM libraries, checked in CI; it also serves the built frontend) and `infra/docker/worker.Dockerfile`, both without dev dependencies and installed from `requirements/*.lock` with hash checks. The API's entrypoint still migrates; that becomes its own job [P8] |
+| `docker-compose.yml` | **Refactor** | B1 added Redis and a throwaway test Postgres; B2 added the worker and a test Redis. Still to come: MCP servers and mocks; pgvector in v2.1 [P7] |
 | `alembic/` | **Keep** | Expand/contract migrations (DATA_MODEL §5) |
 | `.github/workflows/ci.yml` | **Refactor** | Full P8 pipeline |
 | `frontend/src/components/TicketForm.tsx` | **Refactor** | U1 chat thread [C1] |

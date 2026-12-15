@@ -202,9 +202,8 @@ export default function App() {
     let cancelled = false
     async function checkHealth() {
       try {
-        // /health/deep verifies DB + RAG index + LLM provider config, so the
-        // "agents online" badge reflects real readiness, not just process liveness.
-        const r = await fetch('/health/deep')
+        // Public liveness only. The detailed check (/health/deep) is for admins and monitoring.
+        const r = await fetch('/health')
         if (!cancelled) setAgentsOnline(r.ok)
       } catch {
         if (!cancelled) setAgentsOnline(false)

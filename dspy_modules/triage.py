@@ -18,6 +18,8 @@ import structlog
 from dotenv import load_dotenv
 
 from core.dspy_config import configure_dspy
+from core.env import is_development
+from core.redaction import mask_pii
 from dspy_modules.training_data import TRAINING_EXAMPLES
 
 # Auto-configure the DSPy LM when this module is imported outside FastAPI.
@@ -127,26 +129,48 @@ def _safe_confidence(raw: Any) -> float:
         return 0.5
 
 _classifier: TriageClassifier | None = None
+_compiled: bool = False
+
+
+class ClassifierNotLoadedError(RuntimeError):
+    """The compiled classifier can't be used, and running without it isn't allowed here."""
 
 
 def _get_classifier() -> TriageClassifier:
-    """Return a TriageClassifier, loading compiled weights when available.
+    """Return the compiled classifier, loaded once per process.
 
-    Falls back to an uncompiled classifier if the compiled file is missing or
-    fails to load — never raises. Singleton: built once per process.
+    Without its worked examples the model gets a much shorter prompt than the one that was measured.
+    So if the file can't be loaded, this raises ``ClassifierNotLoadedError``; only with
+    ``APP_ENV=development`` does it return a classifier without examples instead.
     """
-    global _classifier
+    global _classifier, _compiled
     if _classifier is not None:
         return _classifier
     classifier = TriageClassifier()
-    if _COMPILED_PATH.exists():
-        try:
-            classifier.load(str(_COMPILED_PATH))
-            log.info("triage.loaded_compiled", path=str(_COMPILED_PATH))
-        except Exception as exc:
-            log.warning("triage.load_failed_fallback_to_uncompiled", error=str(exc))
+    try:
+        classifier.load(str(_COMPILED_PATH))
+        if not classifier.predict.demos:
+            raise ValueError("the file holds no examples")
+        _compiled = True
+        log.info("triage.loaded_compiled", path=str(_COMPILED_PATH))
+    except Exception as exc:
+        log.error("triage.compiled_not_loaded", path=str(_COMPILED_PATH), error_class="permanent",
+                  exc_type=type(exc).__name__, error=str(exc))
+        if not is_development():
+            raise ClassifierNotLoadedError(f"can't load {_COMPILED_PATH.name}: {type(exc).__name__}") from exc
+        classifier = TriageClassifier()
     _classifier = classifier
     return _classifier
+
+
+def load_classifier() -> bool:
+    """Load the classifier now. False if this is development and it runs without its examples.
+
+    Raises:
+        ClassifierNotLoadedError: It can't be loaded, anywhere but in development.
+    """
+    _get_classifier()
+    return _compiled
 
 
 # ── Public API ────────────────────────────────────────────────────────────────
@@ -155,8 +179,7 @@ def _get_classifier() -> TriageClassifier:
 def classify(text: str) -> tuple[str, float]:
     """Classify a ticket text into a category and return confidence.
 
-    Loads the compiled classifier from dspy_modules/triage_compiled.json when
-    present; falls back to the uncompiled predictor otherwise.
+    Uses the compiled classifier from dspy_modules/triage_compiled.json.
 
     Args:
         text: Raw ticket text from the employee.
@@ -167,7 +190,7 @@ def classify(text: str) -> tuple[str, float]:
     """
     classifier = _get_classifier()
     try:
-        prediction = classifier(ticket_text=text)
+        prediction = classifier(ticket_text=mask_pii(text))
     except Exception as exc:
         # DSPy's adapter raises if it cannot parse a typed output field (e.g.
         # confidence: float when the LM returns a non-numeric string).  Fall

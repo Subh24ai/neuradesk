@@ -22,6 +22,8 @@ from sqlalchemy import func, or_
 from typing_extensions import TypedDict
 
 from core.config import get_settings
+from core.db.models import UserModel
+from core.db.session import new_session
 
 log = structlog.get_logger(__name__)
 
@@ -137,14 +139,13 @@ def _mentioned_member(text: str, requester: str, org_id: str | None) -> str | No
     """
     if not org_id:
         return None
-    from api import models  # here, not at the top: api.main imports the agents
 
     words = _WORD.findall(text)
     tokens = [_norm(w) for w in words]
     distinct = {t for t in tokens if len(t) > 1}
     domain = requester.lower().rpartition("@")[2]
-    user = models.UserModel
-    with models.SessionLocal() as db:
+    user = UserModel
+    with new_session() as db:
         rows = (
             db.query(user.email, user.first_name, user.last_name)
             .filter(user.org_id == org_id, or_(

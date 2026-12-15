@@ -16,7 +16,7 @@ import httpx
 import structlog
 
 from agents import executions
-from agents.state import EnterpriseCall, PendingAction, TicketState
+from agents.state import EnterpriseCall, PendingAction, Refusal, TicketState
 from agents.targets import TargetResources, resolve_resources, resolve_user
 from core.config import get_settings
 from core.env import is_development
@@ -105,17 +105,19 @@ class MockInProductionError(RuntimeError):
     """A v1 enterprise call was attempted outside development."""
 
 
-async def _execute(call: EnterpriseCall, ticket_id: str, base_url: str) -> dict[str, Any]:
+async def _execute(call: EnterpriseCall, ticket_id: str, base_url: str, org_id: str | None) -> dict[str, Any]:
     """Run one enterprise call at most once per key, recording its outcome.
 
     Raises:
         MockInProductionError: Outside development. ``action_node`` hands off before
             this, so it only guards against a later change that skips that gate.
+        executions.OutcomeNotRecordedError: The call worked but that couldn't be recorded.
     """
     if not is_development():
+        await asyncio.to_thread(executions.refuse, call["endpoint"], ticket_id, org_id, "no_real_system")
         raise MockInProductionError(f"{call['endpoint']} is a mock and APP_ENV is not development")
     key = call["idempotency_key"]
-    stored = await asyncio.to_thread(executions.begin, key, ticket_id, call["endpoint"])
+    stored = await asyncio.to_thread(executions.begin, key, ticket_id, call["endpoint"], org_id)
     if stored is not None:
         log.info("action_node.already_done", ticket_id=ticket_id, endpoint=call["endpoint"])
         return stored
@@ -124,9 +126,9 @@ async def _execute(call: EnterpriseCall, ticket_id: str, base_url: str) -> dict[
         if not isinstance(response, dict) or response.get("success") is not True:
             raise ActionRejectedError(f"{call['endpoint']} did not report success")
     except Exception:
-        await asyncio.to_thread(executions.finish, key, None)
+        await asyncio.to_thread(executions.finish, key, None, org_id)
         raise
-    await asyncio.to_thread(executions.finish, key, response)
+    await asyncio.to_thread(executions.finish, key, response, org_id)
     return response
 
 
@@ -539,8 +541,9 @@ async def action_node(state: TicketState) -> TicketState:
     #     own itsm_url doesn't change that: nothing proves what it points at.
     if not is_development():
         log.warning("action_node.no_real_system", ticket_id=state.get("ticket_id"), intent=intent)
-        return _escalate(state, "This can't be done automatically yet, so nothing was changed. "
-                                "A support agent will take care of it.")
+        refusal: Refusal = {"reason": "no_real_system", "intent": intent, "authorized": confirmed}
+        return {**_escalate(state, "This can't be done automatically yet, so nothing was changed. "
+                                   "A support agent will take care of it."), "refusal": refusal}
 
     # 3e. Access is default-deny: only systems on the low-risk allow-list are granted
     #     without an administrator.
@@ -603,7 +606,7 @@ async def action_node(state: TicketState) -> TicketState:
     try:
         base_url = state.get("org_api_url") or os.getenv("ENTERPRISE_API_BASE_URL", "http://localhost:8001")
         for call in plan["calls"]:
-            results.append(await _execute(call, state["ticket_id"], base_url))
+            results.append(await _execute(call, state["ticket_id"], base_url, state.get("org_id")))
         action_result: dict[str, Any] = results[0] if len(results) == 1 else {"results": results}
 
         updates: dict = {
@@ -630,6 +633,9 @@ async def action_node(state: TicketState) -> TicketState:
             "status": "escalated",
             "error": str(exc),
             "escalation_reason": (
+                "This was sent, but we couldn't record the result, so a support agent will check it. "
+                "You don't need to do anything."
+                if isinstance(exc, executions.OutcomeNotRecordedError) else
                 ("The system turned this request down" if isinstance(exc, ActionRejectedError)
                  else "We couldn't complete this automatically because a system didn't respond")
                 + (f" after {_join_names(done_names)} was done" if done_names else "")

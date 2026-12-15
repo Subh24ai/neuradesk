@@ -1,4 +1,4 @@
-"""Tests for connection-independent ticket processing (claim + _process_ticket).
+"""Tests for connection-independent ticket processing (claim + process).
 
 Proves a ticket is processed to a terminal state with no WebSocket involved —
 the decoupling that lets API clients and dropped connections still resolve.
@@ -12,18 +12,16 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from sqlalchemy.orm import sessionmaker
 
-import api.main as main_mod
-import api.models as models_mod
-from api.main import _claim_ticket, _process_ticket
 from api.models import OrganizationModel, TicketModel, UserModel
+from worker.reconciler import reconcile_once
+from worker.runs import claim, process
 
 
 @pytest.fixture()
 def processing_db(monkeypatch, make_engine):
     """Point the module-level SessionLocal(s) at an isolated DB and seed a ticket."""
     TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=make_engine())
-    monkeypatch.setattr(main_mod, "SessionLocal", TestingSessionLocal)
-    monkeypatch.setattr(models_mod, "SessionLocal", TestingSessionLocal)
+    monkeypatch.setattr("core.db.session.SessionLocal", TestingSessionLocal)
 
     db = TestingSessionLocal()
     org = OrganizationModel(name="Proc Org", slug="proc-org", invite_code="proc-invite-123")
@@ -47,9 +45,9 @@ def processing_db(monkeypatch, make_engine):
 
 
 def test_claim_is_atomic_and_single_winner(processing_db) -> None:
-    """Only the first _claim_ticket wins; a second call fails (no double-run)."""
-    assert _claim_ticket("tkt-proc-001") is True
-    assert _claim_ticket("tkt-proc-001") is False  # already 'processing'
+    """Only the first claim wins; a second call fails (no double-run)."""
+    assert claim("tkt-proc-001") is not None
+    assert claim("tkt-proc-001") is None  # already 'processing'
 
     db = processing_db()
     try:
@@ -58,14 +56,14 @@ def test_claim_is_atomic_and_single_winner(processing_db) -> None:
         db.close()
 
 
-def test_claim_missing_ticket_returns_false(processing_db) -> None:
-    """Claiming a non-existent ticket does not raise and returns False."""
-    assert _claim_ticket("does-not-exist") is False
+def test_claim_missing_ticket_wins_nothing(processing_db) -> None:
+    """Claiming a non-existent ticket does not raise and wins nothing."""
+    assert claim("does-not-exist") is None
 
 
 @pytest.mark.asyncio
-async def test_process_ticket_resolves_without_websocket(processing_db) -> None:
-    """_process_ticket runs the full graph and persists a terminal result — no WS."""
+async def testprocess_resolves_without_websocket(processing_db) -> None:
+    """process runs the full graph and persists a terminal result — no WS."""
     fake_llm = MagicMock()
     fake_llm.invoke.return_value = MagicMock(content="Reset your password for {username}.")
 
@@ -76,12 +74,13 @@ async def test_process_ticket_resolves_without_websocket(processing_db) -> None:
 
     enterprise_ok = {"success": True, "action": "reset-password", "result": {"ref": "PWD-ABC"}}
 
-    assert _claim_ticket("tkt-proc-001") is True
+    lease = claim("tkt-proc-001")
+    assert lease
     with patch("agents.intake_node.classify", return_value=("password_reset", 0.95)), \
          patch("agents.knowledge_node.get_retriever", return_value=fake_retriever), \
          patch("agents.knowledge_node.get_llm", return_value=fake_llm), \
          patch("agents.action_node._post_enterprise", new_callable=AsyncMock, return_value=enterprise_ok):
-        result = await _process_ticket("tkt-proc-001")
+        result = await process("tkt-proc-001", lease)
 
     assert result["status"] == "resolved"
 
@@ -129,10 +128,11 @@ def _status(session_factory, ticket_id: str) -> str:
 @pytest.mark.asyncio
 async def test_crash_mid_graph_marks_ticket_failed(processing_db) -> None:
     """A node raising after intake must end in 'failed', not a stuck 'retrieving'."""
-    assert _claim_ticket("tkt-proc-001") is True
+    lease = claim("tkt-proc-001")
+    assert lease
     with patch("agents.intake_node.classify", return_value=("password_reset", 0.95)), \
          patch("agents.knowledge_node.get_retriever", side_effect=RuntimeError("index down")):
-        result = await _process_ticket("tkt-proc-001")
+        result = await process("tkt-proc-001", lease)
 
     assert result["status"] == "failed"
     assert _status(processing_db, "tkt-proc-001") == "failed"
@@ -141,29 +141,29 @@ async def test_crash_mid_graph_marks_ticket_failed(processing_db) -> None:
 def test_recovery_leaves_queued_tickets_for_the_worker(processing_db) -> None:
     """A burst backlog: a ticket still 'pending' after the graph timeout is not failed."""
     _seed(processing_db, "tkt-queued", "pending", created_ago_s=600, updated_ago_s=600)
-    main_mod._recover_stale_tickets()
+    reconcile_once()
     assert _status(processing_db, "tkt-queued") == "pending"
 
 
 def test_recovery_times_out_from_claim_not_creation(processing_db) -> None:
-    """A ticket claimed just now (e.g. a late confirm) is not failed for being old."""
+    """A ticket claimed just now (e.g. a late confirm) is left alone; a dead run is queued again."""
     _seed(processing_db, "tkt-just-claimed", "processing", created_ago_s=900, updated_ago_s=5)
     _seed(processing_db, "tkt-dead-run", "processing", created_ago_s=900, updated_ago_s=900)
-    main_mod._recover_stale_tickets()
+    reconcile_once()
     assert _status(processing_db, "tkt-just-claimed") == "processing"
-    assert _status(processing_db, "tkt-dead-run") == "failed"
+    assert _status(processing_db, "tkt-dead-run") == "pending"
 
 
 def test_recovery_fails_tickets_stuck_mid_graph(processing_db) -> None:
     """Legacy rows left in an intermediate graph status are recovered too."""
     _seed(processing_db, "tkt-stuck", "retrieving", created_ago_s=900, updated_ago_s=900)
-    main_mod._recover_stale_tickets()
+    reconcile_once()
     assert _status(processing_db, "tkt-stuck") == "failed"
 
 
 def test_claim_records_claim_time(processing_db) -> None:
     """The claim stamps updated_at so recovery measures time since the run started."""
     _seed(processing_db, "tkt-old", "pending", created_ago_s=900, updated_ago_s=900)
-    assert _claim_ticket("tkt-old") is True
-    main_mod._recover_stale_tickets()
+    assert claim("tkt-old")
+    reconcile_once()
     assert _status(processing_db, "tkt-old") == "processing"

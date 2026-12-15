@@ -148,6 +148,7 @@ def build_initial_state(
         "pending_action": None,
         "action_confirmed": None,
         "action_approved": None,
+        "refusal": None,
         "resolution": None,
         "escalated": None,
         "escalation_reason": None,

@@ -145,7 +145,7 @@ def test_no_secret_reaches_traces_or_logs(capture_server: ThreadingHTTPServer, m
         for label, value in (
             ("enterprise secret", _ENTERPRISE_SECRET), ("temporary password", _TEMP_PASSWORD),
             ("one-time code", _OTP), ("image", _IMAGE[:60]), ("webhook", "WEBHOOKSECRET"),
-            ("auth header", "abcdef123456"),
+            ("auth header", "abcdef123456"), ("email address", "ada@corp.com"),
         ):
             if value in text:
                 leaks.append(f"{label} in {where}")

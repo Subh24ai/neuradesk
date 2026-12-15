@@ -89,7 +89,7 @@ git clone https://github.com/Subh24ai/neuradesk.git
 cd neuradesk
 
 python3.11 -m venv .venv && source .venv/bin/activate
-pip install --upgrade pip && pip install -e ".[dev]"
+make install                          # locked versions, checked by hash
 cd frontend && npm install && cd ..
 
 cp .env.example .env
@@ -100,12 +100,12 @@ cp .env.example .env
 > New to the codebase? See **[DEVELOPMENT.md](DEVELOPMENT.md)** for the full dev
 > workflow, architecture internals, testing, and database migrations.
 
-**2. Start Postgres** (keep the `DATABASE_URL` from `.env.example`; no other database is supported)
+**2. Start Postgres and Redis** (keep the `DATABASE_URL` from `.env.example`; no other database is supported)
 ```bash
-docker compose up -d --wait db
+docker compose up -d --wait db redis
 ```
 
-**3. Run it — three terminals, each from the repo root**
+**3. Run it — four terminals, each from the repo root**
 ```bash
 # Terminal 1 — mock enterprise APIs (port 8001)
 source .venv/bin/activate
@@ -115,7 +115,11 @@ uvicorn services.enterprise_api:app --port 8001
 source .venv/bin/activate
 python -m scripts.migrate_db && uvicorn api.main:app --reload --port 8000
 
-# Terminal 3 — frontend (port 3000)
+# Terminal 3 — worker: runs the agents
+source .venv/bin/activate
+python -m worker
+
+# Terminal 4 — frontend (port 3000)
 cd frontend && npm run dev
 ```
 Both Python services read `ENTERPRISE_API_SECRET` from `.env`, so they always match — don't override it on the command line.
@@ -124,7 +128,7 @@ Both Python services read `ENTERPRISE_API_SECRET` from `.env`, so they always ma
 
 **Try every agent:** upload the four sample policies in [`samples/knowledge_base/`](samples/knowledge_base/) (Admin → Knowledge) and follow the ticket list in its [README](samples/knowledge_base/README.md).
 
-**Everything in Docker instead** (Postgres, Redis, migrations, backend, mock APIs and frontend):
+**Everything in Docker instead** (Postgres, Redis, migrations, backend, worker, mock APIs and frontend):
 ```bash
 make dev        # creates .env from .env.example if you have none; stop with: make down
 ```
@@ -155,7 +159,7 @@ curl -s -X POST http://localhost:8000/tickets \
 
 All commands run from the repo root (`neuradesk/`) unless noted.
 
-**Every day — start the app (3 terminals)**
+**Every day — start the app (4 terminals)**
 ```bash
 # Terminal 1 — mock enterprise APIs (port 8001)
 source .venv/bin/activate
@@ -165,7 +169,11 @@ uvicorn services.enterprise_api:app --port 8001
 source .venv/bin/activate
 python -m scripts.migrate_db && uvicorn api.main:app --reload --port 8000
 
-# Terminal 3 — frontend (port 3000)
+# Terminal 3 — worker: runs the agents
+source .venv/bin/activate
+python -m worker
+
+# Terminal 4 — frontend (port 3000)
 cd frontend && npm run dev
 ```
 Open **http://localhost:3000**. Stop any terminal with `Ctrl + C`.
@@ -173,15 +181,15 @@ Open **http://localhost:3000**. Stop any terminal with `Ctrl + C`.
 **After `git pull` (new code)**
 ```bash
 source .venv/bin/activate
-pip install -e ".[dev]"              # new Python dependencies
+make install                          # new Python dependencies
 (cd frontend && npm install)          # new frontend dependencies
 python -m scripts.migrate_db          # bring the database schema up to date
 ```
-Then restart Terminals 1–3.
+Then restart Terminals 1–4.
 
 **Database**
 ```bash
-docker compose up -d --wait db        # start Postgres
+docker compose up -d --wait db redis  # start Postgres and Redis
 docker ps                             # should show neuradesk-db-1 "(healthy)"
 python -m scripts.migrate_db          # safe for empty, old or current databases
 alembic current                       # which migration the database is at
@@ -189,7 +197,7 @@ alembic current                       # which migration the database is at
 **Check it's working**
 ```bash
 curl http://localhost:8000/health        # backend is running
-curl http://localhost:8000/health/deep   # database + knowledge base + LLM key all OK
+curl -H "Authorization: Bearer $TOKEN" http://localhost:8000/health/deep   # database, Redis, queue and worker (admin token)
 curl http://localhost:8001/docs          # mock enterprise API is running
 ```
 
@@ -201,7 +209,7 @@ make lint                             # ruff
 make typecheck                        # mypy per package; fails on any new error
 make frontend                         # TypeScript check and production build
 python tests/eval_rag.py              # RAGAS quality eval (needs GROQ_API_KEY)
-python tests/load_test.py             # load test (start Terminals 1–2 first)
+python tests/load_test.py             # load test (start Terminals 1–3 first)
 ```
 
 **Troubleshooting**
@@ -211,7 +219,8 @@ python tests/load_test.py             # load test (start Terminals 1–2 first)
 | Backend hangs or fails at `migrate_db` | Database unreachable: run `docker ps`; restart Docker Desktop |
 | `DATABASE_URL must be a Postgres URL` | SQLite is no longer supported: copy `DATABASE_URL` from `.env.example` |
 | `column … does not exist` errors | Run `python -m scripts.migrate_db` |
-| Every ticket escalates as "unknown" | Groq model retired or key invalid — check Terminal 2 logs for `404`/`401` |
+| Tickets stay "pending" | The worker (Terminal 3) or Redis isn't running |
+| Every ticket escalates as "unknown" | Groq model retired or key invalid — check Terminal 3 logs for `404`/`401` |
 | `Address already in use` | Another process uses the port: `lsof -i :8000` then stop it |
 
 ## Project Structure
@@ -226,7 +235,10 @@ neuradesk/
 │   ├── action_node.py   # Enterprise API dispatch + destructive-action gate
 │   └── escalation_node.py # Human handoff with full state
 ├── api/                 # FastAPI app — auth, ticket routes, WebSocket stream, admin SSE
-├── core/                # LLM factory, DSPy config, security (injection guard)
+├── worker/              # Runs the agents from the queue (python -m worker)
+├── events/              # Message formats, outbox, Redis Streams
+├── audit/               # Hash-chained audit log
+├── core/                # Database models, logging, rate limits, LLM factory, DSPy config, security (injection guard)
 ├── notifications/       # Slack incoming-webhook alerts
 ├── storage/             # GCS image upload utility
 ├── services/            # Mock ITSM/HR endpoints + async JSON-lines audit log
@@ -234,9 +246,9 @@ neuradesk/
 ├── dspy_modules/        # DSPy signatures and compiled classifiers
 ├── tracing/             # LangSmith @traceable helpers, trace URL utilities
 ├── tests/               # pytest suite — agents, API, RAG, security
-├── infra/               # Dockerfile, GCP Cloud Run config
+├── infra/               # Dockerfiles for the API and the worker
 ├── Makefile             # dev, test, lint, typecheck, check, migrate
-└── docker-compose.yml   # PostgreSQL · Redis · backend · enterprise mock API
+└── docker-compose.yml   # PostgreSQL · Redis · backend · worker · enterprise mock API
 ```
 
 ## API Reference
@@ -248,7 +260,7 @@ neuradesk/
 | `POST` | `/auth/register` | — | Create account, sends OTP email; returns dev_otp hint when SMTP unset |
 | `POST` | `/auth/verify-otp` | — | Verify OTP code — returns 8-hour JWT access_token |
 | `POST` | `/auth/login` | — | Login, returns 8-hour JWT |
-| `POST` | `/tickets` | JWT | Create pending ticket — agent graph runs over WebSocket /ws/{ticket_id} |
+| `POST` | `/tickets` | JWT | Create a pending ticket, which a worker picks up. Accepts an `Idempotency-Key` header |
 | `GET` | `/tickets/` | JWT | Last 20 tickets for the authenticated user |
 | `GET` | `/tickets/{id}` | JWT | Full ticket state by ID |
 | `WS` | `/ws/{ticket_id}` | — | Stream per-node status events in real time |
@@ -257,7 +269,11 @@ neuradesk/
 | `GET` | `/auth/sessions` | JWT | List active sessions for the current user |
 | `DELETE` | `/auth/sessions/{jti}` | JWT | Revoke a session by JTI (remote sign-out) |
 | `GET` | `/admin/stream` | JWT (query) | SSE stream of ticket events (admin) — durable, DB-backed, correct across multiple workers |
-| `GET` | `/health/deep` | — | Readiness probe — verifies DB, RAG index, and LLM provider config |
+| `GET` | `/health` | — | Liveness probe: `{"status": "ok"}` |
+| `GET` | `/health/deep` | Admin JWT or internal token | Database, Redis, queue age and worker heartbeat; 503 if any isn't OK |
+| `GET` | `/v2/audit/events`, `/v2/audit/verify`, `/v2/audit/export.csv` | Admin JWT | Your organisation's audit log, its integrity check and a CSV export |
+| `GET` | `/v2/dlq` | Admin JWT | Tickets the worker gave up on |
+| `POST` | `/v2/dlq/{id}/retry` | Admin JWT | Queue one of them again |
 | `GET` | `/.well-known/agent.json` | — | A2A Agent Card |
 | `POST` | `/tasks/send` | — | A2A synchronous knowledge-retrieval task |
 

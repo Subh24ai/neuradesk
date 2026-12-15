@@ -21,14 +21,11 @@ def processing_db_factory(monkeypatch, make_engine):
     """Isolated DB with one pending ticket for _process_ticket tests."""
     from sqlalchemy.orm import sessionmaker
 
-    import api.main as main_mod
-    import api.models as models_mod
     from api.models import OrganizationModel, TicketModel, UserModel
 
     def make(text: str):
         S = sessionmaker(autocommit=False, autoflush=False, bind=make_engine())
-        monkeypatch.setattr(main_mod, "SessionLocal", S)
-        monkeypatch.setattr(models_mod, "SessionLocal", S)
+        monkeypatch.setattr("core.db.session.SessionLocal", S)
         db = S()
         org = OrganizationModel(name="O", slug="o", invite_code="inv-o-1")
         db.add(org)
@@ -226,17 +223,18 @@ def test_single_requests_are_not_split(text: str) -> None:
 @pytest.mark.asyncio
 async def test_extra_requests_become_their_own_tickets(processing_db_factory) -> None:
     """The second request is queued as a new ticket and the employee is told."""
-    from api.main import _claim_ticket, _process_ticket
     from api.models import TicketModel
+    from worker import runs
 
     SessionLocal, tid = processing_db_factory("Reset my password and also install Slack on my laptop")
-    assert _claim_ticket(tid)
+    lease = runs.claim(tid)
+    assert lease
     retriever = MagicMock()
     retriever.search.return_value = []
     with patch("agents.intake_node.classify", side_effect=_classify_stub), \
          patch("agents.knowledge_node.get_retriever", return_value=retriever), \
          patch("agents.action_node._post_enterprise", new_callable=AsyncMock, return_value={"success": True}):
-        result = await _process_ticket(tid)
+        result = await runs.process(tid, lease)
     db = SessionLocal()
     try:
         tickets = db.query(TicketModel).all()

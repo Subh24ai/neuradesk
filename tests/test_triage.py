@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import json
+import threading
+from collections.abc import Iterator
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
@@ -11,9 +15,11 @@ from dspy.utils import DummyLM
 
 from dspy_modules.triage import (
     VALID_CATEGORIES,
+    ClassifierNotLoadedError,
     TriageClassifier,
     _get_classifier,
     classify,
+    load_classifier,
 )
 
 # ── Fixtures ──────────────────────────────────────────────────────────────────
@@ -151,40 +157,90 @@ class TestDestructiveCategories:
 
 
 class TestCompiledLoad:
-    """Tests for _get_classifier() compiled-file loading behaviour."""
+    """Loading triage_compiled.json: a failure is never silent."""
 
-    def test_compiled_program_loads_if_file_exists(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """_get_classifier() loads from triage_compiled.json without error."""
-        # Save an uncompiled classifier (no LM call — just module state).
-        save_path = tmp_path / "triage_compiled.json"
-        TriageClassifier().save(str(save_path))
+    @pytest.fixture(autouse=True)
+    def _not_loaded_yet(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Forget the classifier an earlier test loaded; it is kept for the life of the process."""
+        monkeypatch.setattr("dspy_modules.triage._classifier", None)
+        monkeypatch.setattr("dspy_modules.triage._compiled", False)
 
-        monkeypatch.setattr("dspy_modules.triage._COMPILED_PATH", save_path)
+    @pytest.fixture(params=["missing", "corrupt", "another DSPy version", "no examples"])
+    def broken_file(self, request: pytest.FixtureRequest, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Every way the compiled file has been seen to fail."""
+        path = tmp_path / "triage_compiled.json"
+        if request.param == "corrupt":
+            path.write_text("{ this is not valid json !!!", encoding="utf-8")
+        elif request.param == "another DSPy version":
+            path.write_text(json.dumps({"metadata": {"dependency_versions": {}}}), encoding="utf-8")
+        elif request.param == "no examples":
+            TriageClassifier().save(str(path))
+        monkeypatch.setattr("dspy_modules.triage._COMPILED_PATH", path)
 
-        loaded = _get_classifier()
-        assert loaded is not None
-        assert isinstance(loaded, TriageClassifier)
+    @pytest.mark.parametrize("mode", ["development", "production"])
+    def test_the_compiled_file_in_the_repo_loads(self, mode: str, monkeypatch: pytest.MonkeyPatch) -> None:
+        """With the installed DSPy, its worked examples are there."""
+        monkeypatch.setenv("APP_ENV", mode)
+        assert load_classifier() is True
+        assert len(_get_classifier().predict.demos) == 16
 
-    def test_missing_compiled_file_returns_uncompiled(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """_get_classifier() silently returns an uncompiled classifier when file absent."""
-        monkeypatch.setattr(
-            "dspy_modules.triage._COMPILED_PATH",
-            tmp_path / "does_not_exist.json",
-        )
-        classifier = _get_classifier()
-        assert isinstance(classifier, TriageClassifier)
+    def test_development_falls_back_and_says_so(self, broken_file: None) -> None:
+        """A developer can go on without it; the caller learns that it isn't loaded."""
+        assert load_classifier() is False
+        assert isinstance(_get_classifier(), TriageClassifier)
+        assert load_classifier() is False  # still, now that the fallback is in memory
 
-    def test_corrupted_compiled_file_falls_back_gracefully(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """A corrupt JSON file causes _get_classifier() to fall back, not crash."""
-        bad_file = tmp_path / "triage_compiled.json"
-        bad_file.write_text("{ this is not valid json !!!", encoding="utf-8")
+    def test_anywhere_else_it_is_an_error(self, broken_file: None, monkeypatch: pytest.MonkeyPatch) -> None:
+        """No ticket is classified with a shorter prompt than the one that was measured."""
+        monkeypatch.setenv("APP_ENV", "production")
+        with pytest.raises(ClassifierNotLoadedError):
+            load_classifier()
+        with pytest.raises(ClassifierNotLoadedError):
+            classify("I forgot my password")
 
-        monkeypatch.setattr("dspy_modules.triage._COMPILED_PATH", bad_file)
-        classifier = _get_classifier()
-        assert isinstance(classifier, TriageClassifier)
+
+# ── The installed DSPy and litellm, without a dummy model ─────────────────────
+
+
+@pytest.fixture
+def fake_groq() -> Iterator[str]:
+    """A local server that answers like Groq's chat API. Yields its base URL."""
+    answer = (
+        "[[ ## category ## ]]\naccount_lock\n\n[[ ## confidence ## ]]\n0.9\n\n"
+        "[[ ## reasoning ## ]]\nAsked to lock an account.\n\n[[ ## completed ## ]]"
+    )
+
+    class _Handler(BaseHTTPRequestHandler):
+        """Give the same answer to every request."""
+
+        def do_POST(self) -> None:
+            """Answer a chat completion."""
+            self.rfile.read(int(self.headers["content-length"]))
+            body = json.dumps({
+                "id": "x", "object": "chat.completion", "created": 1, "model": "test-model",
+                "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": answer}}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            }).encode()
+            self.send_response(200)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: object) -> None:
+            """Keep the test output quiet."""
+
+    server = HTTPServer(("127.0.0.1", 0), _Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{server.server_port}/v1"
+    server.shutdown()
+    server.server_close()
+
+
+def test_installed_litellm_can_call_groq(fake_groq: str) -> None:
+    """The installed litellm knows Groq and works with DSPy.
+
+    Every other test uses a dummy model, so they pass with a litellm that can't make a single call.
+    """
+    dspy.configure(lm=dspy.LM("groq/test-model", api_key="fake", api_base=fake_groq, cache=False, num_retries=0))
+    assert classify("Please lock this account")[0] == "account_lock"

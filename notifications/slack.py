@@ -3,8 +3,9 @@
 import httpx
 import structlog
 
-from api.models import OrgConfigModel, SessionLocal
 from core.config import get_settings
+from core.db.models import OrgConfigModel
+from core.db.session import new_session
 
 _cfg = get_settings()
 
@@ -19,7 +20,7 @@ def org_webhook_url(org_id: str | None) -> str | None:
     """
     if not org_id:
         return None
-    db = SessionLocal()
+    db = new_session()
     try:
         config = db.get(OrgConfigModel, org_id)
         return config.slack_webhook_url if config else None
