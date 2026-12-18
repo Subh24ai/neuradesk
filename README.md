@@ -19,28 +19,38 @@ NeuraDesk routes every incoming ticket through four specialized LangGraph agents
 
 ## Architecture
 
+The system runs as two services. The **API** accepts requests and never runs an agent or an LLM. The **worker** runs the agents. They are joined by a Postgres outbox and Redis Streams, so a ticket is never lost if Redis or the worker goes down.
+
 ```mermaid
-graph TD
-    A([Employee]) -->|text or screenshot| B[Intake Agent<br/>Vision OCR · DSPy triage · 9 categories]
-    B -->|category + confidence| C[Knowledge Agent<br/>FAISS + BM25 + cross-encoder RAG]
-    C -->|grounded resolution| D[Action Agent<br/>ITSM · HR · IAM APIs]
+flowchart TD
+    EMP([Employee<br/>role: member]) & ADM([Admin<br/>role: admin]) -->|HTTPS · JWT| WEB[Web app<br/>React · TypeScript · Vite]
+    EXT([External agents]) -.->|A2A HTTP/SSE| API
+    WEB -->|REST · rate-limited in Redis| API[API · FastAPI<br/>auth · tickets · admin · audit · DLQ · health]
 
-    D -->|destructive intent| GATE{Confirmation gate<br/>access_revoke · account_lock · account_delete}
-    GATE -->|confirmed| IAM[IAM API<br/>bearer auth · audit log]
-    IAM -->|executed| E
-    GATE -->|cancelled| G
+    API -->|"one transaction:<br/>ticket + audit event + outbox"| PG[(PostgreSQL 16<br/>tenants by org_id · hash-chained audit)]
+    PG -->|outbox relay| RS[(Redis Streams<br/>queue · dead letters)]
+    RS -->|lease · ack after commit| WK
 
-    D -->|resolved| E([Ticket resolved<br/>WebSocket · LangSmith trace])
-    D -->|low confidence · unknown · cross-user request · API error| F[Escalation Agent]
-    F -->|structured handoff| G([Human queue<br/>email · Slack])
+    subgraph WK[Worker · python -m worker]
+        B[Intake<br/>DSPy triage · Groq vision] --> C[Knowledge<br/>FAISS + BM25 + cross-encoder]
+        C --> D[Action<br/>confirmation gate for destructive actions]
+        B & C & D -->|unsafe · unclear · someone else's account| F[Escalation]
+    end
 
-    C -.->|A2A HTTP/SSE| EXT1([External agent])
-    C -.->|MCP stdio| EXT2([Claude Desktop])
+    WK -->|state, audit| PG
+    WK -->|LLM calls| LLM[Groq · Anthropic · OpenAI]
+    D -->|idempotency key| ENT[Enterprise APIs<br/>ITSM · HR · IAM]
+    F -->|handoff| HUM([Human queue<br/>email · Slack])
+    WK -.->|live events · Redis pub/sub| API
+    API -.->|WebSocket timeline · SSE admin feed| WEB
+    KB[[mcp_server.py]] -.->|MCP stdio| CD([Claude Desktop])
 ```
 
 **Key:**
-- Solid arrows — primary ticket flow
-- Dashed arrows — external protocol surfaces
+- Solid arrows — the path a ticket takes
+- Dashed arrows — live updates and external protocol surfaces
+
+A worker that crashes mid-ticket is recovered by the reconciler. Messages that keep failing go to the dead-letter queue, where an admin can retry them with their original idempotency key.
 
 | Agent | Role |
 |---|---|
@@ -61,6 +71,8 @@ graph TD
 | API | FastAPI 0.115, WebSocket streaming, structlog |
 | Auth | JWT (PyJWT) + bcrypt, 8-hour sessions |
 | Database | PostgreSQL, SQLAlchemy 2.0 `mapped_column` |
+| Queue | Postgres outbox → Redis Streams (consumer groups, leases, dead-letter queue) |
+| Audit | Hash-chained `audit_events` (SHA-256), verify and CSV export at `/v2/audit` |
 | Cloud | GCP Cloud Run, Docker, docker-compose |
 | Testing | pytest, RAGAS evaluation suite |
 
