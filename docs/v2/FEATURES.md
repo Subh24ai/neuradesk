@@ -11,8 +11,9 @@ NeuraDesk v2 turns a fixed four-step pipeline with mock APIs into a governed age
 - **v2.0** ships before the public deploy. It is the minimum for "real-world ready".
 - **v2.1** follows within weeks of launch.
 - **Later** is nice to have.
+- **Incident track** and **Deployment phase** come after v2.0 (Decision 12).
 
-The spec lists 129 features. 103 were first tagged v2.0. Decision 1 moved 9 and option D (Decision 10) moved 33 more, so **v2.0 is now 61 features**, 22 of them in a slimmed form. See "Release changes under option D" at the end. That is a large launch: my estimate is 6–10 weeks of full-time work even with Claude Code. Open question 1 proposes what to move to v2.1.
+The spec lists 129 features. 103 were first tagged v2.0. Decision 1 moved 9 and option D (Decision 10) moved 33 more, so v2.0 became 61 features. Decision 12 then moved 9 out and added 5, so **v2.0 is now 57 features**, 21 of them in a slimmed form. See "Release changes under option D" and "Changes by Decision 12" at the end. That is a large launch: my estimate is 6–10 weeks of full-time work even with Claude Code. Open question 1 proposes what to move to v2.1.
 
 **Principles every feature must follow:**
 
@@ -46,11 +47,11 @@ Tickets and incidents arrive from people and from machines; every channel become
 | ID | Feature | Release |
 | --- | --- | --- |
 | C1 | Web portal chat (existing), now multi-turn: the AI can ask clarifying questions and the requester answers in the same thread | v2.1 (option D) |
-| C2 | Monitoring alert webhook (Prometheus Alertmanager, Grafana) creates an incident with the alert payload | v2.0 |
+| C2 | Monitoring alert webhook (Prometheus Alertmanager, Grafana) creates an incident with the alert payload | Incident track (Decision 12) |
 | C3 | ServiceNow-originated tickets: new incidents and requests in ServiceNow are pulled in (webhook or polling) and worked by NeuraDesk | v2.1 (Decision 1) |
 | C4 | Public REST API with API keys for creating tickets programmatically | v2.1 (option D) |
 | C5 | Slack app: raise a ticket with a slash command, get updates, answer questions, approve in Slack | v2.1 |
-| C6 | Email-to-ticket: inbound mailbox creates tickets; replies continue the thread | v2.1 |
+| C6 | Email-to-ticket: inbound mailbox creates tickets; replies continue the thread | v2.0 (Decision 12) |
 | C7 | Microsoft Teams app | Later |
 | C8 | Normalised event schema and queue: every channel produces the same event; webhooks verify signatures and de-duplicate by external ID | v2.0 |
 | C9 | Alert de-duplication and grouping: repeated alerts for the same service attach to one open incident | v2.1 (Decision 1) |
@@ -66,7 +67,7 @@ v2 replaces the fixed pipeline with a supervisor and domain agents that choose t
 | --- | --- | --- |
 | A1 | Supervisor agent: classifies the event, picks the domain agent, holds the overall plan | v2.1 (option D) |
 | A2 | Service-desk agent: access, passwords, accounts, software, HR requests; plans and calls tools itself | v2.0 (slim) |
-| A3 | Incident agent: diagnoses alerts from metrics, logs and CMDB, proposes remediation | v2.0 |
+| A3 | Incident agent: diagnoses alerts from metrics, logs and CMDB, proposes remediation | Incident track (Decision 12) |
 | A4 | Knowledge agent: answers how-to and policy questions with citations (existing, upgraded) | v2.1 (option D) |
 | A5 | Standard loop for every agent: observe → reason → plan → policy check → act → validate → report | v2.0 |
 | A6 | Plans are structured objects (ordered steps, tool, arguments, expected effect, rollback step), shown to humans before risky steps | v2.0 |
@@ -91,10 +92,10 @@ Every action goes through an MCP tool server with a declared schema, risk class 
 | T2 | Connector framework: per-org connector config, credentials in a secret manager, health check per connector, enable/disable | v2.1 (option D) |
 | T3 | ServiceNow (free developer instance): create/update incidents and requests, comments, CMDB CI lookup, change requests | v2.0 (slim) |
 | T4 | Identity provider, one real (Okta developer org or Microsoft Entra ID test tenant; confirm free availability): reset password, unlock, group membership grant/revoke | v2.0 (slim) |
-| T5 | Kubernetes tools on the sandbox cluster: get status, logs, rollout restart, scale, rollback deployment | v2.0 |
+| T5 | Kubernetes tools on the sandbox cluster: get status, logs, rollout restart, scale, rollback deployment | Incident track (Decision 12) |
 | T6 | Ansible runner: run approved playbooks from a catalogue against sandbox hosts, with check mode (dry run) first | v2.1 (option D) |
 | T7 | PowerShell (pwsh) runner: run approved scripts from a catalogue, parameters validated | v2.1 (option D) |
-| T8 | Observability tools: query Prometheus metrics and Loki logs for a service and time window | v2.0 (slim) |
+| T8 | Observability tools: query Prometheus metrics and Loki logs for a service and time window | Incident track (Decision 12) |
 | T9 | Terraform: read state and run `plan` only, to explain drift; never `apply` | v2.1 |
 | T10 | Slack and email notifications (existing, moved behind the tool registry) | v2.1 (option D) |
 | T11 | Jira Service Management connector | Later |
@@ -128,7 +129,7 @@ This is the part interviewers probe hardest: a policy engine decides what may ru
 | ID | Feature | Release |
 | --- | --- | --- |
 | S1 | Policy engine: every planned step is scored (tool risk class × target sensitivity × blast radius) and gets a decision: auto, confirm by requester, approve by approver, or deny | v2.0 |
-| S2 | Per-org policy config replaces the global lists in core/config.py: catalogue, low-risk list, sensitive resources, approver per resource | v2.0 (slim) |
+| S2 | Per-org policy config replaces the global lists in core/config.py: catalogue, low-risk list, sensitive resources, approver per resource | v2.0 (full, edited in U7; Decision 12) |
 | S3 | Per-agent tool permissions: each agent has an allow-list and scope (e.g. incident agent: sandbox namespace only); enforced in the executor | v2.0 |
 | S4 | Approval workflow: approval cards with plan, risk reason, diff and rollback; approve, decline or edit; expiry with escalation; separation of duties | v2.0 (slim) |
 | S5 | Multi-step approvals (owner, then security) for irreversible actions | v2.1 |
@@ -144,6 +145,9 @@ This is the part interviewers probe hardest: a policy engine decides what may ru
 | S15 | Explainability: every decision shows sources used, policy rule applied and plan; available to requester and auditor | v2.0 (slim) |
 | S16 | Red-team test suite: injection, cross-tenant, privilege escalation and social-engineering tickets run in CI | v2.0 (slim) |
 | S17 | Model cards and a governance doc describing models, limits, data use and approval rules | v2.1 (option D) |
+| S18 | Tenant isolation in the database: Postgres row-level security on every tenant table; the app's role doesn't own the tables; no org setting returns no rows | v2.0 (Decision 12) |
+| S19 | Sessions: a 15-minute access token held in memory and a rotating refresh token in an httpOnly, Secure, SameSite cookie with CSRF protection; a reused refresh token ends every session of that user | v2.0 (Decision 12) |
+| S20 | Sign-in with Google and Microsoft (OIDC through Authlib) for existing or invited users. SAML and SCIM through WorkOS only when a customer asks; TOTP later | v2.0 (Decision 12; SAML, SCIM and TOTP later) |
 
 ## LLM platform and evaluation
 
@@ -190,9 +194,9 @@ One web app with a view per role; each screen lists the features it surfaces.
 | U2 | Live agent timeline | R1, R2 | Each step: thinking summary, tool call, policy decision, approval wait, validation result; reconnect-safe | v2.1 (option D) |
 | U3 | Analyst console | R2 | Queue with SLA timers and filters, takeover, plan editor, internal notes, resolve | v2.1 (option D) |
 | U4 | Approvals inbox | R3 | Pending approvals with plan, risk, dry-run diff, rollback; approve, decline, edit; history | v2.0 |
-| U5 | Incident view | R2 | Alert, linked CI, metrics/log snippets, diagnosis, remediation plan, validation | v2.0 (slim) |
+| U5 | Incident view | R2 | Alert, linked CI, metrics/log snippets, diagnosis, remediation plan, validation | Incident track (Decision 12) |
 | U6 | Admin: connectors | R4 | Add, test, enable connectors; credential status (never the secret) | v2.1 (option D) |
-| U7 | Admin: policies and catalogue | R4 | Resource catalogue, sensitivity, approvers, low-risk list, agent permissions, kill switch | v2.1 (option D) |
+| U7 | Admin: policies and catalogue | R4 | Resource catalogue, sensitivity, approvers, low-risk list, agent permissions, kill switch | v2.0 (slim, Decision 12) |
 | U8 | Admin: knowledge | R4 | Upload, versions, quarantined documents, gap list, drafts to approve | v2.1 (option D) |
 | U9 | Admin: users and roles | R4 | Invite, roles, API keys, sessions | v2.1 (option D) |
 | U10 | Admin: budget and usage | R4 | Spend vs budget, cost per ticket, model mix | v2.1 (Decision 1) |
@@ -209,20 +213,20 @@ The single process becomes separate services defined in code, deployed through a
 | --- | --- | --- |
 | P1 | Split services: API, worker(s), MCP tool servers, frontend; each its own container | v2.0 |
 | P2 | Durable queue (Redis Streams or GCP Pub/Sub) between API and workers, with retries and a dead-letter queue | v2.0 |
-| P3 | Managed Postgres (Cloud SQL) with pgvector, automated backups and a tested restore | v2.0 |
-| P4 | Terraform for all GCP resources (network, Cloud SQL, Redis, Secret Manager, run/cluster, IAM, budgets) | v2.0 (slim) |
-| P5 | Kubernetes: a k3s (or GKE) cluster for the sandbox app and runners, deployed with Helm; Ansible bootstraps the cluster hosts | v2.0 |
-| P6 | Secret Manager for every credential; no secrets in env files in images | v2.0 |
-| P7 | Environments: local (docker-compose), staging, production; same images promoted | v2.0 (slim) |
-| P8 | CI/CD: lint, types (mypy per package), tests, eval gate, image scan, migrations, deploy to staging, smoke tests, promote to production | v2.0 |
-| P9 | Deploy rollback: failed smoke tests roll back automatically; database migrations reversible | v2.0 |
+| P3 | Managed Postgres (Cloud SQL) with pgvector, automated backups and a tested restore | Deployment phase (Decision 12) |
+| P4 | Terraform for all GCP resources (network, Cloud SQL, Redis, Secret Manager, run/cluster, IAM, budgets) | Deployment phase (Decision 12) |
+| P5 | Kubernetes: a k3s (or GKE) cluster for the sandbox app and runners, deployed with Helm; Ansible bootstraps the cluster hosts | Incident track (Decision 12) |
+| P6 | Secret Manager for every credential; no secrets in env files in images | v2.0 (slim: local secret backend; Secret Manager in the deployment phase) |
+| P7 | Environments: local (docker-compose), staging, production; same images promoted | v2.0 (slim: local; production in the deployment phase) |
+| P8 | CI/CD: lint, types (mypy per package), tests, eval gate, image scan, migrations, deploy to staging, smoke tests, promote to production | v2.0 (slim: CI on pull requests; deploy jobs in the deployment phase) |
+| P9 | Deploy rollback: failed smoke tests roll back automatically; database migrations reversible | v2.0 (slim: reversible migrations; deploy rollback in the deployment phase) |
 | P10 | Rate limiting and abuse protection at the edge (per IP, per org, per API key) | v2.0 (slim) |
 | P11 | Autoscaling workers on queue depth | v2.1 |
 | P12 | Disaster recovery runbook with tested restore time | v2.1 |
 | D1 | Public demo org created per visitor, seeded with users, KB, catalogue and a separate approver account so approvals work | v2.1 (option D) |
-| D2 | Sandbox app on the cluster with chaos buttons (kill pod, bad deploy, memory leak, full disk, failing dependency) that raise real alerts | v2.0 (slim) |
+| D2 | Sandbox app on the cluster with chaos buttons (kill pod, bad deploy, memory leak, full disk, failing dependency) that raise real alerts | Incident track (Decision 12) |
 | D3 | Demo limits: actions only touch sandbox systems, per-visitor caps on tickets and LLM spend, demo orgs deleted after a set time | v2.0 |
-| D4 | Guided demo script: three scenarios (password reset, sensitive access with approval, incident auto-remediation) | v2.0 (slim) |
+| D4 | Guided demo script: three scenarios (password reset, sensitive access with approval, incident auto-remediation) | v2.0 (slim: three service-desk scenarios, Decision 12) |
 
 ## Open questions
 
@@ -247,11 +251,24 @@ Status: proposed by Claude, reviewed by Subhash. Edit any line before handing th
 3. **Identity provider:** Okta Integrator Free Plan org (Okta's free developer org; not licensed for production, so it backs the demo and sandbox only).
 4. **Runtime:** API and workers on Cloud Run (CPU always allocated, min 1 instance for workers). Kubernetes (k3s on one GCP VM, bootstrapped by Ansible) hosts only the sandbox app and the Ansible/PowerShell/kubectl runners.
 5. **Queue:** Redis Streams, with a dead-letter stream. Redis also serves caching and rate limits.
-6. **Models and budget:** primary provider TO FILL; fallback provider TO FILL; monthly LLM cap TO FILL; monthly cloud cap TO FILL. All four are configuration values, never hard-coded.
+6. **Models and budget:** all of these are configuration values, never hard-coded (RC-19).
+    - Triage: Groq `openai/gpt-oss-20b` (Dec 18, 2026).
+    - Fallback: the same model from a second provider, so the compiled DSPy prompt behaves the same. Which provider is chosen in B3. A different model family needs its own eval.
+    - Planning: chosen by the B3 eval run, not by brand.
+    - Monthly LLM cap: $50 during development; $20 for the one paid eval run in B3. Check current per-token prices before setting them.
+    - Monthly cloud cap: TO FILL (set at the deployment phase).
 7. **Earlier design:** the earlier v2 material (V2_DESIGN.md and planning docs from reverted PR #1, its ADRs and roadmap, `~/Downloads/neuradesk-v2-docs.zip`, the private pre-v2 status audit) is input. This file wins on conflicts unless RECONCILE.md argues otherwise and Subhash agrees.
 8. **Taxonomy:** Claude Code drafts the request and incident categories in ARCHITECTURE.md; Subhash approves before implementation.
 9. **Demo data:** synthetic users, resources and KB only. No real personal data anywhere in demo orgs or fixtures.
-10. **Option D (Dec 15, 2026):** v2.0 is capped at 8 weeks (40 working days). It is one real incident story (alert → diagnosis with ServiceNow CMDB → plan → policy → approval → Kubernetes fix → validation or rollback → audit) plus one Okta service-desk flow, with the LLM gateway, a deterministic eval gate, telemetry and CI/CD. Everything else moves to v2.1. Milestones B1–B11 are in ROADMAP.md.
+10. **Option D (Dec 15, 2026):** v2.0 is capped at 8 weeks (40 working days). It is one real incident story (alert → diagnosis with ServiceNow CMDB → plan → policy → approval → Kubernetes fix → validation or rollback → audit) plus one Okta service-desk flow, with the LLM gateway, a deterministic eval gate, telemetry and CI/CD. Everything else moves to v2.1. Milestones B1–B11 are in ROADMAP.md. **Amended by Decision 12.**
+11. **No deployment until v2.0 is accepted (Dec 15, 2026):** nothing is deployed until v2.0 is complete and passes the B12 acceptance test locally. v1 is taken offline and every secret rotated (M0). Development runs locally (docker-compose, k3d) against the real Okta org, ServiceNow PDI and Grafana Cloud. Infrastructure as code is written and validated but not applied. Replaces Decision 2. (Decision 12: telemetry stays local until deployment, and k3d belongs to the incident track.)
+12. **Service-desk focus (Dec 18, 2026):** v2.0 is an IT and HR service desk a company could use. Still 40 working days, now 57 features in 13 milestones (ROADMAP §0).
+    - Moved to an incident track after v2.0: A3, C2, T5, T8, U5, D2, P5, and T3's CMDB part (old B7 and half of old B8).
+    - Moved to the deployment phase: P3, P4, and the cloud parts of P6, P7, P8 and P9 (old B10).
+    - Added: S18 row-level security on every tenant table (B5a), S19 short sessions with a refresh cookie and S20 Google and Microsoft sign-in (B13), C6 inbound email (B14), U7 slim policy screen with full S2 (B5b), and frontend smoke tests in CI (B9).
+    - Telemetry runs in a local `grafana/otel-lgtm` container until deployment; then only the exporter address changes to Grafana Cloud.
+    - Not chosen for now: Kafka (Redis Streams, then managed Redis, then Pub/Sub behind the existing relay module), TOTP, and SAML or SCIM (WorkOS, only when a customer asks).
+    - Non-code launch work is tracked in docs/v2/GAPS_FOR_LAUNCH.md.
 
 ## Release changes under option D
 
@@ -273,15 +290,13 @@ Status: proposed by Claude, reviewed by Subhash. Edit any line before handing th
 
 C3, C9, A13, K6, S7, S8, O7, U10, U11.
 
-### v2.0 features in slimmed form (22)
+### v2.0 features in slimmed form (21 after Decision 12)
 
 | Feature | v2.0 scope |
 | --- | --- |
 | A2 | One flow: grant or remove Okta group membership for a catalogue resource (auto for low sensitivity, approval otherwise) |
-| T3 | Incident create, update and resolve; CMDB CI get and search. No requests or change records |
+| T3 | Ticketing: create and update incidents and requests, add comments. No CMDB and no change records (Decision 12; the CMDB part is in the incident track) |
 | T4 | User get; group add member, remove member and list members |
-| T8 | Prometheus queries only; pod logs come from T5. Loki waits for v2.1 |
-| S2 | Per-org resource catalogue (Okta group, sensitivity, auto-grant, named approver) and policy document, managed through the admin API; no screen |
 | S4 | Approve and decline with hash binding, separation of duties and expiry; no plan editing |
 | S9 | Automatic rollback after failed validation; no admin-triggered rollback |
 | S11 | Kill switch through the admin API; no screen |
@@ -290,13 +305,14 @@ C3, C9, A13, K6, S7, S8, O7, U10, U11.
 | L3 | Per-call cost records and a per-org hard limit; soft-limit alert only |
 | L7 | Deterministic suites only: action correctness on recorded plans, policy decisions, runbook retrieval |
 | O3, O4, O5 | Core metrics, one Grafana Cloud dashboard, four alerts (queue age, error rate, provider down, audit chain broken) |
-| U5 | Incident panel on the approval card and ticket detail, not a separate screen |
+| U7 | One admin screen for the catalogue, sensitivity, approvers and low-risk list; agent permissions and the kill switch stay API-only (Decision 12) |
 | U13 | One landing page with the guided script and seat queue |
-| P4 | Terraform for Cloud SQL, the k3s VM, Redis on the VM, Secret Manager, Cloud Run, IAM and a budget alert |
-| P7 | Local and production; no staging |
+| P6 | Local secret backend; Secret Manager in the deployment phase (Decision 12) |
+| P7 | Local only in v2.0; production in the deployment phase (Decision 12) |
+| P8 | CI on pull requests, frontend tests included; deploy jobs in the deployment phase (Decision 12) |
+| P9 | Reversible migrations; deploy rollback in the deployment phase (Decision 12) |
 | P10 | App-level limits per IP and org, backed by Redis; no edge limits |
-| D2 | Two chaos scenarios: kill pod (auto restart) and bad deploy (rollback with approval) |
-| D4 | Three scenarios: the two incidents and the Okta group grant |
+| D4 | Three service-desk scenarios: an automatic Okta group grant, a sensitive grant approved by a second person, and an emailed ticket handed off to a ServiceNow request (Decision 12) |
 
 ### Pulled back from v2.1 into v2.0
 
@@ -308,4 +324,13 @@ None. I checked each v2.1 feature a v2.0 feature might depend on:
 - **S7 change records:** not required for the story (RC-13).
 - **A14 user context:** approvers are named per resource, with the approver group as fallback (Q7).
 - **R2 analyst:** hand-offs go to the existing admin queue and the ServiceNow incident's assignment group.
-11. **No deployment until v2.0 is accepted (Dec 15, 2026):** nothing is deployed until v2.0 is complete and passes the B12 acceptance test locally. v1 is taken offline and every secret rotated (M0). Development runs locally (docker-compose, k3d) against the real Okta org, ServiceNow PDI and Grafana Cloud. Infrastructure as code is written and validated but not applied. Replaces Decision 2.
+
+### Changes by Decision 12 (Dec 18, 2026)
+
+| Change | Features |
+| --- | --- |
+| Moved to the incident track (after v2.0) | A3, C2, T5, T8, U5, D2, P5; T3's CMDB part |
+| Moved to the deployment phase (after v2.0) | P3, P4; the cloud parts of P6, P7, P8 and P9 |
+| Added to v2.0 | S18, S19, S20 (new), C6 (from v2.1), U7 slim (from v2.1) |
+| Widened in v2.0 | S2 (no longer slim), T3 (ticketing instead of incidents and CMDB), D4 (service-desk scenarios) |
+| Count | 61 − 9 + 5 = **57** |

@@ -12,14 +12,16 @@ Read these before any v2 work. If code and these docs disagree, stop and ask.
 - docs/v2/FEATURES.md: features (IDs such as A5, S1, T4), principles, decisions
 - docs/v2/RECONCILE.md: conflicts with the earlier design, open questions
 - docs/v2/ARCHITECTURE.md, DATA_MODEL.md, API.md: the design
-- docs/v2/ROADMAP.md: plan of record is option D, milestones B1–B11 (§0), with
+- docs/v2/ROADMAP.md: plan of record is option D as amended by Decision 12,
+  milestones B1–B14 (§0; B7 and B10 moved out to §0.5), with
   their order, tests and exit checks. M1–M26 (§2–§3) are the v2.1 reference
 - docs/audit/ and the pre-v2 status audit are private and gitignored: never
   `git add` them. Nothing in v2 depends on them
 
 ## Session rule: one milestone per session
-- v2.0 is option D: 61 features, hard cap 40 working days. Features tagged
-  v2.1 in FEATURES.md are out of scope; don't build them early.
+- v2.0 is option D as amended by Decision 12: 57 features, hard cap 40 working
+  days. Features tagged v2.1, Later, Incident track or Deployment phase in
+  FEATURES.md are out of scope; don't build them early.
 - Each session works on exactly one ROADMAP milestone, named at session start.
   Never start the next milestone, even if this one finishes early.
 - Check the milestone's entry conditions first (dependencies merged, questions
@@ -103,13 +105,15 @@ Read these before any v2 work. If code and these docs disagree, stop and ask.
 
 ## Stack
 - Python 3.11, FastAPI, LangGraph (Postgres checkpointer), DSPy (triage)
-- LLM gateway: LiteLLM as a library; providers and budgets are config (TO FILL)
+- LLM gateway: LiteLLM as a library; providers and budgets are config
+  (FEATURES.md Decision 6; never a default in code)
 - PostgreSQL 16 everywhere, tests included (Cloud SQL in production; pgvector
   from v2.1), Redis Streams on the k3s VM (single point of failure), Alembic
 - MCP tool servers (Streamable HTTP): servicenow, okta, notify, knowledge,
   kubernetes, ansible, powershell, observability; mocks for tests
 - React + TypeScript + Vite frontend
-- OpenTelemetry (vendor-neutral OTLP) to Grafana Cloud free tier; LangSmith
+- OpenTelemetry (vendor-neutral OTLP) to a local grafana/otel-lgtm container until
+  deployment, then Grafana Cloud free tier (Decision 12); LangSmith
   (redacted); Prometheus/Alertmanager for the sandbox; Terraform, Ansible, Helm
 - Cloud Run for api, worker and MCP servers; k3s VM for the sandbox and runners
 

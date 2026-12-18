@@ -562,7 +562,7 @@ flowchart LR
 - **Dashboards [O4]:** platform health, agent performance, cost; JSON files in `infra/grafana/`.
 - **Alerts [O5]:** queue age > 2 min, 5xx rate > 2 %, provider circuit open, org budget > 80 %, chain verify failed (verified hourly). They route to Slack and email.
 - **Incident log [O8]:** `docs/INCIDENTS.md`, in the format of ZIP DEV_WORKFLOW §11.
-- **Telemetry backend (Q2):** Grafana Cloud free tier. API, worker and MCP servers export OTLP straight to it; no collector runs in v2.0.
+- **Telemetry backend (Q2):** Grafana Cloud free tier at deployment. API, worker and MCP servers export OTLP straight to it. **Until deployment (Decision 12)** they export to a local `grafana/otel-lgtm` container in docker-compose instead: no account, no data leaving the Mac, and the same OpenTelemetry code; only the exporter address changes.
   - **Free-tier limits** (grafana.com/pricing, checked Dec 15, 2026): 10k active metric series, 50 GB of logs and 50 GB of traces a month, 14-day retention, 3 active users.
   - **Staying inside them:** metrics carry no per-ticket or per-user labels. Traces are sampled at 100 % for errors and approvals and at 20 % otherwise once traffic grows.
   - **Retention:** at 14 days, telemetry is short-term only. The audit chain in Postgres is the long-term record.
