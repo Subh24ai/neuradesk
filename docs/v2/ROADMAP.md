@@ -66,7 +66,7 @@ What the plan does about it: Subhash signs in to the Okta org in the same weekly
 |---|---|---|---|---|---|---|
 | M0 | Take v1 offline and rotate secrets (Subhash runs it) | Decision 11 | outside the cap | — | — | Done (2026-12-15) |
 | B1 | Postgres-only stack, CI baseline, no mocks in production | P7 (local), P8 (part), P9 (part), T13 | 3 | M1 | M0 merge | Done: merged in PR #7, CI green |
-| B2 | Hash-chained audit, queue, worker split | S10, S13, O2, P1, P2, C8, P10 (slim) | 4 | M3 + M4 | B1 | Built on `v2/b2`; not pushed, so no CI run yet |
+| B2 | Hash-chained audit, queue, worker split | S10, S13, O2, P1, P2, C8, P10 (slim) | 4 | M3 + M4 | B1 | Done: merged in PR #8, CI green |
 | B3 | LLM gateway, telemetry, deterministic eval gate | L1, L2, L3 (slim), L5, L6, O9, O1, O3, O4, O5 (slim), O8, L7 (slim), L8, S16 (harness) | 4 | M5 + M6 + M7 | B2 | Not started |
 | B4 | Run engine, tool registry, executor | A5, A6, A9, A10, A12, T1, T14, S3, S12, P6 (local) | 5 | M8 + M9 | B3 | Not started |
 | B5 | Roles, policy engine, approvals, kill switch, rollback | R1, R3, R4, S1, S2 (slim), S4 (slim), S9 (slim), S11 (slim), S15 (slim) | 4 | M2 (roles only) + M10 | B4 | Not started |

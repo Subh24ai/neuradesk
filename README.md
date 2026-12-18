@@ -19,28 +19,38 @@ NeuraDesk routes every incoming ticket through four specialized LangGraph agents
 
 ## Architecture
 
+The system runs as two services. The **API** accepts requests and never runs an agent or an LLM. The **worker** runs the agents. They are joined by a Postgres outbox and Redis Streams, so a ticket is never lost if Redis or the worker goes down.
+
 ```mermaid
-graph TD
-    A([Employee]) -->|text or screenshot| B[Intake Agent<br/>Vision OCR · DSPy triage · 9 categories]
-    B -->|category + confidence| C[Knowledge Agent<br/>FAISS + BM25 + cross-encoder RAG]
-    C -->|grounded resolution| D[Action Agent<br/>ITSM · HR · IAM APIs]
+flowchart TD
+    EMP([Employee<br/>role: member]) & ADM([Admin<br/>role: admin]) -->|HTTPS · JWT| WEB[Web app<br/>React · TypeScript · Vite]
+    EXT([External agents]) -.->|A2A HTTP/SSE| API
+    WEB -->|REST · rate-limited in Redis| API[API · FastAPI<br/>auth · tickets · admin · audit · DLQ · health]
 
-    D -->|destructive intent| GATE{Confirmation gate<br/>access_revoke · account_lock · account_delete}
-    GATE -->|confirmed| IAM[IAM API<br/>bearer auth · audit log]
-    IAM -->|executed| E
-    GATE -->|cancelled| G
+    API -->|"one transaction:<br/>ticket + audit event + outbox"| PG[(PostgreSQL 16<br/>tenants by org_id · hash-chained audit)]
+    PG -->|outbox relay| RS[(Redis Streams<br/>queue · dead letters)]
+    RS -->|lease · ack after commit| WK
 
-    D -->|resolved| E([Ticket resolved<br/>WebSocket · LangSmith trace])
-    D -->|low confidence · unknown · cross-user request · API error| F[Escalation Agent]
-    F -->|structured handoff| G([Human queue<br/>email · Slack])
+    subgraph WK[Worker · python -m worker]
+        B[Intake<br/>DSPy triage · Groq vision] --> C[Knowledge<br/>FAISS + BM25 + cross-encoder]
+        C --> D[Action<br/>confirmation gate for destructive actions]
+        B & C & D -->|unsafe · unclear · someone else's account| F[Escalation]
+    end
 
-    C -.->|A2A HTTP/SSE| EXT1([External agent])
-    C -.->|MCP stdio| EXT2([Claude Desktop])
+    WK -->|state, audit| PG
+    WK -->|LLM calls| LLM[Groq · Anthropic · OpenAI]
+    D -->|idempotency key| ENT[Enterprise APIs<br/>ITSM · HR · IAM]
+    F -->|handoff| HUM([Human queue<br/>email · Slack])
+    WK -.->|live events · Redis pub/sub| API
+    API -.->|WebSocket timeline · SSE admin feed| WEB
+    KB[[mcp_server.py]] -.->|MCP stdio| CD([Claude Desktop])
 ```
 
 **Key:**
-- Solid arrows — primary ticket flow
-- Dashed arrows — external protocol surfaces
+- Solid arrows — the path a ticket takes
+- Dashed arrows — live updates and external protocol surfaces
+
+A worker that crashes mid-ticket is recovered by the reconciler. Messages that keep failing go to the dead-letter queue, where an admin can retry them with their original idempotency key.
 
 | Agent | Role |
 |---|---|
@@ -61,6 +71,8 @@ graph TD
 | API | FastAPI 0.115, WebSocket streaming, structlog |
 | Auth | JWT (PyJWT) + bcrypt, 8-hour sessions |
 | Database | PostgreSQL, SQLAlchemy 2.0 `mapped_column` |
+| Queue | Postgres outbox → Redis Streams (consumer groups, leases, dead-letter queue) |
+| Audit | Hash-chained `audit_events` (SHA-256), verify and CSV export at `/v2/audit` |
 | Cloud | GCP Cloud Run, Docker, docker-compose |
 | Testing | pytest, RAGAS evaluation suite |
 
@@ -161,6 +173,9 @@ All commands run from the repo root (`neuradesk/`) unless noted.
 
 **Every day — start the app (4 terminals)**
 ```bash
+# First, Postgres and Redis (they run in the background until you stop them)
+docker compose up -d --wait db redis
+
 # Terminal 1 — mock enterprise APIs (port 8001)
 source .venv/bin/activate
 uvicorn services.enterprise_api:app --port 8001
@@ -176,7 +191,20 @@ python -m worker
 # Terminal 4 — frontend (port 3000)
 cd frontend && npm run dev
 ```
-Open **http://localhost:3000**. Stop any terminal with `Ctrl + C`.
+Open **http://localhost:3000**.
+
+**Stop the app**
+```bash
+# Ctrl + C in Terminals 1–4, then:
+docker compose stop db redis          # stop Postgres and Redis; your data is kept
+```
+
+**Or everything in Docker (one command instead of the 4 terminals)**
+```bash
+make dev                              # Postgres, Redis, migrations, backend, worker, mock APIs, frontend
+make down                             # stop it all; the database volume is kept
+```
+Stop Terminals 1–4 first, or their ports clash with the containers.
 
 **After `git pull` (new code)**
 ```bash
@@ -190,7 +218,7 @@ Then restart Terminals 1–4.
 **Database**
 ```bash
 docker compose up -d --wait db redis  # start Postgres and Redis
-docker ps                             # should show neuradesk-db-1 "(healthy)"
+docker ps                             # neuradesk-db-1 and neuradesk-redis-1 should be "(healthy)"
 python -m scripts.migrate_db          # safe for empty, old or current databases
 alembic current                       # which migration the database is at
 ```
@@ -220,6 +248,7 @@ python tests/load_test.py             # load test (start Terminals 1–3 first)
 | `DATABASE_URL must be a Postgres URL` | SQLite is no longer supported: copy `DATABASE_URL` from `.env.example` |
 | `column … does not exist` errors | Run `python -m scripts.migrate_db` |
 | Tickets stay "pending" | The worker (Terminal 3) or Redis isn't running |
+| Worker exits with `worker.refused_to_start` | The compiled triage classifier didn't load. Set `APP_ENV=development` in `.env` to run without it locally |
 | Every ticket escalates as "unknown" | Groq model retired or key invalid — check Terminal 3 logs for `404`/`401` |
 | `Address already in use` | Another process uses the port: `lsof -i :8000` then stop it |
 
