@@ -26,6 +26,11 @@ Read these before any v2 work. If code and these docs disagree, stop and ask.
   answered). If one fails, stop and say which.
 - `main` is frozen v1. Never touch it: no commits on it, no merges into it, no
   pushes to it. The v2 base branch is `mainV2`.
+- Pushing (exception, set by Subhash): Claude Code may push milestone branches
+  (`v2/*`) and open their pull requests into `mainV2`. It never merges, never
+  pushes to `main` or `mainV2`, and never deploys. Before every push, run
+  `git log --format='%ae %ce' origin/mainV2..HEAD` and stop if any address
+  isn't Subhash's GitHub noreply address.
 - One branch and one pull request per milestone: cut `v2/Bnn-short-name` from
   `mainV2` and merge it back into `mainV2` via the pull request.
   One commit per finished task; message `feat(Bnn): <what> [feature IDs]`.
@@ -124,7 +129,8 @@ tracing/, notifications/, dspy_modules/) stays valid.
 - Migrations: make migrate (scripts.migrate_db, which runs alembic upgrade head)
 
 ## Never do (Claude Code)
-- Push, deploy, run terraform apply, or kubectl/helm against staging or production.
+- Push anything except a `v2/*` branch (see the exception above), deploy, run
+  terraform apply, or kubectl/helm against staging or production. Never merge.
 - Read, print or edit .env; print secret values.
 - Add a dependency without asking (ROADMAP lists which milestone needs which).
 - Change README or BENCHMARKS numbers by hand.
