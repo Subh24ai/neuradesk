@@ -17,21 +17,15 @@ from agents.intake_node import _extract_entities, parse_leave_dates
 
 
 @pytest.fixture()
-def processing_db_factory(monkeypatch, tmp_path):
+def processing_db_factory(monkeypatch, make_engine):
     """Isolated DB with one pending ticket for _process_ticket tests."""
-    from sqlalchemy import create_engine
     from sqlalchemy.orm import sessionmaker
 
-    import api.main as main_mod
-    import api.models as models_mod
-    from api.models import Base, OrganizationModel, TicketModel, UserModel
+    from api.models import OrganizationModel, TicketModel, UserModel
 
     def make(text: str):
-        engine = create_engine(f"sqlite:///{tmp_path / 'p.db'}", connect_args={"check_same_thread": False})
-        Base.metadata.create_all(bind=engine)
-        S = sessionmaker(autocommit=False, autoflush=False, bind=engine)
-        monkeypatch.setattr(main_mod, "SessionLocal", S)
-        monkeypatch.setattr(models_mod, "SessionLocal", S)
+        S = sessionmaker(autocommit=False, autoflush=False, bind=make_engine())
+        monkeypatch.setattr("core.db.session.SessionLocal", S)
         db = S()
         org = OrganizationModel(name="O", slug="o", invite_code="inv-o-1")
         db.add(org)
@@ -162,9 +156,9 @@ async def test_access_payload_uses_requested_resource() -> None:
     st = _state(category="access_request", intent="access_request", status="acting",
                 raw_text="I need access to the Finance shared drive",
                 entities={"resource": "Finance shared drive"})
-    with patch("agents.action_node._post_enterprise", new_callable=AsyncMock, return_value={"success": True}) as post:
-        await action_node(st)  # type: ignore[arg-type]
-    assert post.call_args[0][1]["resource"] == "Finance shared drive"
+    out = await action_node(st)  # type: ignore[arg-type]
+    assert out["status"] == "awaiting_approval"
+    assert out["pending_action"]["calls"][0]["payload"]["resource"] == "Finance shared drive"
 
 
 # ── Several requests in one ticket ───────────────────────────────────────────
@@ -229,17 +223,18 @@ def test_single_requests_are_not_split(text: str) -> None:
 @pytest.mark.asyncio
 async def test_extra_requests_become_their_own_tickets(processing_db_factory) -> None:
     """The second request is queued as a new ticket and the employee is told."""
-    from api.main import _claim_ticket, _process_ticket
     from api.models import TicketModel
+    from worker import runs
 
     SessionLocal, tid = processing_db_factory("Reset my password and also install Slack on my laptop")
-    assert _claim_ticket(tid)
+    lease = runs.claim(tid)
+    assert lease
     retriever = MagicMock()
     retriever.search.return_value = []
     with patch("agents.intake_node.classify", side_effect=_classify_stub), \
          patch("agents.knowledge_node.get_retriever", return_value=retriever), \
          patch("agents.action_node._post_enterprise", new_callable=AsyncMock, return_value={"success": True}):
-        result = await _process_ticket(tid)
+        result = await runs.process(tid, lease)
     db = SessionLocal()
     try:
         tickets = db.query(TicketModel).all()
@@ -347,9 +342,10 @@ def test_guidance_prompt_states_exactly_what_was_done() -> None:
 ])
 def test_access_request_lists_each_resource(text: str, resources: list[str]) -> None:
     """'Jira and Confluence' is two systems, not one called 'Jira and Confluence'."""
-    from agents.action_node import _requested_resources
+    from agents.targets import resolve_resources
 
-    assert _requested_resources(_extract_entities(text)) == resources
+    found = resolve_resources(text)
+    assert [*found["known"], *found["unknown"]] == resources
 
 
 @pytest.mark.asyncio

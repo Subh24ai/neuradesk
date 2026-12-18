@@ -2,11 +2,10 @@
 
 import asyncio
 import io
-import json
 import secrets
 from collections.abc import AsyncGenerator
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, Literal
 
 import structlog
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
@@ -14,6 +13,7 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
+from api.auditing import record, record_refusal
 from api.auth import (
     STREAM_SCOPE,
     STREAM_TOKEN_TTL_SECONDS,
@@ -22,6 +22,7 @@ from api.auth import (
     get_current_user,
 )
 from api.models import (
+    AdminEventModel,
     CommentCreate,
     CommentListResponse,
     CommentResponse,
@@ -41,6 +42,9 @@ from api.models import (
     UserModel,
     get_db,
 )
+from core.db.session import new_session
+from events import outbox
+from events.schemas import RUNS_STREAM, RunCommand
 
 log = structlog.get_logger(__name__)
 
@@ -52,32 +56,6 @@ admin_router = APIRouter(prefix="/admin", tags=["admin"])
 # (in-process queues would only reach admins on the same worker).
 
 _SSE_POLL_SECONDS: float = 1.5
-# Delete delivered events older than this on publish so the table stays small.
-_SSE_EVENT_TTL_SECONDS: int = 3600
-
-
-def _publish_sse(org_id: str, event_data: dict) -> None:
-    """Persist a ticket event for org_id so every admin SSE connection sees it.
-
-    Opens a short-lived session and never raises — ticket processing must not
-    fail because the dashboard feed is unavailable.
-    """
-    from api.models import AdminEventModel, SessionLocal
-
-    db = SessionLocal()
-    try:
-        db.add(AdminEventModel(org_id=org_id, payload=json.dumps(event_data)))
-        # Opportunistic prune of old, already-delivered events.
-        cutoff = datetime.now(UTC) - timedelta(seconds=_SSE_EVENT_TTL_SECONDS)
-        db.query(AdminEventModel).filter(AdminEventModel.created_at < cutoff).delete()
-        db.commit()
-    except Exception:
-        db.rollback()
-        log.warning("admin.sse.publish_failed", org_id=org_id)
-    finally:
-        db.close()
-
-
 def _require_admin(user: UserModel) -> None:
     """Raise 403 if the user is not an org admin."""
     if user.role != "admin":
@@ -196,6 +174,7 @@ def org_stats(
         "pending": _count("pending"),
         "failed": _count("failed"),
         "awaiting_confirmation": _count("awaiting_confirmation"),
+        "awaiting_approval": _count("awaiting_approval"),
         "cancelled": _count("cancelled"),
     }
 
@@ -223,7 +202,7 @@ def resolve_ticket(
             detail={"error": "Ticket not found", "code": "TICKET_NOT_FOUND"},
         )
 
-    ticket.status = req.status
+    before, ticket.status = ticket.status, req.status
     if req.admin_note:
         ticket.admin_note = req.admin_note
         if req.status == "resolved":
@@ -233,10 +212,102 @@ def resolve_ticket(
             ticket.resolution = req.admin_note
     ticket.resolved_by = current_user.id
     ticket.updated_at = datetime.now(UTC)
+    record(db, current_user, "ticket.status_changed", object_type="ticket", object_id=ticket_id, ticket_id=ticket_id,
+           data={"before": before, "after": req.status, "note_added": bool(req.admin_note)})
+    if req.status == "pending":
+        _queue_run(db, ticket, "analyst_resume")
     db.commit()
+    outbox.publish_soon(db)
     db.refresh(ticket)
 
     log.info("admin.ticket_resolved", ticket_id=ticket_id, status=req.status, admin=current_user.id)
+    return _orm_to_response(ticket, db)
+
+
+def _queue_run(db: Session, ticket: TicketModel, reason: Literal["approved", "analyst_resume"]) -> None:
+    """Queue the ticket in the open transaction."""
+    outbox.add(db, RUNS_STREAM, RunCommand(command="resume", ticket_id=ticket.id, org_id=ticket.org_id, reason=reason))
+
+
+# ── Access approval ───────────────────────────────────────────────────────────
+
+def _decide_access(ticket_id: str, admin: UserModel, db: Session, values: dict[str, Any]) -> TicketModel:
+    """Atomically move an org ticket out of 'awaiting_approval'. 404 / 409 when that isn't possible."""
+    ticket = db.get(TicketModel, ticket_id)
+    in_org = ticket is not None and ticket.org_id == admin.org_id
+    if in_org and admin.role != "admin":
+        record_refusal(db, admin, ticket_id, "not_an_approver")
+    _require_admin(admin)
+    if ticket is None or not in_org:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"error": "Ticket not found", "code": "TICKET_NOT_FOUND"},
+        )
+    approving = values["status"] == "pending"
+    if approving and ticket.user_id == admin.id:
+        record_refusal(db, admin, ticket_id, "own_request")
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"error": "Another administrator must approve your own request.", "code": "SELF_APPROVAL"},
+        )
+    changed = (
+        db.query(TicketModel)
+        .filter(TicketModel.id == ticket_id, TicketModel.status == "awaiting_approval")
+        .update({**values, "updated_at": datetime.now(UTC)}, synchronize_session=False)
+    )
+    if changed:
+        record(db, admin, "approval.approved" if approving else "approval.declined", object_type="ticket",
+               object_id=ticket_id, ticket_id=ticket_id,
+               data={"kind": "approval", "before": "awaiting_approval", "after": values["status"]})
+        if approving:
+            _queue_run(db, ticket, "approved")
+    db.commit()
+    outbox.publish_soon(db)
+    if not changed:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"error": "This request is no longer waiting for approval", "code": "INVALID_TICKET_STATUS"},
+        )
+    db.refresh(ticket)
+    return ticket
+
+
+@admin_router.post(
+    "/tickets/{ticket_id}/approve",
+    response_model=TicketResponse,
+    summary="Approve an access request (admin only, not your own)",
+)
+def approve_access(
+    ticket_id: str,
+    current_user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> TicketResponse:
+    """Queue the stored access request; the background worker grants exactly that."""
+    ticket = _decide_access(ticket_id, current_user, db, {
+        "status": "pending", "authorized_by": current_user.id, "authorized_at": datetime.now(UTC),
+        "escalation_reason": None,
+    })
+    log.info("admin.access_approved", ticket_id=ticket_id, admin=current_user.id)
+    return _orm_to_response(ticket, db)
+
+
+@admin_router.post(
+    "/tickets/{ticket_id}/reject",
+    response_model=TicketResponse,
+    summary="Decline an access request (admin only)",
+)
+def reject_access(
+    ticket_id: str,
+    current_user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> TicketResponse:
+    """Close the request without granting anything."""
+    ticket = _decide_access(ticket_id, current_user, db, {
+        "status": "cancelled", "pending_action": None, "resolved_by": current_user.id,
+        "escalation_reason": None,
+        "resolution": "An administrator declined this access request. Nothing was changed.",
+    })
+    log.info("admin.access_rejected", ticket_id=ticket_id, admin=current_user.id)
     return _orm_to_response(ticket, db)
 
 
@@ -271,6 +342,8 @@ def add_comment(
         is_admin_note=True,
     )
     db.add(comment)
+    db.flush()
+    record(db, current_user, "ticket.comment_added", object_type="comment", object_id=comment.id, ticket_id=ticket_id)
     db.commit()
     db.refresh(comment)
     log.info("admin.comment_added", ticket_id=ticket_id, comment_id=comment.id)
@@ -344,6 +417,9 @@ def create_kb_doc(
         source_type="manual",
     )
     db.add(doc)
+    db.flush()
+    record(db, current_user, "kb.document.created", object_type="kb_document", object_id=doc.id,
+           data={"source": doc.source_type})
     db.commit()
     db.refresh(doc)
     log.info("admin.kb_doc_created", doc_id=doc.id, org_id=current_user.org_id)
@@ -442,7 +518,7 @@ async def upload_kb_doc(
             detail={"error": "Uploaded file is empty", "code": "EMPTY_FILE"},
         )
 
-    content = _extract_text(filename, raw)
+    content = await asyncio.to_thread(_extract_text, filename, raw)
     doc_title = (title.strip() if title and title.strip() else filename.rsplit(".", 1)[0])[:255]
 
     doc = OrgKnowledgeDocModel(
@@ -453,6 +529,9 @@ async def upload_kb_doc(
         file_name=filename,
     )
     db.add(doc)
+    db.flush()
+    record(db, current_user, "kb.document.created", object_type="kb_document", object_id=doc.id,
+           data={"source": doc.source_type})
     db.commit()
     db.refresh(doc)
     log.info("admin.kb_doc_uploaded", doc_id=doc.id, filename=filename, org_id=current_user.org_id)
@@ -504,6 +583,7 @@ def delete_kb_doc(
             detail={"error": "Document not found", "code": "KB_DOC_NOT_FOUND"},
         )
     db.delete(doc)
+    record(db, current_user, "kb.document.deleted", object_type="kb_document", object_id=doc_id)
     db.commit()
     log.info("admin.kb_doc_deleted", doc_id=doc_id, org_id=current_user.org_id)
 
@@ -534,6 +614,9 @@ def create_invite(
         expires_at=datetime.now(UTC) + timedelta(days=req.expires_days),
     )
     db.add(invite)
+    db.flush()
+    record(db, current_user, "invite.created", object_type="invite", object_id=invite.id,
+           data={"expires_days": req.expires_days})
     db.commit()
     db.refresh(invite)
     log.info("admin.invite_created", invite_id=invite.id, org_id=current_user.org_id)
@@ -600,6 +683,7 @@ def revoke_invite(
             detail={"error": "Cannot revoke a used invite", "code": "INVITE_ALREADY_USED"},
         )
     db.delete(invite)
+    record(db, current_user, "invite.revoked", object_type="invite", object_id=invite_id)
     db.commit()
     log.info("admin.invite_revoked", invite_id=invite_id, org_id=current_user.org_id)
 
@@ -614,12 +698,10 @@ async def _sse_event_stream(org_id: str, start_after_id: int) -> AsyncGenerator[
     events it already saw. Emits a keepalive ping during idle periods. Works
     across any number of web workers because the source of truth is the DB.
     """
-    from api.models import AdminEventModel, SessionLocal
-
     last_id = start_after_id
     idle = 0.0
     while True:
-        db = SessionLocal()
+        db = new_session()
         try:
             rows = (
                 db.query(AdminEventModel)
@@ -695,7 +777,6 @@ async def admin_stream(
     org_id: str = user.org_id
 
     # Only stream events created from now on — skip the backlog already persisted.
-    from api.models import AdminEventModel
     start_after_id: int = (
         db.query(func.max(AdminEventModel.id))
         .filter(AdminEventModel.org_id == org_id)

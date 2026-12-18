@@ -10,7 +10,9 @@ from datetime import UTC, date, datetime, timedelta
 import structlog
 
 from agents.state import TicketState
+from agents.targets import RESOURCE_PHRASE, names_someone_else
 from core.config import get_settings
+from core.redaction import mask_pii
 from core.security import apply_injection_guard, input_guard
 from dspy_modules.triage import classify
 from tracing.langsmith import traceable
@@ -89,7 +91,7 @@ def _extract_text_from_image(image_b64: str, api_key: str, typed_text: str = "")
                                 "in 1–2 sentences. Copy product names, error codes and error "
                                 "messages exactly as they are written in the image; never guess "
                                 "or substitute a similar name. If text is unreadable, say so."
-                                + (f'\nThe employee wrote: "{typed_text[:500]}"' if typed_text.strip() else "")
+                                + (f'\nThe employee wrote: "{mask_pii(typed_text[:500])}"' if typed_text.strip() else "")
                             ),
                         },
                     ],
@@ -139,7 +141,7 @@ def _extract_entities(text: str) -> dict[str, str]:
         entities["start_date"] = start.isoformat()
         entities["end_date"] = end.isoformat()
     entities["leave_type"] = _leave_type(text)
-    res = _RESOURCE_RE.search(text)
+    res = RESOURCE_PHRASE.search(text)
     if res:
         entities["resource"] = res.group("r").strip(" ,")
 
@@ -220,15 +222,6 @@ def _leave_type(text: str) -> str:
         if pattern.search(text):
             return kind
     return "annual"
-
-
-# "access to the Finance shared drive for the Q3 audit" → "Finance shared drive"
-_RESOURCE_RE: re.Pattern[str] = re.compile(
-    r"\baccess\s+(?:to|for|on)\s+(?:the\s+|our\s+|my\s+|a\s+)?"
-    r"(?P<r>[A-Za-z0-9][\w&.,'\- ]{0,80}?)"
-    r"(?=,?\s+(?:for|so|because|as|since|by|to|in\s+order|please|asap|today|tomorrow)\b|[.;!?]|$)",
-    re.IGNORECASE,
-)
 
 
 # ── Date extraction ───────────────────────────────────────────────────────────
@@ -393,6 +386,15 @@ def parse_leave_dates(text: str, today: date | None = None) -> tuple[str, str] |
     return (span[1].isoformat(), span[2].isoformat()) if span else None
 
 
+def _concerns_someone_else(text: str, state: TicketState) -> bool:
+    """True when a ticket names another person, or when that can't be checked."""
+    try:
+        return names_someone_else(text, state.get("user_id") or "", state.get("org_id")) is not None
+    except Exception as exc:
+        log.exception("intake_node.member_lookup_failed", error=str(exc))
+        return True
+
+
 # ── Priority assignment ───────────────────────────────────────────────────────
 
 
@@ -443,7 +445,7 @@ def intake_node(state: TicketState) -> TicketState:
     # classification and only re-derive the deterministic, regex-based fields.
     if state.get("category") and state.get("intent"):
         resume_text: str = state.get("extracted_text") or raw_text
-        updates = {
+        resumed = {
             "created_at": state.get("created_at") or datetime.now(UTC),
             "entities": _extract_entities(resume_text),
             "priority": state.get("priority") or _assign_priority(state["category"], resume_text),
@@ -454,7 +456,7 @@ def intake_node(state: TicketState) -> TicketState:
             ticket_id=state.get("ticket_id"),
             category=state.get("category"),
         )
-        return {**state, **updates}  # type: ignore[return-value]
+        return {**state, **resumed}  # type: ignore[return-value]
 
     # ── Vision extraction ──────────────────────────────────────────────────────
     if channel == "image" and raw_image_b64:
@@ -483,7 +485,13 @@ def intake_node(state: TicketState) -> TicketState:
     extra_requests: list[str] = []
     # Never split a ticket flagged as an injection attempt: it goes to a human
     # whole, and classifying its fragments only spends (and fails) LLM calls.
-    split = None if input_guard(raw_text) or input_guard(classify_text) else _split_requests(classify_text)
+    # Never split one that names another person either: "Bob is locked out. Also reset
+    # the password" would leave a fragment that looks like the requester's own.
+    keep_whole = bool(
+        input_guard(raw_text) or input_guard(classify_text)
+        or _concerns_someone_else(classify_text, state)
+    )
+    split = None if keep_whole else _split_requests(classify_text)
     if split is not None:
         primary_text, category, raw_confidence, extra_requests = split
         extracted_text = classify_text = primary_text

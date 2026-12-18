@@ -1,5 +1,4 @@
-version: "3.9"
-
+# Host ports can be changed, e.g. POSTGRES_PORT=5442 API_PORT=8100 make dev.
 networks:
   neuradesk-net:
     driver: bridge
@@ -22,21 +21,73 @@ services:
     networks:
       - neuradesk-net
     ports:
-      - "5432:5432"
+      - "${POSTGRES_PORT:-5432}:5432"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U neuradesk -d neuradesk"]
       interval: 5s
       timeout: 5s
       retries: 10
 
-  # ── Main FastAPI backend (port 8000) ──────────────────────────────────────
-  backend:
+  # ── PostgreSQL for tests (port 5433) ──────────────────────────────────────
+  # Throwaway: data lives in memory and durability is off. `make test` starts it.
+  # Tests create and drop their own databases here, never on `db`.
+  db-test:
+    image: postgres:16-alpine
+    command: postgres -c fsync=off -c synchronous_commit=off -c full_page_writes=off -c max_connections=200
+    environment:
+      POSTGRES_USER: neuradesk
+      POSTGRES_PASSWORD: neuradesk
+      POSTGRES_DB: neuradesk_test
+    tmpfs:
+      - /var/lib/postgresql/data
+    ports:
+      - "127.0.0.1:${TEST_POSTGRES_PORT:-5433}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U neuradesk -d neuradesk_test"]
+      interval: 2s
+      timeout: 5s
+      retries: 20
+    profiles:
+      - test
+
+  # ── Redis (queue, live timeline, rate limits) ─────────────────────────────
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    networks:
+      - neuradesk-net
+    ports:
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # ── Redis for tests (port 6380) ───────────────────────────────────────────
+  # Throwaway, like db-test. Every test uses its own key prefix.
+  redis-test:
+    image: redis:7-alpine
+    command: redis-server --save "" --appendonly no
+    ports:
+      - "127.0.0.1:${TEST_REDIS_PORT:-6380}:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 5s
+      retries: 20
+    profiles:
+      - test
+
+  # ── Schema migrations (one-shot) ───────────────────────────────────
+  # The app never creates tables and refuses to start unless the DB is at
+  # Alembic head, so this runs to completion before the backend starts.
+  migrate:
     build:
       context: .
-      dockerfile: infra/Dockerfile
-    restart: unless-stopped
-    # Bring the schema to head (idempotent) before serving.
-    command: sh -c "python -m scripts.migrate_db && uvicorn api.main:app --host 0.0.0.0 --port 8000 --reload"
+      dockerfile: infra/docker/api.Dockerfile
+    restart: "no"
+    command: python -m scripts.migrate_db
     volumes:
       - .:/app
       - /app/frontend/node_modules
@@ -44,20 +95,82 @@ services:
       - .env
     environment:
       DATABASE_URL: postgresql://neuradesk:neuradesk@db:5432/neuradesk
-      ENTERPRISE_API_BASE_URL: http://enterprise-api:8001
-    ports:
-      - "8000:8000"
+      MIGRATE_ON_START: "false"   # the command itself migrates; don't run it twice
     networks:
       - neuradesk-net
     depends_on:
       db:
         condition: service_healthy
 
+  # ── Main FastAPI backend (port 8000) ──────────────────────────────────────
+  backend:
+    build:
+      context: .
+      dockerfile: infra/docker/api.Dockerfile
+    restart: unless-stopped
+    command: uvicorn api.main:app --host 0.0.0.0 --port 8000 --reload
+    volumes:
+      - .:/app
+      - /app/frontend/node_modules
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql://neuradesk:neuradesk@db:5432/neuradesk
+      REDIS_URL: redis://redis:6379/0
+      MIGRATE_ON_START: "false"   # the migrate service already did it
+    ports:
+      - "${API_PORT:-8000}:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 36
+    networks:
+      - neuradesk-net
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+
+  # ── Worker: runs the agents on queued tickets ─────────────────────────────
+  worker:
+    build:
+      context: .
+      dockerfile: infra/docker/worker.Dockerfile
+    restart: unless-stopped
+    command: python -m worker
+    volumes:
+      - .:/app
+      - /app/frontend/node_modules
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql://neuradesk:neuradesk@db:5432/neuradesk
+      REDIS_URL: redis://redis:6379/0
+      ENTERPRISE_API_BASE_URL: http://enterprise-api:8001
+      WORKER_PORT: "8080"
+      MIGRATE_ON_START: "false"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8080/health', timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 36
+    networks:
+      - neuradesk-net
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+
   # ── Mock enterprise API (port 8001) ───────────────────────────────────────
   enterprise-api:
     build:
       context: .
-      dockerfile: infra/Dockerfile
+      dockerfile: infra/docker/api.Dockerfile
     restart: unless-stopped
     command: uvicorn services.enterprise_api:app --host 0.0.0.0 --port 8001 --reload
     volumes:
@@ -65,8 +178,10 @@ services:
       - ./services:/app/services
     env_file:
       - .env
+    environment:
+      MIGRATE_ON_START: "false"   # the mock API has no database
     ports:
-      - "8001:8001"
+      - "${ENTERPRISE_PORT:-8001}:8001"
     networks:
       - neuradesk-net
 
@@ -74,11 +189,14 @@ services:
   frontend:
     image: node:20-alpine
     working_dir: /app
-    command: sh -c "npm install && npm run dev"
+    command: sh -c "npm ci --no-audit --no-fund && npm run dev -- --host 0.0.0.0"
+    environment:
+      API_URL: http://backend:8000
     volumes:
       - ./frontend:/app
+      - /app/node_modules   # Linux packages stay in the container, not in your checkout
     ports:
-      - "3000:3000"
+      - "${FRONTEND_PORT:-3000}:3000"
     networks:
       - neuradesk-net
     depends_on:

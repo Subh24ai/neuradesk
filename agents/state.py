@@ -16,7 +16,34 @@ class RetrievedChunk(TypedDict):
     score: float
 
 
+class EnterpriseCall(TypedDict):
+    """One request to the enterprise API."""
+
+    endpoint: str
+    payload: dict[str, Any]
+    idempotency_key: str   # ticket id + action; the same on every try
+
+
+class PendingAction(TypedDict):
+    """The exact action a person is asked to confirm. Stored on the ticket and run unchanged."""
+
+    intent: str
+    user_id: str           # the requester it was prepared for
+    resources: list[str]   # catalogue names, as shown in the prompt
+    calls: list[EnterpriseCall]
+
+
+class Refusal(TypedDict):
+    """An action that was not allowed to run. Saved as an audit event together with the hand-off."""
+
+    reason: str            # a code, such as "no_real_system"
+    intent: str
+    authorized: bool       # someone had already confirmed or approved it
+
+
 class TicketState(TypedDict):
+    """State of one ticket run. It is traced and checkpointed, so it never holds a secret."""
+
     # ── Identity ──────────────────────────────────────────────────────────
     ticket_id: str                          # UUID, generated at intake
     user_id: str
@@ -44,8 +71,11 @@ class TicketState(TypedDict):
 
     # ── Action node output ────────────────────────────────────────────────
     action_taken: str | None             # e.g. "password_reset_executed"
-    action_result: dict[str, Any] | None # raw API response
+    action_result: dict[str, Any] | None # API response, passwords removed
+    pending_action: PendingAction | None # what the owner was asked to confirm
     action_confirmed: bool | None        # explicit confirmation for destructive ops
+    action_approved: bool | None         # an admin (not the requester) approved an access request
+    refusal: Refusal | None              # why the action was refused, for the audit log
     resolution: str | None              # human-readable resolution summary
 
     # ── Escalation node output ────────────────────────────────────────────
@@ -60,9 +90,8 @@ class TicketState(TypedDict):
     org_api_url: str | None          # per-org enterprise API base URL override
     support_email: str | None        # support team email for escalation alerts
     user_email: str | None           # submitting user's email for notifications
-    slack_webhook_url: str | None    # org Slack webhook URL for escalation alerts
 
     # ── Graph control ─────────────────────────────────────────────────────
-    status: Literal["triaging", "retrieving", "acting", "resolved", "escalated", "awaiting_confirmation"]
+    status: Literal["triaging", "retrieving", "acting", "resolved", "escalated", "awaiting_confirmation", "awaiting_approval"]
     error: str | None
     trace_url: str | None

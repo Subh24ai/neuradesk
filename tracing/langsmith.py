@@ -11,11 +11,44 @@ from __future__ import annotations
 
 import os
 import urllib.parse
+from typing import Any
 
 from dotenv import load_dotenv
-from langsmith import traceable  # noqa: F401  re-exported
+from langsmith import Client, run_trees, traceable  # noqa: F401  traceable is re-exported
+
+from core.redaction import redact_pii
 
 load_dotenv()
+
+
+class RedactingClient(Client):
+    """LangSmith client that removes secrets, images, emails and phone numbers before anything is queued or sent.
+
+    Every trace in the process goes through the one shared client: our @traceable
+    nodes, LangGraph's own run and the chat-model calls.
+    """
+
+    def __init__(self, **kwargs: Any) -> None:
+        # ``anonymizer`` sees inputs and outputs as plain JSON, whatever objects they were.
+        super().__init__(anonymizer=redact_pii, hide_metadata=redact_pii, **kwargs)
+
+    def create_run(self, *args: Any, **kwargs: Any) -> None:
+        """Redact the fields the anonymizer does not cover, then record the run."""
+        super().create_run(*args, **_redact_extras(kwargs))
+
+    def update_run(self, *args: Any, **kwargs: Any) -> None:
+        """Redact the fields the anonymizer does not cover, then update the run."""
+        super().update_run(*args, **_redact_extras(kwargs))
+
+
+def _redact_extras(kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Redact a run's error text and events."""
+    return {k: redact_pii(v) if k in ("error", "events") else v for k, v in kwargs.items()}
+
+
+# The shared client LangSmith and LangChain both fall back to. There is no public
+# setter; tests/test_redaction.py fails if an upgrade stops honouring this one.
+run_trees._CLIENT = RedactingClient()
 
 
 def get_trace_url(run_id: str | None = None) -> str | None:

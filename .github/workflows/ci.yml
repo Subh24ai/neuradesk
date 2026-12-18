@@ -4,11 +4,27 @@ on:
   push:
     branches: ["**"]
   pull_request:
-    branches: [main]
+    branches: [mainV2]
 
 jobs:
   test:
     runs-on: ubuntu-latest
+
+    # Every test runs on Postgres. The password holds a "%" on purpose.
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_PASSWORD: "p%w@x"
+          POSTGRES_DB: neuradesk_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 5s --health-retries 10
 
     env:
       # Test-safe overrides — no real secrets needed for pytest.
@@ -16,19 +32,31 @@ jobs:
       ENTERPRISE_API_SECRET: "test-enterprise-secret"
       API_SECRET_KEY: "test-api-secret-key-32chars!!"
       ENTERPRISE_API_BASE_URL: "http://localhost:8001"
+      TEST_REDIS_URL: "redis://localhost:6379/0"
+      TEST_POSTGRES_URL: "postgresql://postgres:p%25w%40x@localhost:5432/neuradesk_test"
       # GROQ vars used only for the RAGAS eval step (gated below).
       GROQ_MODEL: "openai/gpt-oss-20b"
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # the mypy baseline is compared with mainV2
 
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
           cache: pip
+          cache-dependency-path: requirements/dev.lock
 
-      - name: Install dependencies
-        run: pip install -e ".[dev]"
+      - name: Install the locked dependencies, checked by hash
+        run: make install PY=python
+
+      # ── Lint and types ────────────────────────────────────────────────────
+      - name: ruff
+        run: make lint PY=python
+
+      - name: mypy (per package, against the baseline)
+        run: make typecheck PY=python
 
       # ── Unit + integration tests ──────────────────────────────────────────
       - name: pytest
@@ -42,8 +70,41 @@ jobs:
         if: ${{ env.GROQ_API_KEY != '' }}
         env:
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          PYTHONPATH: ${{ github.workspace }}
         run: python tests/eval_rag.py
 
-      # ── Lint ──────────────────────────────────────────────────────────────
-      - name: ruff
-        run: ruff check .
+  frontend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install
+        working-directory: frontend
+        run: npm ci --no-audit --no-fund
+      - name: Type-check and build
+        working-directory: frontend
+        run: npm run build
+
+  # The API image must stay free of ML libraries [P1].
+  api-image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: docker build -f infra/docker/api.Dockerfile -t neuradesk-api .
+      - name: No ML libraries inside
+        run: sh scripts/check_api_image.sh neuradesk-api
+
+  # A worker that can't load its classifier or call its LLM library must not ship [P1].
+  worker-image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: docker build -f infra/docker/worker.Dockerfile -t neuradesk-worker .
+      - name: Loads its classifier and calls its LLM library
+        run: sh scripts/check_worker_image.sh neuradesk-worker

@@ -5,6 +5,7 @@ export type TicketStatus =
   | 'pending'
   | 'processing'
   | 'awaiting_confirmation'
+  | 'awaiting_approval'
   | 'resolved'
   | 'escalated'
   | 'failed'
@@ -37,6 +38,7 @@ export const STATUS_META: Record<TicketStatus, StatusMeta> = {
   pending: { label: 'Queued', dot: 'bg-indigo-400 animate-pulse', badge: 'bg-indigo-50 text-indigo-700 border-indigo-200', inProgress: true },
   processing: { label: 'Processing', dot: 'bg-indigo-500 animate-pulse', badge: 'bg-indigo-50 text-indigo-700 border-indigo-200', inProgress: true },
   awaiting_confirmation: { label: 'Needs your confirmation', dot: 'bg-rose-500', badge: 'bg-rose-50 text-rose-700 border-rose-200', needsAction: true },
+  awaiting_approval: { label: 'Waiting for approval', dot: 'bg-amber-500', badge: 'bg-amber-50 text-amber-700 border-amber-200' },
   resolved: { label: 'Resolved', dot: 'bg-emerald-500', badge: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
   escalated: { label: 'With support team', dot: 'bg-amber-500', badge: 'bg-amber-50 text-amber-700 border-amber-200' },
   failed: { label: 'Failed', dot: 'bg-red-500', badge: 'bg-red-50 text-red-700 border-red-200' },
@@ -47,6 +49,12 @@ const UNKNOWN_STATUS: StatusMeta = { label: 'Unknown', dot: 'bg-slate-400', badg
 
 export function statusMeta(status: string): StatusMeta {
   return STATUS_META[status as TicketStatus] ?? UNKNOWN_STATUS
+}
+
+/** True once the agents have stopped working on a ticket. A status we don't know counts as unfinished. */
+export function isFinished(status: string | undefined): boolean {
+  const meta = STATUS_META[status as TicketStatus]
+  return meta !== undefined && !meta.inProgress
 }
 
 export const CATEGORY_LABEL: Record<string, string> = {
