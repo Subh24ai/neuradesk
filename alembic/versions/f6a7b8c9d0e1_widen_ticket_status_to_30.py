@@ -19,26 +19,19 @@ depends_on: str | Sequence[str] | None = None
 
 def upgrade() -> None:
     """Widen tickets.status to accommodate 'awaiting_confirmation' (21 chars)."""
-    with op.batch_alter_table('tickets') as batch:
-        batch.alter_column(
-            'status',
-            existing_type=sa.String(length=20),
-            type_=sa.String(length=30),
-            existing_nullable=False,
-        )
+    op.alter_column(
+        'tickets', 'status',
+        existing_type=sa.String(length=20),
+        type_=sa.String(length=30),
+        existing_nullable=False,
+    )
 
 
 def downgrade() -> None:
-    """Narrow tickets.status back to 20 chars.
-
-    A status that no longer fits ('awaiting_confirmation') goes to a person, so the
-    downgrade neither fails nor leaves a status the older code doesn't know.
-    """
-    op.execute("UPDATE tickets SET status = 'escalated' WHERE length(status) > 20")
-    with op.batch_alter_table('tickets') as batch:
-        batch.alter_column(
-            'status',
-            existing_type=sa.String(length=30),
-            type_=sa.String(length=20),
-            existing_nullable=False,
-        )
+    """Narrow tickets.status back to 20 chars."""
+    op.alter_column(
+        'tickets', 'status',
+        existing_type=sa.String(length=30),
+        type_=sa.String(length=20),
+        existing_nullable=False,
+    )

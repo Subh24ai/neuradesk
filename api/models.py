@@ -1,40 +1,294 @@
-"""Pydantic request and response schemas.
+"""SQLAlchemy 2.0 ORM models and Pydantic request/response schemas."""
 
-The ORM models live in ``core/db/models.py``; they are re-exported here for v1 imports.
-"""
-
+import os
+import uuid
+from collections.abc import Generator
 from datetime import UTC, datetime
 from typing import Any
 
+from dotenv import load_dotenv
 from pydantic import BaseModel, EmailStr, Field, field_validator
+from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, String, Text, create_engine
+from sqlalchemy import true as sa_true
+from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 
-from core.db.models import (
-    ActionExecutionModel,
-    AdminEventModel,
-    Base,
-    InviteModel,
-    OrganizationModel,
-    OrgConfigModel,
-    OrgKnowledgeDocModel,
-    TicketCommentModel,
-    TicketModel,
-    TokenBlocklistModel,
-    UserModel,
-    UserSessionModel,
+load_dotenv()
+
+_DATABASE_URL: str = os.getenv("DATABASE_URL", "sqlite:///./neuradesk.db")
+_is_sqlite = _DATABASE_URL.startswith("sqlite")
+_connect_args: dict[str, Any] = {"check_same_thread": False} if _is_sqlite else {}
+
+# Connection pool tuning: SQLite doesn't pool; PostgreSQL benefits from explicit limits.
+_pool_kwargs: dict[str, Any] = (
+    {}
+    if _is_sqlite
+    else {
+        "pool_size": int(os.getenv("DB_POOL_SIZE", "10")),
+        "max_overflow": int(os.getenv("DB_MAX_OVERFLOW", "20")),
+        "pool_recycle": 3600,   # avoid stale connections after 1h
+        "pool_pre_ping": True,  # test connections before handing them out
+    }
 )
-from core.db.session import engine, get_db
+engine = create_engine(_DATABASE_URL, connect_args=_connect_args, echo=False, **_pool_kwargs)
+SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
-__all__ = [
-    "Base", "engine", "get_db",
-    "ActionExecutionModel", "AdminEventModel", "InviteModel", "OrgConfigModel", "OrgKnowledgeDocModel", "OrganizationModel", "TicketCommentModel", "TicketModel", "TokenBlocklistModel", "UserModel", "UserSessionModel",
-]
+
+class Base(DeclarativeBase):
+    """Shared SQLAlchemy declarative base."""
+
+
+# ── ORM models ────────────────────────────────────────────────────────────────
+
+class OrganizationModel(Base):
+    """A tenant organisation — every user and ticket belongs to one."""
+
+    __tablename__ = "organizations"
+
+    id: Mapped[str] = mapped_column(
+        String(36), primary_key=True, default=lambda: str(uuid.uuid4())
+    )
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
+    slug: Mapped[str] = mapped_column(String(100), unique=True, nullable=False, index=True)
+    invite_code: Mapped[str] = mapped_column(String(32), unique=True, nullable=False, index=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(UTC),
+    )
+
+
+class OrgConfigModel(Base):
+    """Per-org configuration — enterprise API endpoints, SMTP overrides, etc."""
+
+    __tablename__ = "org_configs"
+
+    org_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organizations.id"), primary_key=True
+    )
+    itsm_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    hr_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    iam_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    smtp_host: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    smtp_user: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    smtp_pass: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    smtp_port: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    custom_categories: Mapped[str | None] = mapped_column(Text, nullable=True)
+    slack_webhook_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
+
+
+class UserModel(Base):
+    """Registered user who submits tickets."""
+
+    __tablename__ = "users"
+
+    id: Mapped[str] = mapped_column(
+        String(36), primary_key=True, default=lambda: str(uuid.uuid4())
+    )
+    email: Mapped[str] = mapped_column(String(255), unique=True, nullable=False, index=True)
+    hashed_password: Mapped[str] = mapped_column(String(255), nullable=False)
+    first_name: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    last_name: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    org_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("organizations.id"), nullable=True, index=True
+    )
+    role: Mapped[str] = mapped_column(String(20), nullable=False, default="member")
+    is_verified: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    # False once an admin deactivates the account (offboarding). Kept instead of
+    # deleting so the user's ticket history and audit trail stay intact.
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=sa_true())
+    otp: Mapped[str | None] = mapped_column(String(6), nullable=True)
+    otp_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Failed OTP verification attempts for the current code — locks after a cap
+    # to stop brute-forcing the 6-digit code. Reset whenever a new OTP is issued.
+    otp_attempts: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(UTC),
+    )
+
+
+class TicketModel(Base):
+    """Persisted ticket record — created as 'pending' on POST, updated after the WS graph run."""
+
+    __tablename__ = "tickets"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    user_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id"), nullable=False, index=True
+    )
+    org_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("organizations.id"), nullable=True, index=True
+    )
+    raw_text: Mapped[str] = mapped_column(Text, nullable=False)
+    raw_image_b64: Mapped[str | None] = mapped_column(Text, nullable=True)
+    channel: Mapped[str] = mapped_column(String(20), nullable=False, default="text")
+    status: Mapped[str] = mapped_column(String(30), nullable=False, default="pending")
+    category: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    intent: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    confidence: Mapped[float | None] = mapped_column(Float, nullable=True)
+    resolution: Mapped[str | None] = mapped_column(Text, nullable=True)
+    escalation_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    admin_note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    assignee_group: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    priority: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    resolved_by: Mapped[str | None] = mapped_column(String(36), ForeignKey("users.id"), nullable=True)
+    image_url: Mapped[str | None] = mapped_column(String(1000), nullable=True)
+    trace_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(UTC),
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(UTC),
+        onupdate=lambda: datetime.now(UTC),
+    )
+
+
+class OrgKnowledgeDocModel(Base):
+    """Per-org knowledge base document uploaded by the admin."""
+
+    __tablename__ = "org_knowledge_docs"
+
+    id: Mapped[str] = mapped_column(
+        String(36), primary_key=True, default=lambda: str(uuid.uuid4())
+    )
+    org_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organizations.id"), nullable=False, index=True
+    )
+    title: Mapped[str] = mapped_column(String(255), nullable=False)
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    source_type: Mapped[str | None] = mapped_column(String(20), nullable=True, default="manual")
+    file_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(UTC),
+        onupdate=lambda: datetime.now(UTC),
+    )
+
+
+class InviteModel(Base):
+    """Single-use invite token for joining an organisation."""
+
+    __tablename__ = "invites"
+
+    id: Mapped[str] = mapped_column(
+        String(36), primary_key=True, default=lambda: str(uuid.uuid4())
+    )
+    org_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organizations.id"), nullable=False, index=True
+    )
+    code: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
+    created_by: Mapped[str] = mapped_column(String(36), ForeignKey("users.id"), nullable=False)
+    note: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    used_by_email: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)
+    )
+
+
+class TokenBlocklistModel(Base):
+    """Revoked JWT IDs — checked on every authenticated request to enforce logout."""
+
+    __tablename__ = "token_blocklist"
+
+    jti: Mapped[str] = mapped_column(String(36), primary_key=True)
+    revoked_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False,
+        default=lambda: datetime.now(UTC),
+    )
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class UserSessionModel(Base):
+    """Active user session — one row per issued JWT, used for session listing and remote revocation."""
+
+    __tablename__ = "user_sessions"
+
+    jti: Mapped[str] = mapped_column(String(36), primary_key=True)
+    user_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id"), nullable=False, index=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False,
+        default=lambda: datetime.now(UTC),
+    )
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    # Where the session was signed in from — shown so users can recognise and
+    # revoke devices. Display-only; never used for authorization.
+    user_agent: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    ip_address: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
+
+class TicketCommentModel(Base):
+    """Comment or admin note attached to a ticket."""
+
+    __tablename__ = "ticket_comments"
+
+    id: Mapped[str] = mapped_column(
+        String(36), primary_key=True, default=lambda: str(uuid.uuid4())
+    )
+    ticket_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("tickets.id"), nullable=False, index=True
+    )
+    user_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id"), nullable=False
+    )
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    is_admin_note: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)
+    )
+
+
+class AdminEventModel(Base):
+    """Durable admin-dashboard event enabling cross-worker SSE fan-out.
+
+    In-process queues only reach admins connected to the same web worker.
+    Persisting each ticket event and having every /admin/stream connection poll
+    this table makes the live feed correct under any number of workers.
+    """
+
+    __tablename__ = "admin_events"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    org_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
+    payload: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, index=True,
+        default=lambda: datetime.now(UTC),
+    )
+
+
+# ── DB session dependency ─────────────────────────────────────────────────────
+
+def get_db() -> Generator[Session, None, None]:
+    """FastAPI dependency: yield a SQLAlchemy session, closing it on exit."""
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
 
 # ── Auth schemas ──────────────────────────────────────────────────────────────
 
 class UTCResponse(BaseModel):
     """Base for response schemas: every datetime is sent as explicit UTC.
 
-    A timezone-naive datetime would be serialised as e.g. ``2026-11-24T12:00:00`` with no offset.
+    SQLite returns timezone-naive datetimes even for ``DateTime(timezone=True)``
+    columns, which serialised as e.g. ``2026-11-24T12:00:00`` with no offset.
     Browsers read that as *local* time, so tickets appeared hours old outside UTC.
     """
 

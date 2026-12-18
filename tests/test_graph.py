@@ -90,7 +90,7 @@ class TestActionNode:
     @pytest.mark.asyncio
     async def test_destructive_action_requires_confirmation(self) -> None:
         """Destructive intent without confirmation → status=awaiting_confirmation."""
-        state = _base_state(intent="access_revoke", raw_text="Remove my access to Zoom", action_confirmed=None)
+        state = _base_state(intent="access_revoke", action_confirmed=None)
         result = await action_node(state)
 
         assert result["status"] == "awaiting_confirmation"
@@ -100,10 +100,9 @@ class TestActionNode:
 
     @pytest.mark.asyncio
     async def test_destructive_action_with_explicit_confirmation_proceeds(self) -> None:
-        """The confirmed run executes the action the first run asked about."""
-        state = _base_state(intent="access_revoke", raw_text="Remove my access to Zoom", action_confirmed=None)
-        asked = await action_node(state)
-        result = await action_node({**asked, "action_confirmed": True})
+        """Destructive intent WITH action_confirmed=True bypasses the guard."""
+        state = _base_state(intent="access_revoke", action_confirmed=True)
+        result = await action_node(state)
 
         assert result["status"] == "resolved"
         assert result["action_taken"] == "access_revoke_executed"
@@ -130,7 +129,7 @@ class TestActionNode:
         """
         state = _base_state(
             user_id="jdoe@corp.com",
-            raw_text="Reset the password for someone.else@corp.com",
+            entities={"username": "someone.else@corp.com"},
         )
         result = await action_node(state)
         assert result["status"] == "escalated"
@@ -236,6 +235,7 @@ class TestDestructiveGateThroughGraph:
             user_id="admin@corp.com",
             channel="text",
         )
+        initial["action_confirmed"] = True
 
         with patch("agents.intake_node.classify", return_value=("access_revoke", 0.95)), \
              patch("agents.knowledge_node.get_llm", return_value=self._fake_llm()), \
@@ -244,8 +244,7 @@ class TestDestructiveGateThroughGraph:
                  new_callable=AsyncMock,
                  return_value=iam_response,
              ) as mock_post:
-            asked = await graph.ainvoke(initial)
-            result = await graph.ainvoke({**asked, "action_confirmed": True})
+            result = await graph.ainvoke(initial)
 
         assert result["status"] == "resolved"
         assert result["action_taken"] == "access_revoke_executed"

@@ -10,7 +10,6 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from agents.state import RetrievedChunk, TicketState
 from core.config import get_settings
 from core.llm import get_llm
-from core.redaction import mask_pii
 from rag.retriever import get_retriever
 from tracing.langsmith import traceable
 
@@ -176,7 +175,7 @@ def knowledge_node(state: TicketState) -> TicketState:
         response = llm.invoke([
             SystemMessage(content=_RESOLUTION_SYSTEM_PROMPT),
             HumanMessage(
-                content=f"Employee's request:\n{mask_pii(ticket_text)}\n\nKnowledge base excerpts:\n{context}{situation}"
+                content=f"Employee's request:\n{ticket_text}\n\nKnowledge base excerpts:\n{context}{situation}"
             ),
         ])
         resolution: str = str(response.content).strip()

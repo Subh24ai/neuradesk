@@ -3,8 +3,8 @@
 import structlog
 
 from agents.state import TicketState
-from notifications.email import send_escalation_alert, send_ticket_notification
-from notifications.slack import org_webhook_url, send_slack_escalation
+from api.email import send_escalation_alert, send_ticket_notification
+from notifications.slack import send_slack_escalation
 from tracing.langsmith import traceable
 
 log = structlog.get_logger(__name__)
@@ -43,9 +43,7 @@ def escalation_node(state: TicketState) -> TicketState:
         reason = "This change needs confirmation before anything happens."
     elif error:
         log.warning("escalation_node.action_failed", ticket_id=state.get("ticket_id"), error=error)
-        reason = state.get("escalation_reason") or (
-            "We couldn't complete this automatically because a system didn't respond, so a support agent will finish it."
-        )
+        reason = "We couldn't complete this automatically because a system didn't respond, so a support agent will finish it."
     else:
         # Keep the specific reason an upstream gate recorded (e.g. the
         # authorization gate's "request names another user's account") rather
@@ -124,8 +122,8 @@ def _send_escalation_notifications(
     except Exception as exc:
         log.warning("escalation_node.user_email_failed", ticket_id=ticket_id, error=str(exc))
 
+    slack_webhook_url: str = state.get("slack_webhook_url") or ""
     try:
-        slack_webhook_url = org_webhook_url(state.get("org_id"))
         if slack_webhook_url:
             send_slack_escalation(
                 webhook_url=slack_webhook_url,

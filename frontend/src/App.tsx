@@ -30,6 +30,7 @@ function isTokenExpired(token: string): boolean {
 interface Submission {
   ticketId: string
   text: string
+  imageB64: string | null
 }
 
 interface TicketCreateResponse {
@@ -202,8 +203,9 @@ export default function App() {
     let cancelled = false
     async function checkHealth() {
       try {
-        // Public liveness only. The detailed check (/health/deep) is for admins and monitoring.
-        const r = await fetch('/health')
+        // /health/deep verifies DB + RAG index + LLM provider config, so the
+        // "agents online" badge reflects real readiness, not just process liveness.
+        const r = await fetch('/health/deep')
         if (!cancelled) setAgentsOnline(r.ok)
       } catch {
         if (!cancelled) setAgentsOnline(false)
@@ -289,7 +291,7 @@ export default function App() {
         throw new Error(body?.detail?.error ?? `HTTP ${res.status}`)
       }
       const data = (await res.json()) as TicketCreateResponse
-      setSubmission({ ticketId: data.ticket_id, text })
+      setSubmission({ ticketId: data.ticket_id, text, imageB64 })
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to create ticket'
       setSubmitError(msg)
@@ -466,6 +468,7 @@ export default function App() {
               <AgentTimeline
                 ticketId={submission.ticketId}
                 text={submission.text}
+                imageB64={submission.imageB64}
                 token={auth.token}
                 onReset={() => setSubmission(null)}
               />

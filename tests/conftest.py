@@ -5,21 +5,14 @@ module-level reads (ENTERPRISE_API_SECRET, LANGCHAIN_TRACING_V2, etc.)
 pick up test values when the modules are first imported by a fixture.
 """
 
-import atexit
 import os
 import tempfile
-import uuid
-
-from tests import pg
 
 # The app's module-level SessionLocal (used by the WebSocket handler, background
 # worker and admin SSE publisher) binds to DATABASE_URL at import time. Point it
-# at a throwaway Postgres database so tests can never read or write a developer's
-# real one (tests/pg.py).
-os.environ["DATABASE_URL"] = pg.create_database()
-# docker-compose `redis-test` (port 6380), or the server named by TEST_REDIS_URL. Never a developer's own.
-os.environ["REDIS_URL"] = os.getenv("TEST_REDIS_URL") or "redis://localhost:6380/0"
-os.environ["APP_ENV"] = "development"  # unset means production (core/env.py)
+# at a throwaway SQLite file so tests can never read or write a developer's real
+# database (and never hang when that database is unavailable).
+os.environ["DATABASE_URL"] = f"sqlite:///{tempfile.mkdtemp(prefix='neuradesk-tests-')}/app.db"
 os.environ.setdefault("LANGCHAIN_TRACING_V2", "false")
 os.environ.setdefault("ENTERPRISE_API_SECRET", "test-enterprise-secret")
 os.environ.setdefault("API_SECRET_KEY", "test-api-secret-key-32chars!!")
@@ -39,16 +32,12 @@ os.environ["DSPY_CACHEDIR"] = tempfile.mkdtemp(prefix="neuradesk-dspy-cache-")
 os.environ["ANTHROPIC_API_KEY"] = ""
 os.environ["OPENAI_API_KEY"] = ""
 
-from collections.abc import Callable, Iterator
-from typing import Any
 from unittest.mock import patch
 
 import dspy
 import pytest
-import redis
 from fastapi.testclient import TestClient
-from sqlalchemy import Engine, create_engine
-from sqlalchemy.engine import make_url
+from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 
@@ -71,69 +60,26 @@ dspy.configure(lm=_OfflineLM())  # configure_dspy() keeps an LM that is already 
 
 from api.auth import hash_password  # noqa: E402
 from api.main import app  # noqa: E402
-from api.models import (  # noqa: E402
-    ActionExecutionModel,
-    OrganizationModel,
-    UserModel,
-    get_db,
-)
+from api.models import Base, OrganizationModel, UserModel, get_db  # noqa: E402
 from api.models import engine as _app_engine  # noqa: E402
-from core.config import get_settings  # noqa: E402
-from scripts.migrate_db import migrate  # noqa: E402
-from tests.desk import desk  # noqa: E402, F401 — fixture shared by several files
 
-# Schema for the module-level engine (used outside request-scoped DI and by the
-# startup check) comes from the migrations, as in production.
-assert migrate(_app_engine) == 0
-
-# Migrated once; every test database is a copy of it.
-_TEMPLATE_URL: str = pg.create_database()
-for _url in (os.environ["DATABASE_URL"], _TEMPLATE_URL):
-    atexit.register(pg.drop_database, _url)
-_template_engine = create_engine(_TEMPLATE_URL)
-assert migrate(_template_engine) == 0
-_template_engine.dispose()  # a template can't be copied while something is connected
+# Tables for the module-level engine (used outside request-scoped DI).
+Base.metadata.create_all(bind=_app_engine)
 
 # ── Database fixtures ─────────────────────────────────────────────────────────
 
-@pytest.fixture()
-def make_database() -> Iterator[Callable[..., str]]:
-    """Factory for database URLs: migrated to head by default, or ``empty=True``. Dropped after the test."""
-    urls: list[str] = []
-
-    def _make(*, empty: bool = False) -> str:
-        urls.append(pg.create_database(None if empty else make_url(_TEMPLATE_URL).database))
-        return urls[-1]
-
-    yield _make
-    for url in urls:
-        pg.drop_database(url)
-
-
-@pytest.fixture()
-def make_engine(make_database: Callable[..., str]) -> Iterator[Callable[..., Engine]]:
-    """Factory for engines, each on its own new database; keyword arguments go to ``create_engine``."""
-    engines: list[Engine] = []
-
-    def _make(*, empty: bool = False, **kwargs: Any) -> Engine:
-        engines.append(create_engine(make_database(empty=empty), **kwargs))
-        return engines[-1]
-
-    yield _make
-    for engine in engines:
-        engine.dispose()
-
-
 @pytest.fixture(scope="function")
-def db_engine(make_engine: Callable[..., Engine]) -> Engine:
-    """An engine on a fresh Postgres database at Alembic head."""
-    return make_engine()
-
-
-@pytest.fixture(autouse=True)
-def _no_checkpointer(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Same graph everywhere: the optional Postgres checkpointer may be installed locally but not in CI."""
-    monkeypatch.setattr("worker.app.get_checkpointer", lambda: None)
+def db_engine(tmp_path):
+    """Fresh SQLite engine + all tables, dropped and disposed after each test."""
+    db_file = tmp_path / "neuradesk_test.db"
+    engine = create_engine(
+        f"sqlite:///{db_file}",
+        connect_args={"check_same_thread": False},
+    )
+    Base.metadata.create_all(bind=engine)
+    yield engine
+    Base.metadata.drop_all(bind=engine)
+    engine.dispose()
 
 
 @pytest.fixture(scope="function")
@@ -159,36 +105,11 @@ def override_db(db_engine):
     app.dependency_overrides.pop(get_db, None)
 
 
-@pytest.fixture(autouse=True)
-def redis_prefix(monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
-    """Give every test its own Redis keys, and remove them afterwards."""
-    prefix = f"test-{uuid.uuid4().hex[:12]}:"
-    monkeypatch.setattr(get_settings(), "redis_key_prefix", prefix)
-    monkeypatch.setattr("events.outbox._quiet_until", 0.0)
-    url = get_settings().redis_url
-    yield prefix
-    client = redis.Redis.from_url(url)
-    if keys := list(client.scan_iter(f"{prefix}*", count=1000)):
-        client.delete(*keys)
-    client.close()
-
-
-@pytest.fixture()
-def redis_switch(monkeypatch: pytest.MonkeyPatch) -> Callable[[bool], None]:
-    """``redis_switch(False)`` makes Redis unreachable for the app; ``True`` brings it back."""
-    url = get_settings().redis_url
-
-    def _switch(up: bool) -> None:
-        monkeypatch.setattr(get_settings(), "redis_url", url if up else "redis://127.0.0.1:1/0")
-
-    return _switch
-
-
 # ── API clients ───────────────────────────────────────────────────────────────
 
 @pytest.fixture(scope="function")
 def test_client(override_db) -> TestClient:
-    """Unauthenticated FastAPI TestClient backed by an isolated database."""
+    """Unauthenticated FastAPI TestClient backed by an isolated SQLite DB."""
     return TestClient(app)
 
 
@@ -279,15 +200,6 @@ _DEFAULT_ENTERPRISE_RESPONSE: dict = {
     },
     "timestamp": "2026-01-01T00:00:00+00:00",
 }
-
-
-@pytest.fixture(autouse=True)
-def _forget_past_actions():
-    """Unit tests reuse ticket ids on the module-level DB; a past success would be replayed."""
-    yield
-    with sessionmaker(bind=_app_engine)() as db:
-        db.query(ActionExecutionModel).delete()
-        db.commit()
 
 
 @pytest.fixture(autouse=True)

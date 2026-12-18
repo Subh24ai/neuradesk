@@ -5,9 +5,6 @@ import os
 import dspy
 
 from core.config import get_settings
-from core.logging import configure_logging
-
-configure_logging()  # importing DSPy replaced the redacting log setup
 
 _cfg = get_settings()
 

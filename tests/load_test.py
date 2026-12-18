@@ -28,7 +28,7 @@ BASE_URL: str = os.environ.get("NEURADESK_URL", "http://localhost:8000")
 ENTERPRISE_URL: str = os.environ.get("ENTERPRISE_URL", "http://localhost:8001")
 
 TOTAL_TICKETS = 100
-# Local Groq rate limits: 3 concurrent is stable locally.
+# SQLite and local Groq rate limits: 3 concurrent is stable locally.
 # Increase to 10+ when running against PostgreSQL in Cloud Run.
 CONCURRENCY = int(os.environ.get("LOAD_CONCURRENCY", "3"))
 

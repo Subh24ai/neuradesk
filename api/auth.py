@@ -1,6 +1,5 @@
 """JWT authentication utilities and /auth router."""
 
-import asyncio
 import os
 import re
 import secrets
@@ -16,10 +15,9 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from jwt.exceptions import ExpiredSignatureError, InvalidTokenError
 from pydantic import BaseModel, Field
-from sqlalchemy import func, update
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from api.auditing import record
 from api.email import (
     EmailNotConfiguredError,
     send_otp_email,  # noqa: F401 — re-exported for callers that mock it
@@ -45,10 +43,7 @@ from api.models import (
     get_db,
 )
 from core.config import get_settings
-from core.db.models import OrgControlsModel
-from core.env import is_development
-from core.ratelimit import client_ip
-from core.ratelimit import limiter as _limiter
+from core.ratelimit import make_limiter
 
 load_dotenv()
 
@@ -82,9 +77,10 @@ def _smtp_configured() -> bool:
         and os.environ.get("SMTP_PASS")
     )
 
+_ENV = os.environ.get("APP_ENV", "development")
 if not _SECRET_KEY:
-    if not is_development():
-        raise RuntimeError("API_SECRET_KEY must be set unless APP_ENV=development — refusing to start with no secret")
+    if _ENV == "production":
+        raise RuntimeError("API_SECRET_KEY must be set in production — refusing to start with no secret")
     _SECRET_KEY = "dev-insecure-key-change-me"
 
 _http_bearer = HTTPBearer(auto_error=True)
@@ -207,12 +203,6 @@ def _record_session(token_str: str, db: Session, request: Request | None = None)
         log.warning("auth.record_session.failed")
 
 
-def _start_session(db: Session, user: UserModel, token_str: str, request: Request, via: str) -> None:
-    """Store the new session and audit it. Not part of ``_record_session``, which ignores errors."""
-    _record_session(token_str, db, request)
-    record(db, user, "auth.session_started", object_type="user", object_id=user.id, data={"via": via})
-
-
 def _deactivated() -> HTTPException:
     """Error for accounts an admin has deactivated."""
     return HTTPException(
@@ -249,17 +239,6 @@ def _active_payload(credentials: HTTPAuthorizationCredentials, db: Session) -> d
             detail={"error": "Token has been revoked", "code": "TOKEN_REVOKED"},
         )
     return payload
-
-
-def _known_user(db: Session, user_id: str) -> UserModel:
-    """Return the account a valid token belongs to; 401 if it has been removed."""
-    user = db.get(UserModel, user_id)
-    if user is None:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail={"error": "User not found", "code": "USER_NOT_FOUND"},
-        )
-    return user
 
 
 def _revoke_jti(db: Session, jti: str, expires_at: datetime) -> None:
@@ -321,29 +300,6 @@ def generate_otp(length: int = 6) -> str:
     return "".join([str(secrets.randbelow(10)) for _ in range(length)])
 
 
-def _take_otp_attempt(db: Session, user: UserModel) -> None:
-    """Record one guess at ``user``'s code before it is compared; 429 once the cap is passed.
-
-    The database does the increment (``otp_attempts = otp_attempts + 1``) and returns
-    this caller's own number, so parallel guesses can never share a count.
-    """
-    attempt = db.execute(
-        update(UserModel)
-        .where(UserModel.id == user.id)
-        .values(otp_attempts=UserModel.otp_attempts + 1)
-        .returning(UserModel.otp_attempts)
-        .execution_options(synchronize_session=False)
-    ).scalar_one()
-    record(db, user, "auth.code_tried", object_type="user", object_id=user.id, data={"attempt": attempt})
-    db.commit()
-    db.refresh(user)  # compare with the code as it is now
-    if attempt > _MAX_OTP_ATTEMPTS:
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail={"error": "Too many incorrect attempts — request a new code", "code": "OTP_LOCKED"},
-        )
-
-
 # ── FastAPI dependency ────────────────────────────────────────────────────────
 
 def get_current_user(
@@ -377,61 +333,8 @@ def get_current_user(
 
 # ── Auth router ───────────────────────────────────────────────────────────────
 
-# Route name -> (limit per client IP, limit per account). Routes not listed use
-# _DEFAULT_AUTH_LIMIT. "Account" is the email in the body, or the token's user.
-_AUTH_LIMITS: dict[str, tuple[str, str]] = {
-    "login": ("20/minute", "10/5minute"),
-    "register": ("10/minute", "5/hour"),
-    "verify_otp": ("10/minute", "20/hour"),
-    "resend_otp": ("3/minute", "5/hour"),
-    # Asking for a code resets its attempt counter, so this also caps total guesses.
-    "forgot_password": ("5/minute", "5/hour"),
-    "reset_password": ("10/minute", "20/hour"),
-    "change_password": ("10/minute", "10/hour"),
-    "refresh_token": ("30/minute", "30/minute"),
-}
-_DEFAULT_AUTH_LIMIT: tuple[str, str] = ("120/minute", "60/minute")
-
-
-async def _request_account(request: Request) -> str | None:
-    """The account a request is about: its bearer token's user, else the email in the body."""
-    scheme, _, token = request.headers.get("authorization", "").partition(" ")
-    if scheme.lower() == "bearer":
-        try:
-            return str(_decode_token(token).get("sub") or "") or None
-        except HTTPException:
-            return None  # the endpoint itself rejects the token
-    try:
-        body = await request.json()
-    except (ValueError, UnicodeDecodeError):
-        return None
-    email = body.get("email") if isinstance(body, dict) else None
-    return email.strip().lower()[:255] if isinstance(email, str) and email.strip() else None
-
-
-async def _limit_auth_request(request: Request) -> None:
-    """Rate-limit every /auth route per client IP and per account (429 when exceeded)."""
-    if not _limiter.enabled:
-        return
-    route: str = request.scope["route"].name
-    per_ip, per_account = _AUTH_LIMITS.get(route, _DEFAULT_AUTH_LIMIT)
-    checks = [(per_ip, "ip", client_ip(request))]
-    account = await _request_account(request)
-    if account:
-        checks.append((per_account, "account", account))
-    for rule, kind, identity in checks:
-        wait = await asyncio.to_thread(_limiter.hit, rule, f"auth:{route}", kind, identity)
-        if wait is not None:
-            log.warning("auth.rate_limited", route=route, limited_by=kind)
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail={"error": "Too many attempts. Please wait a few minutes and try again.",
-                        "code": "RATE_LIMITED"},
-                headers={"Retry-After": str(wait)},
-            )
-
-
-auth_router = APIRouter(prefix="/auth", tags=["auth"], dependencies=[Depends(_limit_auth_request)])
+auth_router = APIRouter(prefix="/auth", tags=["auth"])
+_limiter = make_limiter()  # production only; real client IP behind proxies
 
 # If set, new-org creation (becoming admin) requires this token in the request.
 # Joining an existing org via invite_code is always open.
@@ -446,7 +349,7 @@ def auth_config() -> dict[str, Any]:
     """Expose whether org creation is restricted so the frontend can show/hide the token field."""
     return {
         "org_creation_restricted": bool(_ORG_CREATION_SECRET),
-        "work_email_required": not is_development(),
+        "work_email_required": _ENV == "production",
     }
 
 
@@ -469,6 +372,7 @@ def me(user: UserModel = Depends(get_current_user), db: Session = Depends(get_db
     status_code=status.HTTP_201_CREATED,
     summary="Register — creates a new org (admin) or joins an existing one via invite code",
 )
+@_limiter.limit("10/minute")
 def register(request: Request, req: RegisterRequest, db: Session = Depends(get_db)) -> OtpSentResponse:
     """Create an unverified account and dispatch an OTP. Account is active only after /verify-otp."""
     if not req.org_name and not req.invite_code:
@@ -495,7 +399,7 @@ def register(request: Request, req: RegisterRequest, db: Session = Depends(get_d
             },
         )
 
-    if not is_development() and _is_personal_email(req.email):
+    if _ENV == "production" and _is_personal_email(req.email):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail={
@@ -557,7 +461,6 @@ def register(request: Request, req: RegisterRequest, db: Session = Depends(get_d
             )
             db.add(org)
             db.flush()  # populate org.id before creating user
-            db.add(OrgControlsModel(org_id=org.id))
             role = "admin"
 
         otp = generate_otp()
@@ -573,7 +476,6 @@ def register(request: Request, req: RegisterRequest, db: Session = Depends(get_d
             otp_expires_at=datetime.now(UTC) + timedelta(minutes=_OTP_EXPIRE_MINUTES),
         )
         db.add(user)
-        db.flush()
 
         # Send email BEFORE committing so a delivery failure rolls back cleanly.
         # The user record never lands in the DB if email can't be sent.
@@ -590,11 +492,6 @@ def register(request: Request, req: RegisterRequest, db: Session = Depends(get_d
                 detail={"error": "Failed to send verification email", "code": "EMAIL_FAILED"},
             ) from exc
 
-        # After the email: appending locks the org's chain, and sending can take seconds.
-        if not req.invite_code:
-            record(db, user, "org.created", object_type="org", object_id=org.id)
-        record(db, user, "user.registered", object_type="user", object_id=user.id,
-               data={"role": role, "invite_id": invite.id if req.invite_code and invite else None})
         db.commit()
         db.refresh(user)
         log.info("auth.register.otp_created", user_id=user.id, email=user.email, org_id=org.id, role=role)
@@ -610,9 +507,9 @@ def register(request: Request, req: RegisterRequest, db: Session = Depends(get_d
         ) from exc
 
     dev_otp_hint: str | None = None
-    if is_development() and not _smtp_configured():
+    if _ENV != "production" and not _smtp_configured():
         dev_otp_hint = otp
-        log.warning("auth.register.dev_otp", email=req.email,
+        log.warning("auth.register.dev_otp", email=req.email, otp=otp,
                     hint="SMTP not configured — OTP shown in response (dev only)")
     return OtpSentResponse(message="OTP sent", email=req.email, dev_otp=dev_otp_hint)
 
@@ -622,6 +519,7 @@ def register(request: Request, req: RegisterRequest, db: Session = Depends(get_d
     response_model=TokenResponse,
     summary="Verify the OTP and activate the account",
 )
+@_limiter.limit("10/minute")
 def verify_otp(request: Request, req: OtpVerifyRequest, db: Session = Depends(get_db)) -> TokenResponse:
     """Validate the 6-digit OTP, mark the account verified, and return an access token."""
     user = db.query(UserModel).filter(func.lower(UserModel.email) == req.email).first()
@@ -657,15 +555,25 @@ def verify_otp(request: Request, req: OtpVerifyRequest, db: Session = Depends(ge
         )
 
     # Lock the code out after too many wrong guesses (brute-force protection).
-    _take_otp_attempt(db, user)
-    if not user.otp or not secrets.compare_digest(user.otp, req.otp):
+    if (user.otp_attempts or 0) >= _MAX_OTP_ATTEMPTS:
+        user.otp = None
+        user.otp_expires_at = None
+        db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail={"error": "Too many incorrect attempts — request a new code", "code": "OTP_LOCKED"},
+        )
+
+    if not secrets.compare_digest(user.otp, req.otp):
+        user.otp_attempts = (user.otp_attempts or 0) + 1
+        db.commit()
         raise _invalid
 
     user.is_verified = True
     user.otp = None
     user.otp_expires_at = None
     user.otp_attempts = 0
-    record(db, user, "user.verified", object_type="user", object_id=user.id)
+    db.commit()
 
     org = db.get(OrganizationModel, user.org_id) if user.org_id else None
     log.info("auth.verify_otp.success", user_id=user.id, org_id=user.org_id)
@@ -673,7 +581,7 @@ def verify_otp(request: Request, req: OtpVerifyRequest, db: Session = Depends(ge
         user.id, user.email, user.org_id or "", org.name if org else "", user.role,
         user.first_name or "", user.last_name or "",
     )
-    _start_session(db, user, token_str, request, "sign_up_code")
+    _record_session(token_str, db, request)
     db.commit()
     return TokenResponse(access_token=token_str)
 
@@ -683,6 +591,7 @@ def verify_otp(request: Request, req: OtpVerifyRequest, db: Session = Depends(ge
     response_model=OtpSentResponse,
     summary="Resend a fresh OTP to the registered email",
 )
+@_limiter.limit("3/minute")
 def resend_otp(request: Request, req: OtpResendRequest, db: Session = Depends(get_db)) -> OtpSentResponse:
     """Generate a new OTP (invalidating the previous one) and send it by email.
 
@@ -698,7 +607,6 @@ def resend_otp(request: Request, req: OtpResendRequest, db: Session = Depends(ge
     user.otp = otp
     user.otp_expires_at = datetime.now(UTC) + timedelta(minutes=_OTP_EXPIRE_MINUTES)
     user.otp_attempts = 0
-    record(db, user, "auth.code_issued", object_type="user", object_id=user.id, data={"for": "sign_up"})
     db.commit()
 
     try:
@@ -713,9 +621,9 @@ def resend_otp(request: Request, req: OtpResendRequest, db: Session = Depends(ge
         ) from exc
 
     log.info("auth.resend_otp", email=req.email)
-    dev_otp_hint: str | None = otp if is_development() and not _smtp_configured() else None
+    dev_otp_hint: str | None = otp if _ENV != "production" and not _smtp_configured() else None
     if dev_otp_hint:
-        log.warning("auth.resend_otp.dev_otp", email=req.email)
+        log.warning("auth.resend_otp.dev_otp", email=req.email, otp=otp)
     return OtpSentResponse(message="OTP sent", email=req.email, dev_otp=dev_otp_hint)
 
 
@@ -724,6 +632,7 @@ def resend_otp(request: Request, req: OtpResendRequest, db: Session = Depends(ge
     response_model=OtpSentResponse,
     summary="Send a 6-digit reset code to the registered email",
 )
+@_limiter.limit("5/minute")
 def forgot_password(request: Request, req: ForgotPasswordRequest, db: Session = Depends(get_db)) -> OtpSentResponse:
     """Generate a password-reset OTP and email it. Always returns 200 to avoid user enumeration."""
     dev_otp_hint: str | None = None
@@ -733,15 +642,14 @@ def forgot_password(request: Request, req: ForgotPasswordRequest, db: Session = 
         user.otp = otp
         user.otp_expires_at = datetime.now(UTC) + timedelta(minutes=_OTP_EXPIRE_MINUTES)
         user.otp_attempts = 0
-        record(db, user, "auth.code_issued", object_type="user", object_id=user.id, data={"for": "password_reset"})
         db.commit()
         try:
             send_otp_email(req.email, otp)
         except Exception:
             log.exception("auth.forgot_password.email_failed", email=req.email)
-        if is_development() and not _smtp_configured():
+        if _ENV != "production" and not _smtp_configured():
             dev_otp_hint = otp
-            log.warning("auth.forgot_password.dev_otp", email=req.email)
+            log.warning("auth.forgot_password.dev_otp", email=req.email, otp=otp)
     # Always succeed — don't reveal whether the email exists
     return OtpSentResponse(message="OTP sent", email=req.email, dev_otp=dev_otp_hint)
 
@@ -767,8 +675,18 @@ def reset_password(request: Request, req: ResetPasswordRequest, db: Session = De
     if datetime.now(UTC) > expires:
         raise invalid
 
-    _take_otp_attempt(db, user)
-    if not user.otp or not secrets.compare_digest(user.otp, req.otp):
+    if (user.otp_attempts or 0) >= _MAX_OTP_ATTEMPTS:
+        user.otp = None
+        user.otp_expires_at = None
+        db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail={"error": "Too many incorrect attempts — request a new code", "code": "OTP_LOCKED"},
+        )
+
+    if not secrets.compare_digest(user.otp, req.otp):
+        user.otp_attempts = (user.otp_attempts or 0) + 1
+        db.commit()
         raise invalid
 
     if not user.is_active:
@@ -779,9 +697,8 @@ def reset_password(request: Request, req: ResetPasswordRequest, db: Session = De
     user.otp_expires_at = None
     user.otp_attempts = 0
     # Account recovery: whoever else was signed in (e.g. with a stolen session) loses access.
-    signed_out = _revoke_other_sessions(db, user.id, keep_jti=None)
-    record(db, user, "auth.password_changed", object_type="user", object_id=user.id,
-           data={"via": "reset_code", "sessions_ended": signed_out})
+    _revoke_other_sessions(db, user.id, keep_jti=None)
+    db.commit()
 
     org = db.get(OrganizationModel, user.org_id) if user.org_id else None
     log.info("auth.reset_password.success", user_id=user.id)
@@ -789,7 +706,7 @@ def reset_password(request: Request, req: ResetPasswordRequest, db: Session = De
         user.id, user.email, user.org_id or "", org.name if org else "", user.role,
         user.first_name or "", user.last_name or "",
     )
-    _start_session(db, user, token_str, request, "reset_code")
+    _record_session(token_str, db, request)
     db.commit()
     return TokenResponse(access_token=token_str)
 
@@ -831,7 +748,7 @@ def refresh_token(
     old_jti, old_exp = payload.get("jti"), payload.get("exp")
     if old_jti and old_exp:
         _revoke_jti(db, old_jti, datetime.fromtimestamp(old_exp, tz=UTC))
-    _start_session(db, user, token_str, request, "refresh")
+    _record_session(token_str, db, request)
     db.commit()
     return TokenResponse(access_token=token_str)
 
@@ -889,15 +806,14 @@ def change_password(
         exp = payload.get("exp")
         _revoke_jti(db, old_jti, datetime.fromtimestamp(exp, tz=UTC) if exp
                     else datetime.now(UTC) + timedelta(minutes=_TOKEN_EXPIRE_MINUTES))
-    record(db, user, "auth.password_changed", object_type="user", object_id=user.id,
-           data={"via": "current_password", "sessions_ended": others})
+    db.commit()
     org = db.get(OrganizationModel, user.org_id) if user.org_id else None
     log.info("auth.change_password", user_id=user.id, other_sessions_signed_out=others)
     token_str = create_access_token(
         user.id, user.email, user.org_id or "", org.name if org else "", user.role,
         user.first_name or "", user.last_name or "",
     )
-    _start_session(db, user, token_str, request, "password_change")
+    _record_session(token_str, db, request)
     db.commit()
     return PasswordChangedResponse(access_token=token_str, other_sessions_signed_out=others)
 
@@ -918,8 +834,6 @@ def logout(
             else datetime.now(UTC) + timedelta(minutes=_TOKEN_EXPIRE_MINUTES)
         )
         db.add(TokenBlocklistModel(jti=jti, expires_at=expires_at))
-        user = _known_user(db, str(payload.get("sub")))
-        record(db, user, "auth.session_ended", object_type="user", object_id=user.id, data={"sessions": 1})
         db.commit()
     log.info("auth.logout", jti=jti)
     return {"message": "Logged out successfully"}
@@ -1019,8 +933,6 @@ def revoke_session(
 
     if not db.get(TokenBlocklistModel, jti):
         db.add(TokenBlocklistModel(jti=jti, expires_at=session.expires_at))
-        record(db, _known_user(db, user_id), "auth.session_ended", object_type="user", object_id=user_id,
-               data={"sessions": 1})
         db.commit()
 
     log.info("auth.revoke_session", jti=jti, user_id=user_id)
@@ -1040,9 +952,6 @@ def revoke_other_sessions(
             detail={"error": "Invalid token", "code": "TOKEN_INVALID"},
         )
     count = _revoke_other_sessions(db, user_id, keep_jti=payload.get("jti"))
-    if count:
-        record(db, _known_user(db, user_id), "auth.session_ended", object_type="user", object_id=user_id,
-               data={"sessions": count})
     db.commit()
     log.info("auth.revoke_other_sessions", user_id=user_id, count=count)
     return {"signed_out": count}
@@ -1062,7 +971,6 @@ def update_me(
             detail={"error": "First and last name are required", "code": "NAME_REQUIRED"},
         )
     user.first_name, user.last_name = first, last
-    record(db, user, "user.profile_updated", object_type="user", object_id=user.id, data={"fields": ["name"]})
     db.commit()
     org = db.get(OrganizationModel, user.org_id) if user.org_id else None
     log.info("auth.update_me", user_id=user.id)
@@ -1071,6 +979,7 @@ def update_me(
 
 
 @auth_router.post("/login", response_model=TokenResponse, summary="Login with email + password")
+@_limiter.limit("20/minute")
 def login(request: Request, req: LoginRequest, db: Session = Depends(get_db)) -> TokenResponse:
     """Verify credentials and return an 8-hour access token. Rejects unverified accounts."""
     try:
@@ -1092,7 +1001,7 @@ def login(request: Request, req: LoginRequest, db: Session = Depends(get_db)) ->
         token_str = create_access_token(
             user.id, user.email, user.org_id or "", org.name if org else "", user.role
         )
-        _start_session(db, user, token_str, request, "password")
+        _record_session(token_str, db, request)
         db.commit()
         return TokenResponse(access_token=token_str)
     except HTTPException:

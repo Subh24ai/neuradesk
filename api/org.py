@@ -1,13 +1,11 @@
 """Organisation management endpoints."""
 
 import secrets
-from typing import Any
 
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
-from api.auditing import record
 from api.auth import _revoke_other_sessions, get_current_user
 from api.models import (
     MemberResponse,
@@ -82,7 +80,6 @@ def regenerate_invite(
             detail={"error": "Organisation not found", "code": "ORG_NOT_FOUND"},
         )
     org.invite_code = secrets.token_urlsafe(12)
-    record(db, current_user, "org.invite_regenerated", object_type="org", object_id=org.id)
     db.commit()
     log.info("org.invite_regenerated", org_id=org.id)
     return OrgResponse(
@@ -174,18 +171,10 @@ def update_member(
                 detail={"error": "Your organisation needs at least one active admin", "code": "LAST_ADMIN"},
             )
 
-    old_role, member.role = member.role, new_role
-    was_active = member.is_active
-    deactivating = was_active and not new_active
+    member.role = new_role
+    deactivating = member.is_active and not new_active
     member.is_active = new_active
     revoked = _revoke_other_sessions(db, member.id, keep_jti=None) if deactivating else 0
-    changes: list[tuple[str, dict[str, Any]]] = []
-    if new_role != old_role:
-        changes.append(("role.granted" if new_role == "admin" else "role.revoked", {"role": "admin"}))
-    if new_active != was_active:
-        changes.append(("user.reactivated" if new_active else "user.deactivated", {"sessions_ended": revoked}))
-    for action, data in changes:
-        record(db, current_user, action, object_type="user", object_id=member.id, data=data)
     db.commit()
     log.info("org.member_updated", org_id=current_user.org_id, member_id=member.id,
              role=member.role, is_active=member.is_active, sessions_revoked=revoked, by=current_user.id)

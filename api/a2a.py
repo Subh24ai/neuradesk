@@ -15,6 +15,7 @@ import asyncio
 import json
 import os
 import secrets
+import threading
 import uuid
 from collections.abc import AsyncGenerator
 from datetime import UTC, datetime
@@ -25,8 +26,9 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
+from agents.knowledge_node import knowledge_node
+from agents.state import TicketState
 from core.config import get_settings
-from events import questions
 
 log = structlog.get_logger(__name__)
 _cfg = get_settings()
@@ -114,15 +116,48 @@ def _extract_query(message: dict[str, Any]) -> str:
     return ""
 
 
-async def _send(query: str) -> str:
-    """Hand the question to the worker, which holds the models and the index. 503 if the queue is down."""
-    try:
-        return await questions.send(query, _A2A_QUERY_TIMEOUT)
-    except questions.QueueUnavailableError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail={"error": "The knowledge service is unavailable. Try again shortly.", "code": "QUEUE_UNAVAILABLE"},
-        ) from exc
+def _run_knowledge_query(query: str) -> tuple[str, list[dict[str, Any]]]:
+    """Build a minimal TicketState, run knowledge_node, return (answer, chunks).
+
+    Args:
+        query: Natural-language question from the calling agent.
+
+    Returns:
+        Tuple of (resolution text, list of RetrievedChunk dicts).
+    """
+    state: TicketState = {  # type: ignore[assignment]
+        "ticket_id": str(uuid.uuid4()),
+        "user_id": "a2a-caller",
+        "created_at": datetime.now(UTC),
+        "trace_id": str(uuid.uuid4()),
+        "channel": "text",
+        "raw_text": query,
+        "raw_image_b64": None,
+        "extracted_text": None,
+        "category": "unknown",
+        "intent": None,
+        "priority": "MEDIUM",
+        "confidence": 0.9,
+        "entities": {},
+        "retrieved_chunks": None,
+        "resolution_template": None,
+        "action_taken": None,
+        "action_result": None,
+        "action_confirmed": None,
+        "resolution": None,
+        "escalated": None,
+        "escalation_reason": None,
+        "assignee_group": None,
+        "status": "retrieving",
+        "error": None,
+        "trace_url": None,
+    }
+    result = knowledge_node(state)
+    answer: str = result.get("resolution") or "No answer found in the knowledge base."
+    chunks: list[dict[str, Any]] = [
+        dict(c) for c in (result.get("retrieved_chunks") or [])
+    ]
+    return answer, chunks
 
 
 async def _json_body(request: Request) -> dict[str, Any]:
@@ -204,22 +239,19 @@ async def task_send(
             },
         }
 
-    failed = {
-        "id": task_id,
-        "sessionId": session_id,
-        "status": {"state": "failed", "timestamp": _now_iso()},
-    }
-    reply_to = await _send(query)
     try:
-        answer = await questions.wait(reply_to, _A2A_QUERY_TIMEOUT)
-    except (TimeoutError, questions.QueueUnavailableError) as exc:
-        log.error("a2a.task_send.no_answer", task_id=task_id, exc_type=type(exc).__name__)
-        return failed
-    if answer.text is None:
-        log.error("a2a.task_send.search_failed", task_id=task_id)
-        return failed
+        loop = asyncio.get_running_loop()
+        answer, chunks = await loop.run_in_executor(None, _run_knowledge_query, query)
+    except Exception as exc:
+        log.exception("a2a.task_send.error", task_id=task_id)
+        return {
+            "id": task_id,
+            "sessionId": session_id,
+            "status": {"state": "failed", "timestamp": _now_iso()},
+            "metadata": {"error": str(exc)},
+        }
 
-    log.info("a2a.task_send.done", task_id=task_id, chunks=len(answer.sources))
+    log.info("a2a.task_send.done", task_id=task_id, chunks=len(chunks))
     return {
         "id": task_id,
         "sessionId": session_id,
@@ -229,12 +261,12 @@ async def task_send(
                 "name": "resolution",
                 "index": 0,
                 "lastChunk": True,
-                "parts": [{"type": "text", "text": answer.text}],
+                "parts": [{"type": "text", "text": answer}],
             }
         ],
         "metadata": {
-            "chunks_retrieved": len(answer.sources),
-            "sources": answer.sources,
+            "chunks_retrieved": len(chunks),
+            "sources": [c.get("source", "") for c in chunks],
         },
     }
 
@@ -288,11 +320,6 @@ async def task_send_subscribe(
             },
         )
     await _subscribe_semaphore.acquire()
-    try:
-        reply_to = await _send(query) if query else ""
-    except BaseException:
-        _subscribe_semaphore.release()
-        raise
 
     async def _event_stream() -> AsyncGenerator[str, None]:
         """Yield SSE-formatted events: working → artifact → completed.
@@ -336,14 +363,37 @@ async def task_send_subscribe(
                 )
                 return
 
-            # 2. Wait for the worker's answer.
+            # 2. Run retrieval in a background thread (keeps the event loop unblocked).
+            result_queue: asyncio.Queue[tuple[str, Any, Any]] = asyncio.Queue()
+            loop = asyncio.get_running_loop()
+
+            def _run_in_thread() -> None:
+                try:
+                    answer, chunks = _run_knowledge_query(query)
+                    loop.call_soon_threadsafe(result_queue.put_nowait, ("ok", answer, chunks))
+                except Exception as exc:
+                    loop.call_soon_threadsafe(
+                        result_queue.put_nowait, ("error", str(exc), [])
+                    )
+
+            threading.Thread(target=_run_in_thread, daemon=True).start()
             try:
-                answer = await questions.wait(reply_to, _A2A_QUERY_TIMEOUT)
-            except (TimeoutError, questions.QueueUnavailableError) as exc:
-                log.error("a2a.task_subscribe.no_answer", task_id=task_id, exc_type=type(exc).__name__)
-                answer = questions.Answer(None, [])
-            if answer.text is None:
-                log.error("a2a.task_subscribe.failed", task_id=task_id)
+                status, answer, chunks = await asyncio.wait_for(
+                    result_queue.get(), timeout=_A2A_QUERY_TIMEOUT
+                )
+            except TimeoutError:
+                log.error("a2a.task_subscribe.timeout", task_id=task_id, timeout=_A2A_QUERY_TIMEOUT)
+                yield _sse(
+                    {
+                        "id": task_id,
+                        "status": {"state": "failed", "timestamp": _now_iso()},
+                        "final": True,
+                    }
+                )
+                return
+
+            if status == "error":
+                log.error("a2a.task_subscribe.error", task_id=task_id, error=answer)
                 yield _sse(
                     {
                         "id": task_id,
@@ -361,10 +411,10 @@ async def task_send_subscribe(
                         "name": "resolution",
                         "index": 0,
                         "lastChunk": True,
-                        "parts": [{"type": "text", "text": answer.text}],
+                        "parts": [{"type": "text", "text": answer}],
                         "metadata": {
-                            "chunks_retrieved": len(answer.sources),
-                            "sources": answer.sources,
+                            "chunks_retrieved": len(chunks),
+                            "sources": [c.get("source", "") for c in chunks],
                         },
                     },
                 }

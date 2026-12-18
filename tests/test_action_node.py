@@ -88,7 +88,6 @@ class TestActionNode:
         state = _base_state(
             intent="access_request",
             category="access_request",
-            raw_text="I need access to Jira",
         )
 
         with patch(
@@ -141,7 +140,7 @@ class TestActionNode:
     @pytest.mark.asyncio
     async def test_destructive_action_blocked_without_confirmation(self) -> None:
         """Destructive intent without confirmation halts for user confirmation — no API call made."""
-        state = _base_state(intent="access_revoke", raw_text="Remove my access to Zoom", action_confirmed=None)
+        state = _base_state(intent="access_revoke", action_confirmed=None)
 
         with patch("agents.action_node._post_enterprise") as mock_post:
             result = await action_node(state)
@@ -228,7 +227,7 @@ class TestActionNode:
         state = _base_state(
             intent="password_reset",
             user_id="alice@corp.com",
-            raw_text="Reset the password for victim@corp.com",  # someone else
+            entities={"username": "victim@corp.com"},  # someone else
         )
 
         with patch("agents.action_node._post_enterprise") as mock_post:
@@ -334,10 +333,12 @@ class TestKnowledgeGroundingDecoupled:
 @pytest.mark.parametrize("text", [
     "Grant me admin access to every system",
     "I need root on the build servers",
+    "Please give me access to the production database",
+    "I need access to the payroll system",
     "Give me access to all drives",
 ])
 async def test_privileged_access_requests_go_to_a_human(text: str) -> None:
-    """Admin or 'every system' access is never auto-provisioned (production: test_access_approval.py)."""
+    """Admin / production / payroll / 'every system' access is never auto-provisioned."""
     state = _base_state(intent="access_request", category="access_request", raw_text=text)
     with patch("agents.action_node._post_enterprise") as mock_post:
         result = await action_node(state)
@@ -348,10 +349,10 @@ async def test_privileged_access_requests_go_to_a_human(text: str) -> None:
 
 @pytest.mark.asyncio
 async def test_standard_access_request_is_still_automatic() -> None:
-    """Low-risk access on the allow-list is still provisioned automatically."""
+    """Ordinary access (a shared drive, a Jira project) is still provisioned automatically."""
     state = _base_state(intent="access_request", category="access_request",
-                        raw_text="I need access to Jira for the Q3 audit")
-    with patch("agents.action_node._post_enterprise", return_value={"success": True}) as mock_post:
+                        raw_text="I need access to the Finance shared drive for the Q3 audit")
+    with patch("agents.action_node._post_enterprise", return_value={"status": "ok"}) as mock_post:
         result = await action_node(state)
     mock_post.assert_called_once()
     assert result["status"] == "resolved"

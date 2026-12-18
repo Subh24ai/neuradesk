@@ -13,18 +13,15 @@ import os
 import secrets
 import time
 import uuid
-from collections import OrderedDict
-from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Any
 
 import structlog
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, HTTPException, Request, Response, status
+from fastapi import Depends, FastAPI, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel
 
-import core.logging  # noqa: F401 — log lines without secrets
 from services.audit_log import log_audit
 from services.iam_api import router as iam_router
 
@@ -48,35 +45,6 @@ app = FastAPI(
 # Mount the destructive IAM endpoints (/iam/*) on the same app/base URL so the
 # action node reaches them via the existing ENTERPRISE_API_BASE_URL.
 app.include_router(iam_router)
-
-
-# ── Idempotency ───────────────────────────────────────────────────────────────
-
-# Answers by (path, Authorization, Idempotency-Key). In memory: this is a stub service.
-_MAX_REPLAYS = 10_000
-_replays: OrderedDict[tuple[str, str, str], bytes] = OrderedDict()
-
-
-@app.middleware("http")
-async def _replay_repeated_keys(
-    request: Request, call_next: Callable[[Request], Awaitable[Response]],
-) -> Response:
-    """Return the first successful answer again when a request repeats an Idempotency-Key."""
-    key = request.headers.get("Idempotency-Key")
-    if request.method != "POST" or not key:
-        return await call_next(request)
-    slot = (request.url.path, request.headers.get("Authorization", ""), key)
-    if slot in _replays:
-        log.info("enterprise.replayed", path=request.url.path)
-        return Response(_replays[slot], media_type="application/json", headers={"Idempotent-Replayed": "true"})
-    response = await call_next(request)
-    if response.status_code != status.HTTP_200_OK:
-        return response
-    body = b"".join([chunk async for chunk in response.body_iterator])  # type: ignore[attr-defined]
-    _replays[slot] = body
-    if len(_replays) > _MAX_REPLAYS:
-        _replays.popitem(last=False)
-    return Response(body, media_type="application/json")
 
 
 # ── Auth dependency ───────────────────────────────────────────────────────────
@@ -105,7 +73,6 @@ def _envelope(action: str, destructive: bool, result: dict[str, Any]) -> dict[st
     """Wrap result data in the standard enterprise API response shape."""
     return {
         "success": True,
-        "is_mock": True,  # T13: nothing real happened
         "action": action,
         "destructive": destructive,
         "result": result,

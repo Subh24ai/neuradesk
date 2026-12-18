@@ -1,7 +1,7 @@
 """initial_schema
 
 Revision ID: 98496fd33522
-Revises: 0a0b0c0d0e0f
+Revises: 
 Create Date: 2026-05-17 16:47:38.881503
 
 """
@@ -11,7 +11,7 @@ from alembic import op
 
 # revision identifiers, used by Alembic.
 revision: str = '98496fd33522'
-down_revision: str | Sequence[str] | None = '0a0b0c0d0e0f'
+down_revision: str | Sequence[str] | None = None
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
