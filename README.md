@@ -161,6 +161,9 @@ All commands run from the repo root (`neuradesk/`) unless noted.
 
 **Every day — start the app (4 terminals)**
 ```bash
+# First, Postgres and Redis (they run in the background until you stop them)
+docker compose up -d --wait db redis
+
 # Terminal 1 — mock enterprise APIs (port 8001)
 source .venv/bin/activate
 uvicorn services.enterprise_api:app --port 8001
@@ -176,7 +179,20 @@ python -m worker
 # Terminal 4 — frontend (port 3000)
 cd frontend && npm run dev
 ```
-Open **http://localhost:3000**. Stop any terminal with `Ctrl + C`.
+Open **http://localhost:3000**.
+
+**Stop the app**
+```bash
+# Ctrl + C in Terminals 1–4, then:
+docker compose stop db redis          # stop Postgres and Redis; your data is kept
+```
+
+**Or everything in Docker (one command instead of the 4 terminals)**
+```bash
+make dev                              # Postgres, Redis, migrations, backend, worker, mock APIs, frontend
+make down                             # stop it all; the database volume is kept
+```
+Stop Terminals 1–4 first, or their ports clash with the containers.
 
 **After `git pull` (new code)**
 ```bash
@@ -190,7 +206,7 @@ Then restart Terminals 1–4.
 **Database**
 ```bash
 docker compose up -d --wait db redis  # start Postgres and Redis
-docker ps                             # should show neuradesk-db-1 "(healthy)"
+docker ps                             # neuradesk-db-1 and neuradesk-redis-1 should be "(healthy)"
 python -m scripts.migrate_db          # safe for empty, old or current databases
 alembic current                       # which migration the database is at
 ```
@@ -220,6 +236,7 @@ python tests/load_test.py             # load test (start Terminals 1–3 first)
 | `DATABASE_URL must be a Postgres URL` | SQLite is no longer supported: copy `DATABASE_URL` from `.env.example` |
 | `column … does not exist` errors | Run `python -m scripts.migrate_db` |
 | Tickets stay "pending" | The worker (Terminal 3) or Redis isn't running |
+| Worker exits with `worker.refused_to_start` | The compiled triage classifier didn't load. Set `APP_ENV=development` in `.env` to run without it locally |
 | Every ticket escalates as "unknown" | Groq model retired or key invalid — check Terminal 3 logs for `404`/`401` |
 | `Address already in use` | Another process uses the port: `lsof -i :8000` then stop it |
 
