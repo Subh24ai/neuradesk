@@ -164,13 +164,18 @@ support email; `GET/PATCH /orgs/settings` manages them. When you touch this code
   every call, so they can't point at the hosting network in production.
 - Every new query on company data needs an `org_id` filter. Add new endpoints to the
   two-company test in `tests/test_org_settings.py`.
+- A new table with company data also needs a rule in `_RULES` (`api/row_security.py`).
+- Admin changes call `audit.record(...)` before the commit. Never put ticket text,
+  document text or secrets in an entry.
+- Call the AI through `with_fallback` / `ask` (`core/llm.py`), so the backup model and
+  the usage count work. Put text from people between markers with `fenced()`.
 
 ---
 
 ## 5. Testing
 
 ```bash
-pytest tests/ -v                      # full unit + integration suite (471 tests)
+pytest tests/ -v                      # full unit + integration suite (700+ tests)
 pytest tests/test_action_node.py -v   # one file
 pytest tests/ -k "confirm or otp"     # by keyword
 ```
@@ -200,6 +205,22 @@ TEST_POSTGRES_URL=postgresql://neuradesk:neuradesk@localhost:5432/neuradesk_race
 docker exec neuradesk-db-1 dropdb -U neuradesk neuradesk_race
 ```
 
+**Everything on Postgres with row-level security** — the same suite, with the
+database keeping companies apart. Again, use an empty throwaway database:
+
+```bash
+TEST_ALL_ON_POSTGRES=1 TEST_POSTGRES_URL=postgresql://neuradesk:neuradesk@localhost:5432/neuradesk_race \
+  pytest tests/ --ignore=tests/eval_rag.py
+```
+
+**AI quality (live LLM)** — sorting, answers, refusals and attacks, 34 requests.
+Exit code 0: good, 1: worse than the limits, 2: the provider was unavailable, so
+nothing was proved. `GROQ_MODEL=… python tests/eval_ai_quality.py` tests another model.
+
+```bash
+python tests/eval_ai_quality.py
+```
+
 **Knowledge coverage (labelled, live LLM)** — 20 questions the sample policies
 answer and 15 they don't; fails if any unanswerable one is answered:
 
@@ -227,8 +248,10 @@ ruff check --fix .    # auto-fix the safe ones
 mypy .                # strict type-check (config in pyproject)
 ```
 
-CI (`.github/workflows/ci.yml`) runs `pytest` (ignoring `eval_rag.py`) and `ruff`;
-RAGAS runs only when a `GROQ_API_KEY` secret is present.
+CI (`.github/workflows/ci.yml`) runs `pytest`, the API tests again on Postgres with
+row-level security, and `ruff`. `ai-quality.yml` runs the AI quality check on pull
+requests that change the AI. It needs a `GROQ_API_KEY` secret in the repository
+(Settings → Secrets and variables → Actions); without one it only shows a warning.
 
 ---
 
@@ -259,6 +282,14 @@ RAGAS runs only when a `GROQ_API_KEY` secret is present.
 | `TRUSTED_PROXY_HOPS` | `0` | Proxies in front of the app that append to `X-Forwarded-For`; rate limits key on the real client IP. **Set `1` on Cloud Run** |
 | `LOGIN_MAX_ATTEMPTS` / `LOGIN_LOCK_MINUTES` | `10` / `15` | Wrong passwords in a row for one email before sign-in pauses for it, and for how long. A password reset lifts the pause |
 | `LLM_RATE_LIMIT_MAX_WAIT` | `25` | Longest total wait in seconds per AI call while the provider answers "too many requests" |
+| `LLM_FALLBACK_MODELS` | one Groq backup when Groq is the provider | Backup models in order, as `provider:model`, comma-separated. Empty turns backups off. Each provider needs its own key |
+| `LLM_FALLBACK_AFTER` / `LLM_TIMEOUT` | `4` / `30` | Seconds to wait for a busy model before trying the backup / longest time for one AI call |
+| `ORG_DAILY_TOKEN_LIMIT` | `100000` | AI tokens each company may use per day (UTC); `0` is no limit. One company: `python -m scripts.set_usage_limit <slug> <number\|none\|default>` |
+| `ORG_DAILY_REQUEST_LIMIT` | `0` | The same for AI requests, for providers that limit requests per day. A ticket uses about 2 |
+| `DB_ROW_SECURITY` | `auto` | Row-level security on Postgres: `auto` (on when possible), `required` (don't start without it; use in production) or `off` |
+| `ALERT_EMAIL` / `ALERT_SLACK_WEBHOOK_URL` | — | Where server errors are reported. Test with `python -m scripts.send_test_alert` |
+| `ALERT_REPEAT_MINUTES` | `15` | The same error is reported at most once in this time |
+| `AUDIT_RETENTION_DAYS` | `365` | Activity log entries older than this are deleted |
 | `RATE_LIMIT_STORAGE_URI` | `memory://` | Shared limit store (e.g. `redis://…`) so limits hold across instances |
 | `ENABLE_API_DOCS` | `false` | `/docs` and `/openapi.json` are off in production unless `true` |
 | `MAX_AUTO_LEAVE_DAYS` | `10` | Leave longer than this (working days) goes to a person |
@@ -362,8 +393,9 @@ new knowledge lookup — don't hand-roll a second retrieval path.
 - **Groq retires models.** If tickets suddenly all escalate as `unknown`, check the
   backend log for `404 … model … does not exist` and list what your key can use:
   `curl -H "Authorization: Bearer $GROQ_API_KEY" https://api.groq.com/openai/v1/models`.
-  Groq's free tier is ~1,000 requests/day and 8,000 tokens/min (≈ 2–3 tickets/min);
-  use a paid tier for real multi-user load. There is currently no Groq vision model
+  Groq's free tier allows 8,000 tokens/min (≈ 2–3 tickets/min) and a daily number of
+  requests per model that depends on your account (we have seen 100; a ticket uses
+  about 2). Use a paid tier for real multi-user load. There is currently no Groq vision model
   on the free tier, so screenshot tickets fall back to their text.
 - **Model download on first run** — the first ticket (or `/health/deep`) builds
   the retriever and downloads the embedder/cross-encoder. Expect a slow first call.

@@ -4,7 +4,7 @@
 
 [![Python 3.11](https://img.shields.io/badge/python-3.11-blue)](https://python.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
-[![Tests](https://img.shields.io/badge/tests-470%20passing-brightgreen)](tests/)
+[![Tests](https://img.shields.io/badge/tests-705%20passing-brightgreen)](tests/)
 
 ## Live Demo
 - **App**: https://neuradesk-112430812621.us-central1.run.app
@@ -79,11 +79,11 @@ graph TD
 | Orchestration | LangGraph 1.2, typed `TicketState` |
 | RAG | FAISS + rank-bm25 + sentence-transformers cross-encoder |
 | Prompt optimization | DSPy 2.5 |
-| LLM | Groq (`openai/gpt-oss-20b`) — swappable via `LLM_PROVIDER` env var (Anthropic/OpenAI supported) |
+| LLM | Groq (`openai/gpt-oss-20b`), with `openai/gpt-oss-120b` as backup — swappable via `LLM_PROVIDER` (Anthropic/OpenAI supported) |
 | Tracing | LangSmith — every node is a named span |
 | API | FastAPI 0.115, WebSocket streaming, structlog |
 | Auth | JWT (PyJWT) + bcrypt, 8-hour sessions |
-| Database | PostgreSQL, SQLAlchemy 2.0 `mapped_column` |
+| Database | PostgreSQL with row-level security per company, SQLAlchemy 2.0 `mapped_column` |
 | Cloud | GCP Cloud Run, Docker, docker-compose |
 | Testing | pytest, RAGAS evaluation suite |
 
@@ -100,8 +100,12 @@ graph TD
 - ✅ Auto-escalation with complete agent state forwarded to the human queue
 - ✅ LangSmith tracing on every node — no silent agent execution
 - ✅ JWT auth + session management (GET /auth/sessions, remote revocation), OTP brute-force lockout, JSON-lines audit log, structured errors
-- ✅ RAGAS evaluation suite with CI enforcement on faithfulness and answer relevance
-- ✅ Prompt injection guard — detects `system:`, role-override, and jailbreak patterns; caps confidence to 0.3, which the pre-action gate converts into a safe escalation before any action runs
+- ✅ AI quality checks on GitHub — a pull request that changes the AI is tested on real questions and attacks before it is merged (needs the `GROQ_API_KEY` secret); RAGAS suite for deeper runs
+- ✅ Prompt injection defence — attack phrases in several languages send a ticket to a person; orders hidden in documents are removed and the admin is warned; answers can't carry unknown links or ask for a password
+- ✅ No repeated actions — every action carries a stable `Idempotency-Key`, so a retry never resets a password or records leave twice
+- ✅ Backup AI model — if the main model fails or is out of quota, the next one answers; each company has a daily AI limit, after which tickets go to its team
+- ✅ Document permissions — a policy can be for everyone, certain teams or admins only; others never get answers from it
+- ✅ Activity log and error alerts — admins see who did what; the operator gets an email or Slack message when something breaks
 
 ## Quickstart
 
@@ -227,11 +231,12 @@ curl http://localhost:8001/docs          # mock enterprise API is running
 
 **Tests and code quality**
 ```bash
-pytest tests/ -v                      # 471 backend tests (offline; no API key needed)
+pytest tests/ -v                      # 700+ backend tests (offline; no API key needed)
 ruff check .                          # Python lint (same as CI)
 (cd frontend && npx tsc --noEmit)     # TypeScript type check
 (cd frontend && npm run build)        # production frontend build
 python tests/eval_rag.py              # RAGAS quality eval (needs GROQ_API_KEY)
+python tests/eval_ai_quality.py       # small live check of the AI: sorting, answers, attacks (needs GROQ_API_KEY)
 python tests/load_test.py             # load test (start Terminals 1–2 first)
 ```
 
@@ -313,7 +318,7 @@ neuradesk/
 | `GET` | `/orgs/settings` | JWT (admin) | The organisation's IT/HR system, Slack and support email — secrets only as set / not set |
 | `PATCH` | `/orgs/settings` | JWT (admin) | Change them; omitted fields stay, `null` clears one |
 | `GET` | `/orgs/members` | JWT (admin) | Verified members of the organisation |
-| `PATCH` | `/orgs/members/{user_id}` | JWT (admin) | Change a member's role, or deactivate / reactivate them. Not your own account, and one active admin must remain |
+| `PATCH` | `/orgs/members/{user_id}` | JWT (admin) | Change a member's role or team, or deactivate / reactivate them. Not your own account, and one active admin must remain |
 | `POST` | `/orgs/invite/regenerate` | JWT (admin) | Replace the organisation's own code. People join with the single-use codes from `/admin/invites`, not with this one |
 
 **Admin — always limited to the admin's own organisation**
@@ -326,12 +331,15 @@ neuradesk/
 | `GET` | `/admin/tickets/{ticket_id}/comments` | JWT (admin) | Notes on a ticket |
 | `POST` | `/admin/tickets/{ticket_id}/comments` | JWT (admin) | Add a note — the employee can see it and is emailed |
 | `GET` | `/admin/kb` | JWT (admin) | The organisation's policy documents |
-| `POST` | `/admin/kb` | JWT (admin) | Add a policy document as text |
-| `POST` | `/admin/kb/upload` | JWT (admin) | Add one from a PDF, TXT, MD or DOCX file (10 MB at most) |
+| `POST` | `/admin/kb` | JWT (admin) | Add a policy document as text. `audience` is `everyone`, `admins` or `teams` (then list `teams`) |
+| `POST` | `/admin/kb/upload` | JWT (admin) | Add one from a PDF, TXT, MD or DOCX file (10 MB at most), with the same `audience` fields |
+| `PATCH` | `/admin/kb/{doc_id}` | JWT (admin) | Change who can get answers from a document |
 | `DELETE` | `/admin/kb/{doc_id}` | JWT (admin) | Delete a policy document |
 | `GET` | `/admin/invites` | JWT (admin) | All invites, newest first |
 | `POST` | `/admin/invites` | JWT (admin) | New single-use invite code — expires after 7 days by default. Until the email is verified, the same code works again with a corrected address |
 | `DELETE` | `/admin/invites/{invite_id}` | JWT (admin) | Revoke an invite that hasn't been used |
+| `GET` | `/admin/usage` | JWT (admin) | AI use today and this month, and the daily limit |
+| `GET` | `/admin/audit` | JWT (admin) | Who did what, newest first — `limit`, `offset`, `action` and `q` (search) |
 | `POST` | `/admin/stream-token` | JWT (admin) | 60-second token that can only open the admin stream |
 | `GET` | `/admin/stream` | Stream token (query) | SSE stream of ticket events (admin) — durable, DB-backed, correct across multiple workers |
 
@@ -343,13 +351,15 @@ neuradesk/
 | `POST` | `/tasks/send` | `A2A_API_KEY` | A2A synchronous knowledge-retrieval task |
 | `POST` | `/tasks/sendSubscribe` | `A2A_API_KEY` | The same task, streamed as server-sent events |
 | `GET` | `/health` | — | Liveness probe |
-| `GET` | `/health/deep` | — | Readiness probe — verifies DB, RAG index, and LLM provider config |
+| `GET` | `/health/deep` | — | Readiness probe — verifies DB, RAG index, and LLM provider config; reports whether row-level security is on |
 
 ### Enterprise Mock API — port 8001
 
 All endpoints require `Authorization: Bearer <ENTERPRISE_API_SECRET>` and append to `services/audit.jsonl`.
 
 A company's own system (set in **Admin → Settings**) must offer the same endpoints. It receives that company's password as the bearer token and the company's ID in the `X-NeuraDesk-Org-Id` header.
+
+Every call also has an `Idempotency-Key` header. NeuraDesk may send the same call again after a timeout, always with the same key, so a company's own system should store the key with its result and return that result instead of acting twice. The mock API does this and marks such a reply with `Idempotent-Replayed: true`.
 
 | Method | Endpoint | Destructive | Description |
 |---|---|---|---|
@@ -372,7 +382,7 @@ and local), it carries no bearer auth — unlike the HTTP A2A and enterprise API
 
 | Tool | Parameters | Description |
 |---|---|---|
-| `search_knowledge` | `query`, `org_id` | Hybrid FAISS + BM25 + cross-encoder search over the global KB merged with an org's private docs; returns the top 3 chunks |
+| `search_knowledge` | `query`, `org_id` | Hybrid FAISS + BM25 + cross-encoder search over the global KB merged with the org's documents that are open to everyone; returns the top 3 chunks |
 | `get_ticket_status` | `ticket_id` | Current status, category, resolution, and escalation details for a ticket |
 | `resolve_ticket_info` | `category` | Top 3 knowledge-base resolution steps for a ticket category (retrieval-only) |
 | `list_ticket_categories` | — | All supported ticket categories with descriptions |
@@ -486,19 +496,31 @@ Figures above were measured with Groq `llama-3.3-70b-versatile` / `llama-3.1-8b-
 | ✅ Blank tickets, blank documents and non-image attachments were accepted | Refused with a clear message |
 | ✅ 9 vulnerable development packages (`npm audit`) | Updated; 0 remaining |
 
+### Fixed in v1.7 (production safety)
+
+| Issue | Fix |
+|---|---|
+| ✅ A retried call could run an action twice | Stable `Idempotency-Key` per ticket, action and target |
+| ✅ Groq was a single point of failure | Backup models (`LLM_FALLBACK_MODELS`); a failed model is skipped for a while |
+| ✅ One company could use up the shared AI quota | Daily limit per company, shown in **Admin → Settings** |
+| ✅ Instructions hidden in documents reached the AI | Removed before the model sees them; the admin is warned |
+| ✅ Every employee could get answers from every document | Documents can be limited to teams or admins |
+| ✅ Only the queries kept companies apart | PostgreSQL row-level security as a second wall |
+| ✅ No record of admin changes, no alert on errors | Activity log, and email or Slack alerts to the operator |
+
 ### Remaining
 
 - Mock enterprise APIs — `services/enterprise_api.py` stubs only; no real ITSM/HR integration
-- Groq single point of failure — no fallback LLM configured
+- The default backup model is also on Groq: it covers a failing model or a used-up quota, not an outage of Groq itself. Add a model from another provider for that (`LLM_FALLBACK_MODELS`)
+- No filter catches every prompt injection. A false statement in a company's own document reads like any other policy, so only admins can upload, and no text can make NeuraDesk skip its safety checks
 - Audit log: RotatingFileHandler, 10 MB max, 5 backups (~60 MB cap)
 - RAG answer relevancy 0.44 — corpus too small; improves with more KB documents
 - Emails are sent from one platform-wide SMTP account; companies can't use their own sender yet
-- Company separation is enforced in application queries only, with no Postgres row-level security yet
-- No per-company usage limits: one busy company can use up the shared LLM quota
+- Row-level security needs PostgreSQL; on SQLite only the application's queries keep companies apart
 - The MCP server can look up any company's ticket by ID, so run it only on a trusted machine
 - Cross-user / delegated actions escalate to a human — no admin "act on behalf of" role yet
 - Leave dates written as numbers (`22/12/2026`) aren't read, because day and month can be swapped; the ticket goes to a person
-- Groq's free tier (8,000 tokens/minute) slows back-to-back tickets, and a rate-limited triage goes to a person
+- Groq's free tier (8,000 tokens a minute, and a daily number of requests per model that depends on your account) slows back-to-back tickets. When every model is used up, tickets go to a person
 
 ## Roadmap
 
@@ -512,6 +534,7 @@ Figures above were measured with Groq `llama-3.3-70b-versatile` / `llama-3.1-8b-
 - ✅ **v1.4 real-world readiness** — org-uploaded policies chunked and authoritative, policy questions answered from the org KB, decoupled ticket worker, safe `migrate_db`, Groq model update (`openai/gpt-oss-20b`), confirm-action and IAM-secret fixes, hermetic tests — 234 tests green, 12/12 live end-to-end checks
 - ✅ **v1.5 QA fixes** — leave dates, reset codes, single-use invites, text uploads, account removal, input checks — 442 tests green, 10/10 live browser checks
 - ✅ **v1.6 per-company settings** — own IT/HR system and encrypted password, Slack alerts, support email; two-company isolation tests — 470 tests green
+- ✅ **v1.7 production safety** — no repeated actions, backup AI model and usage limits, prompt-injection defence, document permissions, row-level security, activity log, error alerts, AI quality checks on GitHub — 705 tests green
 
 ---
 

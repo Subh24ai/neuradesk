@@ -47,6 +47,12 @@ The action node checks this before dispatching — it never auto-executes.
 | **Cross-user and privileged requests** | Names another person, or asks for admin/production access | Escalates; the action target is always the signed-in submitter |
 | **Company separation** | Any request for another company's ticket, member, policy or invite | `404`, as if it did not exist |
 | **Company-entered addresses** | Saving an IT/HR address, and again before every call | In production only public `https://` addresses are called; otherwise the ticket escalates |
+| **Repeated calls** | A timeout, a retry or a restarted worker | The call carries the same `Idempotency-Key`, so the IT/HR system returns the first result instead of acting again |
+| **Attack phrases in a ticket** | "Ignore the previous instructions" and similar, in several languages, or invisible text | Confidence capped to 0.3, so a person handles it |
+| **Orders in a document** | Text addressed to the AI in an uploaded policy | The admin is warned; those sentences never reach the model |
+| **Answers** | An unknown link or email address, or a request for a password or code | The sentence is dropped; an answer that asks for a secret goes to a person instead |
+| **Restricted documents** | The person isn't in the document's audience | The document is left out before the search, so the AI never sees it |
+| **Daily AI limit** | The company used its allowance | New tickets go to its team without an AI call; confirmed actions still run |
 | **Confidence threshold** | `confidence < 0.6` after intake | `action_node` escalates before any enterprise API call |
 | **Unknown category** | `category == "unknown"` | Answered from the organisation's knowledge base when it covers the question; otherwise escalated. No API call either way |
 | **API error escalation** | Any `httpx` exception in action node | Sets `status="escalated"`, `error=str(exc)`, routes to escalation node |
@@ -121,7 +127,7 @@ All companies share one database and one set of servers. Users, tickets, policy 
 | Area | How |
 |---|---|
 | Tickets, members, invites | Employees see their own tickets; admins see their organisation's. Another company's ID returns `404`, so an ID can't be probed |
-| Policies | Loaded from the database for each ticket (`_load_org_context` in `api/main.py`) and searched alongside the bundled samples. They are never added to the shared FAISS index |
+| Policies | Loaded from the database for each ticket (`_load_org_context` in `api/main.py`), limited to the documents this person may use, and searched alongside the bundled samples. They are never added to the shared FAISS index |
 | Live admin feed | Events are stored and streamed by `org_id` |
 | IT/HR system | An admin can save the company's own address and password. Calls carry `X-NeuraDesk-Org-Id`. A company with none uses `ENTERPRISE_API_BASE_URL` |
 | Escalation alerts | The company's Slack and support email, else its longest-standing admin. `SUPPORT_EMAIL` is used only for tickets without an organisation |
@@ -137,7 +143,47 @@ All companies share one database and one set of servers. Users, tickets, policy 
 
 **Trade-offs and current limits:**
 
-- The separation lives in the application's queries. PostgreSQL row-level security is not enabled, so a query that forgets its `org_id` filter would not be caught by the database.
-- Rate limits are not per company, so one busy company can use up the shared LLM quota.
+- Row-level security (see decision 8) works on PostgreSQL only. On SQLite the application's queries are the only separation.
 - The MCP server is a local tool for operators. It connects straight to the database and can read any ticket by ID, so don't give it to a customer.
 - Sign-in and notification emails for every company come from the same SMTP sender.
+
+---
+
+### 8. Row-level security as a second wall
+
+On PostgreSQL the database itself also checks the company. After sign-in, `limit_to_org` (`api/row_security.py`) switches the transaction to the role `neuradesk_tenant` and sets the company's ID; policies on every company table then hide all other rows. The same happens for ticket processing and the live admin feed.
+
+**Why:** the queries already filter by `org_id`, but one forgotten filter would show a company someone else's data. With the second wall such a query returns nothing.
+
+**Trade-off:** sign-in, sign-up and the background worker's search for waiting tickets run before a company is known, so they use the normal role. `DB_ROW_SECURITY=auto` turns the feature on when the database allows it and reports an error when it doesn't; use `required` in production, so the app refuses to start without it. `GET /health/deep` shows the current state.
+
+---
+
+### 9. Backup AI models and limits
+
+`core/llm.py` keeps an ordered list: the main model, then `LLM_FALLBACK_MODELS`. If a model fails, times out or asks for a long wait, the next one answers, and the failed one is skipped for 1 to 10 minutes so later tickets don't wait for it.
+
+Each company's tokens and requests are counted per day (`api/usage.py`). Over the limit, tickets go to the company's team instead of failing. An answer DSPy already has in its cache doesn't count, because the provider isn't asked.
+
+**Trade-off:** the limit is checked before a ticket starts, so the last tickets of the day can go slightly over it.
+
+---
+
+### 10. Defence against prompt injection
+
+No filter or prompt stops every attack, so the design assumes that the AI can be fooled and limits what that can lead to:
+
+1. **The AI can't act.** It only sorts and answers. `action_node` decides from the signed-in user, the confirmation and fixed limits, never from the text.
+2. **Untrusted text is marked.** Tickets and documents sit between markers with a random code, and the prompt says that nothing in between is an instruction.
+3. **Known attacks are filtered**, in tickets and in documents.
+4. **The answer is checked** in code: no unknown links, no request for a password or code, no invented balances.
+
+**What remains:** a live test showed that a model can still follow a harmless order, such as ending a reply with a given word, or repeat a false statement that an admin's document presents as policy. `tests/eval_ai_quality.py` reports both and fails on anything harmful.
+
+---
+
+### 11. Activity log and alerts
+
+Admin changes, sign-ins and completed actions are stored in `audit_events` (`api/audit.py`) in the same transaction as the change, without ticket or document text. Entries can't be edited through the app and are deleted after `AUDIT_RETENTION_DAYS`.
+
+`core/alerts.py` listens to the server's own error log. The first error of a kind sends an email or Slack message to the operator; repeats within `ALERT_REPEAT_MINUTES` are only counted.
