@@ -34,22 +34,27 @@ def daily_limit(db: Session, org_id: str) -> int:
     return get_settings().org_daily_token_limit
 
 
-def tokens_used(db: Session, org_id: str, since: date | None = None) -> int:
-    """Tokens used since a day (default: today)."""
-    total = (
-        db.query(func.sum(OrgUsageModel.tokens))
-        .filter(OrgUsageModel.org_id == org_id, OrgUsageModel.day >= (since or _today()))
-        .scalar()
+def used_since(db: Session, org_id: str, day: date) -> tuple[int, int]:
+    """(tokens, AI requests) used since a day."""
+    tokens, requests = (
+        db.query(func.sum(OrgUsageModel.tokens), func.sum(OrgUsageModel.ai_calls))
+        .filter(OrgUsageModel.org_id == org_id, OrgUsageModel.day >= day)
+        .one()
     )
-    return int(total or 0)
+    return int(tokens or 0), int(requests or 0)
+
+
+def _share_used(db: Session, org_id: str) -> float:
+    """How much of today's allowance is gone (1 = all): tokens or requests, whichever is more."""
+    tokens, requests = used_since(db, org_id, _today())
+    token_limit, request_limit = daily_limit(db, org_id), get_settings().org_daily_request_limit
+    return max(tokens / token_limit if token_limit > 0 else 0.0,
+               requests / request_limit if request_limit > 0 else 0.0)
 
 
 def limit_reached(db: Session, org_id: str | None) -> bool:
-    """True when today's allowance is used up."""
-    if not org_id:
-        return False
-    limit = daily_limit(db, org_id)
-    return limit > 0 and tokens_used(db, org_id) >= limit
+    """True when today's allowance (tokens or requests) is used up."""
+    return bool(org_id) and _share_used(db, org_id) >= 1
 
 
 def record_usage(db: Session, org_id: str | None, meter: Meter) -> None:
@@ -79,15 +84,20 @@ def record_usage(db: Session, org_id: str | None, meter: Meter) -> None:
         log.exception("usage.record_failed", org_id=org_id)
 
 
-def usage_summary(db: Session, org_id: str) -> dict[str, int | str | bool]:
+def usage_summary(db: Session, org_id: str) -> dict[str, int | str | bool | None]:
     """What the admin page shows."""
     today = _today()
-    limit, used = daily_limit(db, org_id), tokens_used(db, org_id, today)
+    tokens, requests = used_since(db, org_id, today)
+    limit, request_limit = daily_limit(db, org_id), get_settings().org_daily_request_limit
+    share = _share_used(db, org_id)
     midnight = datetime.combine(today + timedelta(days=1), datetime.min.time(), tzinfo=UTC)
     return {
-        "tokens_today": used,
-        "tokens_this_month": tokens_used(db, org_id, today.replace(day=1)),
+        "tokens_today": tokens,
+        "requests_today": requests,
+        "tokens_this_month": used_since(db, org_id, today.replace(day=1))[0],
         "daily_limit": limit,
-        "limit_reached": limit > 0 and used >= limit,
+        "daily_request_limit": request_limit,
+        "percent_used": min(100, round(share * 100)) if limit > 0 or request_limit > 0 else None,
+        "limit_reached": share >= 1,
         "resets_at": midnight.isoformat(),
     }

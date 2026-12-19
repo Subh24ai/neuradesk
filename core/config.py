@@ -35,6 +35,9 @@ class Settings(BaseSettings):
     # person. 0 → no limit. One ticket uses roughly 2,000 to 4,000 tokens. Change it
     # for a single organisation with scripts/set_usage_limit.py.
     org_daily_token_limit: int = 100_000
+    # The same for AI requests (a ticket makes about 2). 0 → no limit. Worth setting when the
+    # provider limits requests: Groq's free plan allows about 100 per day and model.
+    org_daily_request_limit: int = 0
 
     # ── Timeouts (seconds) ────────────────────────────────────────────────
     enterprise_api_timeout: float = 10.0

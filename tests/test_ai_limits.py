@@ -154,6 +154,32 @@ def test_dspy_calls_are_counted():
     assert m.tokens == 210 and len(history) == 20
 
 
+def test_reused_answers_are_not_counted(monkeypatch):
+    """Asking the same thing twice only reaches the provider once."""
+    import dspy
+    import litellm
+
+    from core.dspy_config import _History
+
+    asked = []
+    real = litellm.completion
+
+    def completion(*args, **kwargs):
+        asked.append(1)
+        return real(*args, **{**kwargs, "mock_response": "hi"})
+
+    monkeypatch.setattr("dspy.clients.lm.litellm.completion", completion)
+    lm = dspy.LM("openai/reused-answers-test", api_key="x")
+    lm.history = _History()
+    with metered() as m:
+        lm("same question")
+        first = (m.calls, m.tokens)
+        lm("same question")
+        assert (m.calls, m.tokens) == first and m.calls == 1 == len(asked)
+        lm("another question")
+    assert m.calls == 2
+
+
 # ── Limit per organisation ────────────────────────────────────────────────────
 
 
@@ -187,6 +213,18 @@ def test_usage_adds_up_per_day_and_resets(db_factory):
         assert usage_summary(db, "org-a")["tokens_today"] == 120
         db.get(OrgConfigModel, "org-a").daily_token_limit = 0  # no limit
         assert not limit_reached(db, "org-a")
+
+
+def test_request_limit(db_factory, monkeypatch):
+    """Some providers limit requests, not tokens."""
+    from api import usage
+
+    monkeypatch.setattr(usage.get_settings(), "org_daily_request_limit", 4)
+    with db_factory() as db:
+        record_usage(db, "org-a", Meter(tokens=10, calls=3))
+        assert not limit_reached(db, "org-a") and usage_summary(db, "org-a")["percent_used"] == 75
+        record_usage(db, "org-a", Meter(tokens=10, calls=1))
+        assert limit_reached(db, "org-a") and not limit_reached(db, "org-b")
 
 
 def _graph(tokens: int):

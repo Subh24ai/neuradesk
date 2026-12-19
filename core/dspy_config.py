@@ -15,6 +15,21 @@ from core.usage import add_tokens
 _cfg = get_settings()
 
 
+def _from_cache(response: Any) -> bool:
+    """True when DSPy reused an earlier answer, so the provider was not asked.
+
+    Its disk cache marks the answer; its memory cache returns the same object again,
+    so the first time we see an object we mark it ourselves.
+    """
+    notes = getattr(response, "_hidden_params", None)
+    if not isinstance(notes, dict):
+        return False
+    if notes.get("cache_hit") or notes.get("neuradesk_seen"):
+        return True
+    notes["neuradesk_seen"] = True
+    return False
+
+
 class _History(list):  # type: ignore[type-arg]
     """DSPy's list of past calls: counts each call's tokens and stays short.
 
@@ -26,7 +41,8 @@ class _History(list):  # type: ignore[type-arg]
 
     def append(self, entry: dict[str, Any]) -> None:
         """Store the call and report its tokens."""
-        add_tokens((entry.get("usage") or {}).get("total_tokens"))
+        if not _from_cache(entry.get("response")):
+            add_tokens((entry.get("usage") or {}).get("total_tokens"))
         super().append(entry)
         del self[: -self._KEEP]
 
