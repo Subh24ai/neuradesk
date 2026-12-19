@@ -1,3 +1,8 @@
+/** "19 December 2026" */
+export function longDate(iso: string): string {
+  return new Date(iso).toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' })
+}
+
 /** "5 min ago", "yesterday", or "in 7 days" for a time still to come. */
 export function relativeTime(iso: string): string {
   const diff = Date.now() - new Date(iso).getTime()

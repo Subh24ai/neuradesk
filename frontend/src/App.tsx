@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import AccountSettings from './components/AccountSettings'
+import Profile from './components/Profile'
 import AdminDashboard, { ADMIN_SECTIONS, type AdminSection } from './components/AdminDashboard'
 import AgentTimeline from './components/AgentTimeline'
 import { NeedsActionBanner, RecentTickets, WhatHappens } from './components/HomePanels'
@@ -42,9 +42,9 @@ function Toasts({ toasts, onDismiss }: { toasts: Toast[]; onDismiss: (id: number
 
 // ── Navigation ───────────────────────────────────────────────────────────────
 
-type View = 'new' | 'request' | 'tickets' | 'admin' | 'account'
+type View = 'new' | 'request' | 'tickets' | 'admin' | 'profile'
 
-const isView = (v: string): v is View => ['request', 'tickets', 'admin', 'account'].includes(v)
+const isView = (v: string): v is View => ['request', 'tickets', 'admin', 'profile'].includes(v)
 
 function NavLink({ href, icon, label, active, count }: { href: string; icon: IconName; label: string; active: boolean; count?: number }) {
   return (
@@ -185,11 +185,11 @@ export default function App() {
   }
 
   const isAdmin = auth?.role === 'admin'
-  const wanted: View = isView(route[0]) ? route[0] : 'new'
+  const wanted: View = isView(route[0]) ? route[0] : route[0] === 'account' ? 'profile' : 'new'
   const view: View = (wanted === 'admin' && !isAdmin) || (wanted === 'request' && !route[1]) ? 'new' : wanted
   const section: AdminSection = ADMIN_SECTIONS.find((s) => s.key === route[1])?.key ?? 'overview'
   const title = {
-    new: 'New request', request: 'Your request', tickets: 'My tickets', account: 'Account',
+    new: 'New request', request: 'Your request', tickets: 'My tickets', profile: 'My profile',
     admin: ADMIN_SECTIONS.find((s) => s.key === section)!.label,
   }[view]
 
@@ -243,12 +243,12 @@ export default function App() {
           </p>
         )}
         <div className="flex items-center gap-1 border-t border-white/10 p-3">
-          <a href="#/account" aria-current={view === 'account' ? 'page' : undefined} aria-label="Account"
-            className={`flex min-w-0 flex-1 items-center gap-3 rounded-lg px-2 py-2 transition-colors ${view === 'account' ? 'bg-white text-brand-900' : 'hover:bg-white/10'}`}>
+          <a href="#/profile" aria-current={view === 'profile' ? 'page' : undefined} aria-label="My profile"
+            className={`flex min-w-0 flex-1 items-center gap-3 rounded-lg px-2 py-2 transition-colors ${view === 'profile' ? 'bg-white text-brand-900' : 'hover:bg-white/10'}`}>
             <Avatar first={auth.firstName} last={auth.lastName} email={auth.email} className="h-9 w-9 text-sm" />
             <span className="min-w-0 leading-tight">
               <span className="block truncate text-[15px] font-semibold">{[auth.firstName, auth.lastName].filter(Boolean).join(' ') || auth.email}</span>
-              <span className={`block text-sm ${view === 'account' ? 'text-ink-mute' : 'text-white/70'}`}>Account</span>
+              <span className={`block text-sm ${view === 'profile' ? 'text-ink-mute' : 'text-white/70'}`}>My profile</span>
             </span>
           </a>
           <button type="button" onClick={signOut} aria-label="Sign out" title="Sign out" className="flex h-11 w-11 flex-shrink-0 items-center justify-center rounded-lg text-white/80 hover:bg-white/10 hover:text-white">
@@ -274,8 +274,8 @@ export default function App() {
           ) : view === 'tickets' ? (
             <TicketHistory token={auth.token} filter={route[1] === 'status' ? route[2] : 'all'} openId={route[1] !== 'status' ? route[1] : undefined}
               onRetry={startWith} onToast={notify} />
-          ) : view === 'account' ? (
-            <AccountSettings auth={auth} onToast={notify} onPasswordChanged={signIn} onSignOut={signOut}
+          ) : view === 'profile' ? (
+            <Profile auth={auth} onToast={notify} onPasswordChanged={signIn} onSignOut={signOut}
               onProfileUpdated={(firstName, lastName) => {
                 const next = { ...auth, firstName, lastName }
                 saveAuth(next)
@@ -299,7 +299,7 @@ export default function App() {
         <nav aria-label="Main" className="pb-safe fixed inset-x-0 bottom-0 z-20 flex border-t border-line bg-white lg:hidden">
           {[...nav,
             ...(isAdmin ? [{ view: 'admin' as View, href: '#/admin/overview', label: 'Admin', short: 'Admin', icon: 'shield' as IconName }] : []),
-            { view: 'account' as View, href: '#/account', label: 'Account', short: 'Account', icon: 'person' as IconName },
+            { view: 'profile' as View, href: '#/profile', label: 'My profile', short: 'Profile', icon: 'person' as IconName },
           ].map((n) => (
             <a key={n.view} href={n.href} aria-label={n.label} aria-current={view === n.view ? 'page' : undefined}
               className={`relative flex min-h-[60px] flex-1 flex-col items-center justify-center gap-0.5 text-[13px] font-semibold ${view === n.view ? 'text-brand-700' : 'text-ink-mute'}`}>

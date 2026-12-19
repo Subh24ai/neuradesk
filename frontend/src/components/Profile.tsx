@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useState, type FormEvent, type ReactNode } from 'react'
 import type { Notify } from '../App'
 import { api } from '../lib/api'
 import type { Auth } from '../lib/auth'
 import { isPasswordTooLong } from '../lib/errors'
-import { relativeTime } from '../lib/time'
+import { longDate, relativeTime } from '../lib/time'
+import { Figure } from './admin/Overview'
 import { Avatar, Button, ConfirmButton, Field, Icon, Loading, Notice, PageHeader, PasswordField, Section } from './ui'
 
 interface Props {
@@ -57,8 +58,10 @@ function strengthOf(pw: string): 0 | 1 | 2 | 3 | 4 {
   return Math.min(4, s) as 0 | 1 | 2 | 3 | 4
 }
 
-function Profile({ auth, onToast, onProfileUpdated }: Pick<Props, 'auth' | 'onToast' | 'onProfileUpdated'>) {
-  const [editing, setEditing] = useState(false)
+/** What the server knows about this person; the sign-in token only holds their name and role. */
+interface Me { team: string | null; joined_at: string }
+
+function NameForm({ auth, onToast, onProfileUpdated, onClose }: Pick<Props, 'auth' | 'onToast' | 'onProfileUpdated'> & { onClose: () => void }) {
   const [first, setFirst] = useState(auth.firstName)
   const [last, setLast] = useState(auth.lastName)
   const [saving, setSaving] = useState(false)
@@ -76,39 +79,93 @@ function Profile({ auth, onToast, onProfileUpdated }: Pick<Props, 'auth' | 'onTo
     if (!r.ok) { setError(r.error); return }
     onProfileUpdated(r.data.first_name, r.data.last_name)
     onToast('Name saved.', 'success')
-    setEditing(false)
+    onClose()
   }
 
   return (
-    <div className="panel p-5 sm:p-6">
-      {editing ? (
-        <form onSubmit={save} className="space-y-5">
-          <div className="grid gap-5 sm:grid-cols-2">
-            {/* eslint-disable-next-line jsx-a11y/no-autofocus */}
-            <Field id="first-name" label="First name" autoFocus required maxLength={100} autoComplete="given-name" value={first} onChange={(e) => setFirst(e.target.value)} />
-            <Field id="last-name" label="Last name" required maxLength={100} autoComplete="family-name" value={last} onChange={(e) => setLast(e.target.value)} />
-          </div>
-          {error && <Notice tone="error">{error}</Notice>}
-          <div className="flex gap-2">
-            <Button type="submit" busy={saving} disabled={!first.trim() || !last.trim() || !changed}>Save name</Button>
-            <Button variant="quiet" onClick={() => { setEditing(false); setError(null) }}>Cancel</Button>
-          </div>
-        </form>
-      ) : (
-        <div className="flex flex-wrap items-center gap-4">
-          <Avatar first={auth.firstName} last={auth.lastName} email={auth.email} className="h-16 w-16 text-xl" />
-          <div className="min-w-0 flex-1 basis-48">
-            <p className="heading truncate text-xl">{[auth.firstName, auth.lastName].filter(Boolean).join(' ') || auth.email}</p>
-            <p className="text-ink-mute">{auth.role === 'admin' ? 'Admin' : 'Member'}{auth.orgName && ` at ${auth.orgName}`}</p>
-          </div>
-          <Button variant="secondary" small onClick={() => { setFirst(auth.firstName); setLast(auth.lastName); setEditing(true) }}>Edit name</Button>
-        </div>
-      )}
-      <div className="mt-6 border-t border-line pt-5">
-        <p className="text-sm font-semibold">Email</p>
-        <p className="mt-0.5 break-all">{auth.email}</p>
-        <p className="mt-1 text-sm text-ink-mute">You sign in with this, so it can’t be changed here. Ask an admin.</p>
+    <form onSubmit={save} className="space-y-5 px-5 py-5 sm:px-6">
+      <div className="grid gap-5 sm:grid-cols-2">
+        {/* eslint-disable-next-line jsx-a11y/no-autofocus */}
+        <Field id="first-name" label="First name" autoFocus required maxLength={100} autoComplete="given-name" value={first} onChange={(e) => setFirst(e.target.value)} />
+        <Field id="last-name" label="Last name" required maxLength={100} autoComplete="family-name" value={last} onChange={(e) => setLast(e.target.value)} />
       </div>
+      {error && <Notice tone="error">{error}</Notice>}
+      <div className="flex gap-2">
+        <Button type="submit" busy={saving} disabled={!first.trim() || !last.trim() || !changed}>Save name</Button>
+        <Button variant="quiet" onClick={onClose}>Cancel</Button>
+      </div>
+    </form>
+  )
+}
+
+/** Who this is, at a glance. */
+function Card({ auth, me }: { auth: Auth; me: Me | null }) {
+  const admin = auth.role === 'admin'
+  return (
+    <div className="on-dark midnight flex flex-wrap items-center gap-x-6 gap-y-4 rounded-2xl px-5 py-6 text-white shadow-lift sm:px-8 sm:py-8">
+      <Avatar first={auth.firstName} last={auth.lastName} email={auth.email} className="h-20 w-20 text-2xl" />
+      <div className="min-w-0 flex-1 basis-56">
+        <h2 className="display break-words text-[26px]">{fullName(auth)}</h2>
+        <p className="mt-1 text-white/80">{admin ? 'Admin' : 'Member'}{auth.orgName && ` at ${auth.orgName}`}{me?.team && `, ${me.team} team`}</p>
+      </div>
+      {admin && <a href="#/admin/overview" className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-white/30 px-4 text-sm font-semibold hover:bg-white/10"><Icon name="shield" className="h-4 w-4" />Run the helpdesk</a>}
+    </div>
+  )
+}
+
+const fullName = (auth: Auth) => [auth.firstName, auth.lastName].filter(Boolean).join(' ') || auth.email
+
+function MyTickets({ token }: { token: string }) {
+  const [by, setBy] = useState<{ total: number; by_status: Record<string, number> } | null>(null)
+  useEffect(() => {
+    let stopped = false
+    api<{ total: number; by_status: Record<string, number> }>('/tickets/summary', token).then((r) => { if (!stopped && r.ok) setBy(r.data) })
+    return () => { stopped = true }
+  }, [token])
+  const n = (status: string) => by?.by_status[status] ?? 0
+  const show = (value: number) => (by ? String(value) : '–')
+  const waiting = n('awaiting_confirmation')
+  return (
+    <div role="group" aria-label="Your tickets" className="panel mb-10 mt-5 grid grid-cols-2 overflow-hidden lg:grid-cols-4 [&>*]:border-line [&>*:nth-child(even)]:border-l [&>*:nth-child(n+3)]:border-t lg:[&>*:nth-child(n+2)]:border-l lg:[&>*:nth-child(n+3)]:border-t-0">
+      <Figure label="Your tickets" value={show(by?.total ?? 0)} note="Sent so far" href="#/tickets" />
+      <Figure label="Needs your OK" value={show(waiting)} urgent={waiting > 0} note={waiting > 0 ? 'Waiting for you' : 'Nothing is waiting'} href="#/tickets/status/action" />
+      <Figure label="With support" value={show(n('escalated'))} note="A person has them" href="#/tickets/status/escalated" />
+      <Figure label="Resolved" value={show(n('resolved'))} note="Done" href="#/tickets/status/resolved" />
+    </div>
+  )
+}
+
+function Row({ label, children, action }: { label: string; children: ReactNode; action?: ReactNode }) {
+  return (
+    <div className="grid gap-x-6 gap-y-1 px-5 py-4 sm:grid-cols-[130px_minmax(0,1fr)_auto] sm:px-6">
+      <dt className="text-sm font-semibold text-ink-mute sm:pt-0.5">{label}</dt>
+      <dd className="min-w-0 break-words">{children}</dd>
+      {action && <dd>{action}</dd>}
+    </div>
+  )
+}
+
+function Details({ auth, me, onToast, onProfileUpdated }: Pick<Props, 'auth' | 'onToast' | 'onProfileUpdated'> & { me: Me | null }) {
+  const [editing, setEditing] = useState(false)
+  const admin = auth.role === 'admin'
+  const small = (text: ReactNode) => <span className="block text-sm text-ink-mute">{text}</span>
+  return (
+    <div className="panel">
+      {editing && <NameForm auth={auth} onToast={onToast} onProfileUpdated={onProfileUpdated} onClose={() => setEditing(false)} />}
+      <dl className={`divide-y divide-line ${editing ? 'border-t border-line' : ''}`}>
+        {!editing && <Row label="Name" action={<Button variant="secondary" small onClick={() => setEditing(true)}>Edit name</Button>}>{fullName(auth)}</Row>}
+        <Row label="Email">{auth.email}{small('You sign in with this, so it can’t be changed.')}</Row>
+        {auth.orgName && <Row label="Organisation">{auth.orgName}</Row>}
+        <Row label="Role">
+          {admin ? 'Admin' : 'Member'}
+          {small(admin ? 'You can see every ticket, and manage people, documents and settings.' : 'You can send requests and see your own tickets.')}
+        </Row>
+        <Row label="Team">
+          {me?.team ?? (me ? 'None yet' : '–')}
+          {small(admin ? <>Teams decide who can use which documents. <a href="#/admin/people" className="link">Change it under People</a></> : 'An admin chooses your team. It decides which documents can answer you.')}
+        </Row>
+        <Row label="Joined">{me ? longDate(me.joined_at) : '–'}</Row>
+      </dl>
     </div>
   )
 }
@@ -233,14 +290,22 @@ function Sessions({ token, onToast }: { token: string; onToast: Notify }) {
   )
 }
 
-export default function AccountSettings({ auth, onToast, onPasswordChanged, onProfileUpdated, onSignOut }: Props) {
+/** Everyone's own page, the same for members and admins. */
+export default function Profile({ auth, onToast, onPasswordChanged, onProfileUpdated, onSignOut }: Props) {
+  const [me, setMe] = useState<Me | null>(null)
+  useEffect(() => {
+    let stopped = false
+    api<Me>('/auth/me', auth.token).then((r) => { if (!stopped && r.ok) setMe(r.data) })
+    return () => { stopped = true }
+  }, [auth.token])
+
   return (
     <>
-      <PageHeader title="Account" actions={<Button variant="secondary" icon="signOut" onClick={onSignOut}>Sign out</Button>}>
-        Your name, your password and where you’re signed in.
-      </PageHeader>
-      <Section title="Profile" description="How the support team sees you.">
-        <Profile auth={auth} onToast={onToast} onProfileUpdated={onProfileUpdated} />
+      <PageHeader title="My profile" actions={<Button variant="secondary" icon="signOut" onClick={onSignOut}>Sign out</Button>} />
+      <Card auth={auth} me={me} />
+      <MyTickets token={auth.token} />
+      <Section title="Details" description="How the support team sees you.">
+        <Details auth={auth} me={me} onToast={onToast} onProfileUpdated={onProfileUpdated} />
       </Section>
       <Section title="Password" description="Use one you don’t use anywhere else.">
         <Password auth={auth} onToast={onToast} onPasswordChanged={onPasswordChanged} />

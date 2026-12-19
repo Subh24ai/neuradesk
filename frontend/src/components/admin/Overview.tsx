@@ -42,7 +42,7 @@ export function Setup({ steps, onHide }: { steps: SetupStep[]; onHide: () => voi
 
 // ── Numbers ──────────────────────────────────────────────────────────────────
 
-function Figure({ label, value, note, href, urgent }: { label: string; value: string; note: string; href?: string; urgent?: boolean }) {
+export function Figure({ label, value, note, href, urgent }: { label: string; value: string; note: string; href?: string; urgent?: boolean }) {
   const body = (
     <>
       <span className="block text-sm font-semibold">{label}</span>

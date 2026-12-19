@@ -5,7 +5,7 @@ import { useSyncExternalStore } from 'react'
 //   #/request/<id>          a request being handled, live
 //   #/tickets               my tickets     #/tickets/status/<filter>   #/tickets/<id>
 //   #/admin/<section>       admin          #/admin/tickets/<filter>
-//   #/account               account
+//   #/profile               my profile     (#/account still works)
 
 const subscribe = (cb: () => void) => {
   window.addEventListener('hashchange', cb)

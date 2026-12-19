@@ -472,17 +472,27 @@ def auth_config() -> dict[str, Any]:
     }
 
 
-@auth_router.get("/me", summary="Return the current user's profile")
-def me(user: UserModel = Depends(get_current_user), db: Session = Depends(get_db)) -> dict[str, Any]:
-    """Return first_name, last_name, email, role, and org_name for the authenticated user."""
-    org = db.get(OrganizationModel, user.org_id)
+def _profile(user: UserModel, db: Session) -> dict[str, Any]:
+    """What a person may see about themselves."""
+    org = db.get(OrganizationModel, user.org_id) if user.org_id else None
+    joined = user.created_at
+    if joined.tzinfo is None:  # SQLite drops the zone; everything is stored as UTC
+        joined = joined.replace(tzinfo=UTC)
     return {
         "first_name": user.first_name or "",
         "last_name": user.last_name or "",
         "email": user.email,
         "role": user.role,
         "org_name": org.name if org else "",
+        "team": user.team,
+        "joined_at": joined.isoformat(),
     }
+
+
+@auth_router.get("/me", summary="Return the current user's profile")
+def me(user: UserModel = Depends(get_current_user), db: Session = Depends(get_db)) -> dict[str, Any]:
+    """Return the authenticated user's own profile."""
+    return _profile(user, db)
 
 
 @auth_router.post(
@@ -1105,10 +1115,8 @@ def update_me(
         )
     user.first_name, user.last_name = first, last
     db.commit()
-    org = db.get(OrganizationModel, user.org_id) if user.org_id else None
     log.info("auth.update_me", user_id=user.id)
-    return {"first_name": first, "last_name": last, "email": user.email, "role": user.role,
-            "org_name": org.name if org else ""}
+    return _profile(user, db)
 
 
 @auth_router.post("/login", response_model=TokenResponse, summary="Login with email + password")
