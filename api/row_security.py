@@ -58,7 +58,11 @@ def _install(conn: Connection) -> None:
     conn.execute(text("SELECT pg_advisory_xact_lock(727274001)"))  # one server process at a time
     if not conn.execute(text("SELECT 1 FROM pg_roles WHERE rolname = :r"), {"r": ROLE}).scalar():
         conn.execute(text(f"CREATE ROLE {ROLE} NOLOGIN NOSUPERUSER NOBYPASSRLS"))
-    if not conn.execute(text("SELECT pg_has_role(current_user, :r, 'MEMBER')"), {"r": ROLE}).scalar():
+    # Since PostgreSQL 16, creating a role doesn't include the right to switch to it, unless
+    # the login is a superuser (it isn't on Amazon RDS and similar services).
+    version = conn.execute(text("SELECT current_setting('server_version_num')::int")).scalar() or 0
+    may_switch = "SET" if version >= 160000 else "MEMBER"
+    if not conn.execute(text("SELECT pg_has_role(current_user, :r, :p)"), {"r": ROLE, "p": may_switch}).scalar():
         conn.execute(text(f"GRANT {ROLE} TO CURRENT_USER"))
     schema = conn.execute(text("SELECT quote_ident(current_schema())")).scalar()
     if not conn.execute(text("SELECT has_schema_privilege(:r, current_schema(), 'USAGE')"), {"r": ROLE}).scalar():

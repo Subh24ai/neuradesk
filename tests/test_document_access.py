@@ -250,12 +250,15 @@ def test_setup_can_run_again_and_covers_every_table(pg):
 
 @needs_postgres
 def test_works_for_a_login_that_is_not_a_superuser(pg):
-    """Hosted databases don't give superuser rights; CREATEROLE and ownership are enough."""
+    """Hosted databases don't give superuser rights; CREATEROLE and ownership are enough.
+
+    The grant is what PostgreSQL 16 gives a login that created the role itself.
+    """
     _, engine = pg
     with engine.begin() as c:
         c.execute(text("DROP ROLE IF EXISTS nd_test_login"))
         c.execute(text("CREATE ROLE nd_test_login LOGIN CREATEROLE PASSWORD 'x'"))
-        c.execute(text("GRANT neuradesk_tenant TO nd_test_login WITH ADMIN OPTION"))
+        c.execute(text("GRANT neuradesk_tenant TO nd_test_login WITH ADMIN TRUE, INHERIT FALSE, SET FALSE"))
         for t in Base.metadata.tables:
             c.execute(text(f"ALTER TABLE {t} OWNER TO nd_test_login"))
     login = create_engine(engine.url.set(username="nd_test_login", password="x"))
