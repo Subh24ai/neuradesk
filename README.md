@@ -23,33 +23,53 @@ NeuraDesk routes every incoming ticket through four specialized LangGraph agents
 
 ```mermaid
 graph TD
-    A([Employee]) -->|text or screenshot| B[Intake Agent<br/>Vision OCR · DSPy triage · 9 categories]
-    B -->|category + confidence| C[Knowledge Agent<br/>FAISS + BM25 + cross-encoder RAG]
-    C -->|grounded resolution| D[Action Agent<br/>ITSM · HR · IAM APIs]
+    EMP([Employee]) -->|text or screenshot| API[Web app + FastAPI<br/>JWT sign-in · saves the ticket as pending]
+    API <--> DB[(PostgreSQL<br/>tickets · users · org policies)]
+    API -->|WebSocket or background worker<br/>claims the ticket once| B
 
-    D -->|destructive intent| GATE{Confirmation gate<br/>access_revoke · account_lock · account_delete}
-    GATE -->|confirmed| IAM[IAM API<br/>bearer auth · audit log]
-    IAM -->|executed| E
-    GATE -->|cancelled| G
+    subgraph GRAPH["LangGraph workflow: shared TicketState, every node traced in LangSmith"]
+        B[1 · Intake Agent<br/>screenshot reading · DSPy triage into 9 categories<br/>priority · dates and entities · injection guard]
+        C[2 · Knowledge Agent<br/>searches the org's policies · cross-encoder reranking<br/>LLM answer, or 'not covered']
+        D[3 · Action Agent]
+        S{Safety checks}
+        GATE{Destructive?<br/>revoke access · lock · delete account}
+        F[4 · Escalation Agent<br/>reason · priority · support group]
 
-    D -->|resolved| E([Ticket resolved<br/>WebSocket · LangSmith trace])
-    D -->|low confidence · unknown · cross-user request · API error| F[Escalation Agent]
-    F -->|structured handoff| G([Human queue<br/>email · Slack])
+        B -->|category + confidence| C
+        C -->|grounded answer or none| D
+        D --> S
+        S -->|passed| GATE
+        S -->|not covered · low confidence · about someone else<br/>privileged access · leave dates missing, past or too long| F
+    end
 
-    C -.->|A2A HTTP/SSE| EXT1([External agent])
-    C -.->|MCP stdio| EXT2([Claude Desktop])
+    B -.->|several requests in one ticket:<br/>the others become new tickets| API
+    S -->|policy question answered<br/>no API call| E
+    GATE -->|no| ENT[Enterprise APIs<br/>ITSM · HR · IAM<br/>bearer auth · audit log]
+    GATE -->|yes| WAIT{Employee confirms?}
+    WAIT -->|confirm: resumes with the same triage| ENT
+    WAIT -->|cancel| X([Cancelled<br/>nothing changed])
+    ENT -->|done| E([Resolved<br/>live timeline · email])
+    ENT -->|API error after retries| F
+
+    F -->|email · Slack| H([Human queue<br/>Admin dashboard])
+    H -->|admin replies and resolves| E
+
+    EXT1([External agent]) -.->|A2A: HTTP / SSE| C
+    EXT2([Claude Desktop]) -.->|MCP: stdio, read-only| MCP[MCP server<br/>knowledge search · ticket status]
+    MCP -.->|reads| DB
 ```
 
 **Key:**
-- Solid arrows — primary ticket flow
-- Dashed arrows — external protocol surfaces
+- Solid arrows — the path of a ticket
+- Dashed arrows — extra tickets and outside connections (A2A and MCP never run actions)
+- Every action targets the signed-in employee only; a confirmed account lock or deletion also turns off their NeuraDesk sign-in
 
 | Agent | Role |
 |---|---|
-| **Intake** | DSPy-optimized classifier — assigns category, intent, priority, and confidence score |
-| **Knowledge** | Hybrid retrieval: FAISS semantic search + BM25 lexical search + cross-encoder reranking |
-| **Action** | Executes ITSM/HR API calls; blocks destructive operations until explicitly confirmed |
-| **Escalation** | Routes to the correct support tier with complete agent context attached |
+| **Intake** | Reads screenshots, classifies with DSPy (category, priority, confidence), extracts dates and names, splits tickets holding several requests |
+| **Knowledge** | Finds the matching passages in the organisation's own policies (BM25 + cross-encoder; FAISS is added for the bundled sample policies) and writes an answer only if they cover the question |
+| **Action** | Runs the safety checks, then calls the ITSM, HR or IAM API; destructive operations wait for confirmation |
+| **Escalation** | Assigns the support group by priority, gives the reason in plain language, and alerts people by email and Slack |
 
 ## Stack
 

@@ -4,29 +4,29 @@
 
 ```mermaid
 flowchart TD
-    U([Employee<br/>text or screenshot]) --> IN
+    U([Employee<br/>text or screenshot]) --> API[FastAPI<br/>saves a pending ticket]
+    API -->|claimed once by the WebSocket<br/>or the background worker| IN
 
-    subgraph LangGraph["LangGraph Workflow — TicketState"]
-        IN[Intake Agent<br/>DSPy classifier<br/>category · intent · priority · confidence]
-        KN[Knowledge Agent<br/>FAISS + BM25 + cross-encoder<br/>retrieved_chunks · resolution_template]
-        AC[Action Agent<br/>Enterprise API dispatch<br/>confirmation gate for destructive ops]
-        ES[Escalation Agent<br/>human handoff with full state]
+    subgraph LangGraph["LangGraph Workflow: TicketState"]
+        IN[intake_node<br/>vision · DSPy classifier · injection guard<br/>category · intent · priority · confidence · entities]
+        KN[knowledge_node<br/>BM25 + FAISS + cross-encoder, then LLM<br/>retrieved_chunks · kb_grounded · resolution_template]
+        AC[action_node<br/>safety gates, then enterprise API call]
+        ES[escalation_node<br/>escalation_reason · assignee_group]
 
         IN -->|always| KN
         KN -->|always| AC
-        AC -->|status=resolved<br/>confidence≥0.6<br/>category≠unknown| DONE
-        AC -->|status=escalated<br/>OR confidence<0.6<br/>OR category=unknown| ES
-        ES --> HQ
+        AC -->|status=escalated<br/>a safety gate stopped it, or the API failed| ES
     end
 
-    DONE([Ticket Resolved<br/>resolution + trace_url])
-    HQ([Human Queue<br/>full state attached])
+    AC -->|status=resolved| DONE([Ticket resolved<br/>resolution + trace_url])
+    AC -->|status=awaiting_confirmation| WAIT([Graph ends<br/>employee confirms or cancels])
+    WAIT -->|confirm-action<br/>graph reruns with the saved triage| IN
+    WAIT -->|cancel| CAN([Cancelled])
+    ES --> HQ([Human queue<br/>email · Slack · admin dashboard])
+    HQ -->|admin resolves| DONE
 
     LangSmith[(LangSmith<br/>every node traced)]
-    IN -.->|@traceable span| LangSmith
-    KN -.->|@traceable span| LangSmith
-    AC -.->|@traceable span| LangSmith
-    ES -.->|@traceable span| LangSmith
+    IN & KN & AC & ES -.-> LangSmith
 ```
 
 ---
