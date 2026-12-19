@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useState } from 'react'
-import { apiError } from '../lib/errors'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { api } from '../lib/api'
 import { CATEGORY_LABEL, statusMeta } from '../lib/tickets'
 import { audienceLabel, type Audience } from './AudiencePicker'
+import { Button, Empty, Loading, Notice, Pager, SearchBox } from './ui'
 
 interface AuditEvent {
   id: number
@@ -27,7 +28,7 @@ const FILTERS: { label: string; value: string }[] = [
 ]
 
 const SETTING: Record<string, string> = {
-  api_url: 'IT/HR system address', api_secret: 'IT/HR system password',
+  api_url: 'IT/HR system address', api_secret: 'IT/HR system password or token',
   slack_webhook_url: 'Slack alerts', support_email: 'support email',
 }
 
@@ -43,9 +44,9 @@ function describe(e: AuditEvent): string {
     case 'password.changed': return 'changed their password'
     case 'password.reset': return 'reset their password by email'
     case 'settings.changed': return `changed settings: ${((d.fields as string[]) ?? []).map((f) => SETTING[f] ?? f).join(', ')}`
-    case 'invite_code.regenerated': return 'replaced the company invite code'
+    case 'invite_code.regenerated': return 'replaced the organisation’s invite code'
     case 'invite.created': return `created an invite${e.target ? ` (${e.target})` : ''}`
-    case 'invite.revoked': return `revoked an invite${e.target ? ` (${e.target})` : ''}`
+    case 'invite.revoked': return `withdrew an invite${e.target ? ` (${e.target})` : ''}`
     case 'member.role': return `made ${who} ${d.after === 'admin' ? 'an admin' : 'a member'}`
     case 'member.team': return d.after ? `put ${who} in team ${d.after}` : `removed ${who} from team ${d.before}`
     case 'member.access': return d.after === 'active' ? `reactivated ${who}` : `deactivated ${who}`
@@ -53,7 +54,7 @@ function describe(e: AuditEvent): string {
     case 'kb.audience': return `changed who can use “${who}” to ${audienceText(d)}`
     case 'kb.deleted': return `deleted the document “${who}”`
     case 'ticket.updated': return `set a ticket from ${who} to ${statusMeta(String(d.status)).label.toLowerCase()}${d.replied ? ' and replied' : ''}`
-    case 'ticket.comment': return `wrote a note on a ticket from ${who}`
+    case 'ticket.comment': return `sent a message on a ticket from ${who}`
     case 'action.done': return `carried out a request for ${who}: ${request}`
     case 'action.confirmed': return `confirmed their request: ${request}`
     case 'action.cancelled': return `cancelled their request: ${request}`
@@ -69,6 +70,16 @@ function asAudience(d: Record<string, unknown>): Audience {
 function audienceText(d: Record<string, unknown>): string {
   const label = audienceLabel(asAudience(d))
   return label[0].toLowerCase() + label.slice(1)
+}
+
+/** Events under the day they happened; they arrive newest first. */
+function byDay(events: AuditEvent[]): { day: string; items: AuditEvent[] }[] {
+  const days = new Map<string, AuditEvent[]>()
+  for (const e of events) {
+    const day = new Date(e.created_at).toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })
+    days.set(day, [...(days.get(day) ?? []), e])
+  }
+  return [...days].map(([day, items]) => ({ day, items }))
 }
 
 /** Who did what in the organisation, newest first. Read-only by design. */
@@ -87,78 +98,57 @@ export default function AuditLog({ token }: { token: string }) {
     return () => clearTimeout(t)
   }, [query])
 
+  const latest = useRef(0)
   const load = useCallback(async () => {
+    const mine = ++latest.current
     setLoading(true)
     setError(null)
-    try {
-      const params = new URLSearchParams({ limit: String(PAGE), offset: String(offset) })
-      if (action) params.set('action', action)
-      if (q) params.set('q', q)
-      const r = await fetch(`/admin/audit?${params}`, { headers: { Authorization: `Bearer ${token}` } })
-      const body = await r.json().catch(() => null)
-      if (!r.ok) { setError(apiError(body, 'Could not load the activity.')); return }
-      setEvents(body.events)
-      setTotal(body.total)
-    } catch {
-      setError('Can’t reach NeuraDesk — check your connection and try again.')
-    } finally {
-      setLoading(false)
-    }
+    const params = new URLSearchParams({ limit: String(PAGE), offset: String(offset) })
+    if (action) params.set('action', action)
+    if (q) params.set('q', q)
+    const r = await api<{ events: AuditEvent[]; total: number }>(`/admin/audit?${params}`, token, { fallback: 'The activity could not be loaded.' })
+    if (mine !== latest.current) return // a newer search or filter is on its way
+    if (r.ok) { setEvents(r.data.events); setTotal(r.data.total) } else setError(r.error)
+    setLoading(false)
   }, [token, action, q, offset])
 
   useEffect(() => { load() }, [load])
 
   return (
-    <div className="space-y-4">
-      <div className="flex flex-wrap items-center gap-2">
-        <input
-          type="search" value={query} onChange={(e) => setQuery(e.target.value)} maxLength={200}
-          placeholder="Search by person or document" aria-label="Search activity"
-          className="min-w-0 flex-1 rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm placeholder-slate-500 focus:border-indigo-400 focus:outline-none focus:ring-2 focus:ring-indigo-100 sm:max-w-xs"
-        />
-        <select
-          value={action} onChange={(e) => { setAction(e.target.value); setOffset(0) }} aria-label="Kind of activity"
-          className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm font-medium text-slate-700 focus:outline-none focus:ring-2 focus:ring-indigo-500"
-        >
+    <>
+      <div className="mb-5 flex flex-col gap-3 sm:flex-row">
+        <SearchBox label="Search activity" value={query} onChange={setQuery} placeholder="Search by person or document" />
+        <select value={action} onChange={(e) => { setAction(e.target.value); setOffset(0) }} aria-label="Kind of activity" className="field sm:w-56">
           {FILTERS.map((f) => <option key={f.label} value={f.value}>{f.label}</option>)}
         </select>
       </div>
 
-      {error ? (
-        <p role="alert" className="text-sm text-red-600">
-          {error} <button onClick={load} className="font-semibold underline">Try again</button>
-        </p>
-      ) : loading && !events.length ? (
-        <div className="h-48 animate-pulse rounded-2xl border border-slate-200 bg-white" />
-      ) : events.length === 0 ? (
-        <div className="rounded-2xl border border-dashed border-slate-300 bg-white px-6 py-10 text-center">
-          <p className="font-semibold text-slate-800">{q || action ? 'Nothing matches' : 'No activity yet'}</p>
-          <p className="mt-1 text-sm text-slate-500">Changes by admins, sign-ins and actions by NeuraDesk appear here.</p>
-        </div>
-      ) : (
-        <ul className={`divide-y divide-slate-100 overflow-hidden rounded-2xl border border-slate-200 bg-white ${loading ? 'opacity-60' : ''}`}>
-          {events.map((e) => (
-            <li key={e.id} className="flex flex-col gap-0.5 px-5 py-3 sm:flex-row sm:items-baseline sm:justify-between sm:gap-4">
-              <p className="min-w-0 break-words text-sm text-slate-600">
-                <span className="font-semibold text-slate-900">{e.actor_email}</span> {describe(e)}
-              </p>
-              <time dateTime={e.created_at} className="flex-shrink-0 text-xs text-slate-500">
-                {new Date(e.created_at).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })}
-              </time>
-            </li>
-          ))}
-        </ul>
-      )}
-
-      {total > PAGE && (
-        <div className="flex items-center justify-between">
-          <span className="text-xs text-slate-500">{offset + 1}–{Math.min(offset + PAGE, total)} of {total}</span>
-          <div className="flex gap-2">
-            <button disabled={offset === 0} onClick={() => setOffset(Math.max(0, offset - PAGE))} className="rounded-lg border border-slate-200 px-3.5 py-1.5 text-xs font-semibold text-slate-600 hover:bg-slate-50 disabled:opacity-40">← Newer</button>
-            <button disabled={offset + PAGE >= total} onClick={() => setOffset(offset + PAGE)} className="rounded-lg border border-slate-200 px-3.5 py-1.5 text-xs font-semibold text-slate-600 hover:bg-slate-50 disabled:opacity-40">Older →</button>
+      {error ? <Notice tone="error" action={<Button variant="secondary" small onClick={load}>Try again</Button>}>{error}</Notice>
+        : loading && !events.length ? <Loading />
+        : events.length === 0 ? (
+          q || action
+            ? <Empty icon="search" title="Nothing matches" action={<Button variant="secondary" onClick={() => { setQuery(''); setQ(''); setAction(''); setOffset(0) }}>Show all activity</Button>} />
+            : <Empty icon="clock" title="No activity yet">Sign-ins, changes by admins and actions by NeuraDesk appear here.</Empty>
+        ) : (
+          <div className={`panel overflow-hidden transition-opacity ${loading ? 'opacity-60' : ''}`}>
+            {byDay(events).map(({ day, items }) => (
+              <section key={day} aria-label={day}>
+                <h2 className="border-b border-line bg-mist/70 px-5 py-2 text-sm font-semibold text-ink-mute sm:px-6">{day}</h2>
+                <ul className="divide-y divide-line border-b border-line last:border-b-0">
+                  {items.map((e) => (
+                    <li key={e.id} className="flex items-baseline gap-4 px-5 py-3 sm:px-6">
+                      <time dateTime={e.created_at} className="w-[68px] flex-shrink-0 whitespace-nowrap text-sm text-ink-mute">
+                        {new Date(e.created_at).toLocaleTimeString(undefined, { timeStyle: 'short' })}
+                      </time>
+                      <p className="min-w-0 break-words text-ink-soft"><span className="font-semibold text-ink">{e.actor_email}</span> {describe(e)}</p>
+                    </li>
+                  ))}
+                </ul>
+              </section>
+            ))}
           </div>
-        </div>
-      )}
-    </div>
+        )}
+      {!error && <Pager offset={offset} limit={PAGE} total={total} onChange={(o) => { setOffset(o); window.scrollTo(0, 0) }} newer="Newer" older="Older" />}
+    </>
   )
 }

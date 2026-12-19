@@ -1,7 +1,7 @@
 /** bcrypt reads 72 bytes at most; the server refuses longer passwords. */
 const MAX_PASSWORD_BYTES = 72
 
-export const PASSWORD_TOO_LONG = `Password is too long (max ${MAX_PASSWORD_BYTES} characters; accents and emoji count as more).`
+export const PASSWORD_TOO_LONG = `That password is too long. Use ${MAX_PASSWORD_BYTES} characters or fewer. Accents and emoji count as more than one.`
 
 export function isPasswordTooLong(password: string): boolean {
   return new TextEncoder().encode(password).length > MAX_PASSWORD_BYTES
