@@ -12,9 +12,13 @@ from dspy.utils.exceptions import AdapterParseError
 
 from core.config import get_settings
 from core.llm import PROVIDER_KEYS, Model, primary_model
+from core.logs import configure_logging
 from core.usage import add_tokens
 
 _cfg = get_settings()
+
+# Older DSPy versions did this when imported; everything that runs the agents needs it.
+configure_logging()
 
 
 class _Adapter(dspy.ChatAdapter):

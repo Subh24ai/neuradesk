@@ -190,7 +190,7 @@ def _triage_with(monkeypatch, completion):
     import core.dspy_config as dc
     import dspy_modules.triage as triage
 
-    dc._build.cache_clear()
+    monkeypatch.setattr(dc, "_build", dc._build.__wrapped__)  # leave no model behind for other tests
     monkeypatch.setattr(triage, "_classifier", None)
     monkeypatch.setattr("dspy.clients.lm.litellm.completion", completion)
     return dspy.settings.context(lm=dc.lm_for(primary_model()), adapter=dc._Adapter()), triage.predict
@@ -250,6 +250,23 @@ def test_unreadable_answer_is_asked_for_again(monkeypatch):
     with context:
         assert predict("Friday off please (format test)") == ("leave_approval", 0.7)
     assert asked == ["groq/openai/gpt-oss-20b"] * 2
+
+
+def test_errors_in_the_log_do_not_show_variables(caplog):
+    """A traceback names the error, never what the employee wrote."""
+    import structlog
+
+    import core.dspy_config  # noqa: F401 - sets up the log
+
+    def handle(ticket_text):
+        try:
+            raise ValueError("broken")
+        except ValueError:
+            structlog.get_logger("t").exception("ticket.failed")
+
+    handle("my salary" + " is 100")
+    assert "ticket.failed" in caplog.text and "ValueError: broken" in caplog.text
+    assert "salary is 100" not in caplog.text
 
 
 # ── Limit per organisation ────────────────────────────────────────────────────
