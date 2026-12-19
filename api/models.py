@@ -197,6 +197,8 @@ class OrgKnowledgeDocModel(Base):
     content: Mapped[str] = mapped_column(Text, nullable=False)
     source_type: Mapped[str | None] = mapped_column(String(20), nullable=True, default="manual")
     file_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    # Shown to the admin when the text seems to give instructions to the AI.
+    security_warning: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)
     )
@@ -644,6 +646,7 @@ class KnowledgeDocResponse(UTCResponse):
     content: str
     source_type: str | None = "manual"
     file_name: str | None = None
+    security_warning: str | None = None
     created_at: datetime
 
     model_config = {"from_attributes": True}

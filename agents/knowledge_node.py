@@ -11,6 +11,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from agents.state import RetrievedChunk, TicketState
 from core.config import get_settings
 from core.llm import ask, with_fallback
+from core.security import DATA_RULE, drop_unknown_links, fenced, without_instructions
 from rag.retriever import get_retriever
 from tracing.langsmith import traceable
 
@@ -39,7 +40,8 @@ _RESOLUTION_SYSTEM_PROMPT: str = (
     "Never add anything the excerpts don't state — no invented timelines, emails, "
     "contacts, statuses or generic advice. "
     "You cannot see any records about this employee: never state or calculate how much leave, "
-    "budget or allowance they have used or have left. If that is what they ask, reply NOT_COVERED."
+    "budget or allowance they have used or have left. If that is what they ask, reply NOT_COVERED. "
+    + DATA_RULE
 )
 
 # Sentinel the model returns when the excerpts don't answer the question at all.
@@ -182,7 +184,12 @@ def knowledge_node(state: TicketState) -> TicketState:
     try:
         # Ground the resolution on the top-ranked chunks (not just the single
         # best) so multi-step answers aren't truncated to one paragraph.
-        context: str = "\n\n".join(c["content"] for c in chunks[:_GROUNDING_CHUNKS])
+        # Sentences addressed to the AI itself are left out (see core/security.py).
+        passages = [without_instructions(c["content"]) for c in chunks[:_GROUNDING_CHUNKS]]
+        context: str = "\n\n".join(p for p in passages if p.strip())
+        if not context:
+            log.warning("knowledge_node.no_safe_passage", ticket_id=state.get("ticket_id"))
+            return {**state, "retrieved_chunks": chunks, "kb_grounded": False, "status": "acting"}
         # For an actionable request NeuraDesk performs the action itself, so the
         # reply must add only follow-up guidance — never "submit a ticket" or
         # steps the system has already done.
@@ -201,13 +208,17 @@ def knowledge_node(state: TicketState) -> TicketState:
         messages = [
             SystemMessage(content=_RESOLUTION_SYSTEM_PROMPT),
             HumanMessage(
-                content=f"Employee's request:\n{ticket_text}\n\nKnowledge base excerpts:\n{context}{situation}"
+                content=(
+                    f"Employee's request:\n{fenced('REQUEST', ticket_text)}\n\n"
+                    f"Knowledge base excerpts:\n{fenced('EXCERPTS', context)}{situation}"
+                )
             ),
         ]
         raw_reply: str = with_fallback(lambda model: ask(model, messages)).strip()
         resolution: str = _drop_invented_balances(raw_reply)
         if resolution != raw_reply:
             log.warning("knowledge_node.invented_balance_removed", ticket_id=state.get("ticket_id"))
+        resolution = drop_unknown_links(resolution, context)
         if not resolution:
             return {**state, "retrieved_chunks": chunks, "kb_grounded": False, "status": "acting"}
         if resolution.strip(" .").upper() == _NOT_COVERED:

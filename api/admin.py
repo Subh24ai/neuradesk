@@ -55,6 +55,7 @@ from api.models import (
     get_db,
 )
 from api.usage import usage_summary
+from core.security import scan_document
 
 log = structlog.get_logger(__name__)
 
@@ -397,6 +398,7 @@ def create_kb_doc(
         title=req.title,
         content=req.content,
         source_type="manual",
+        security_warning=scan_document(f"{req.title}\n{req.content}"),
     )
     db.add(doc)
     db.commit()
@@ -549,6 +551,7 @@ async def upload_kb_doc(
         content=content,
         source_type="upload",
         file_name=filename,
+        security_warning=scan_document(f"{doc_title}\n{content}"),
     )
     db.add(doc)
     db.commit()
