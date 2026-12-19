@@ -118,12 +118,14 @@ class TestAuth:
         invite = r.json()["code"]
 
         # First use succeeds
-        with patch("api.auth.send_otp_email"):
+        with patch("api.auth.send_otp_email") as mail:
             r = test_client.post(
                 "/auth/register",
                 json={"email": "first@org.ai", "password": "password123", "first_name": "First", "last_name": "User", "invite_code": invite},
             )
         assert r.status_code == 201
+        otp = mail.call_args[0][1]
+        assert test_client.post("/auth/verify-otp", json={"email": "first@org.ai", "otp": otp}).status_code == 200
 
         # Second use with the same code must be rejected
         with patch("api.auth.send_otp_email"):

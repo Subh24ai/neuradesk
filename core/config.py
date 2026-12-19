@@ -41,6 +41,9 @@ class Settings(BaseSettings):
 
     # ── Retry ─────────────────────────────────────────────────────────────
     action_retry_delays: list[float] = [1.0, 2.0, 4.0]
+    # Longest total wait (seconds) per LLM call while the provider answers "too many
+    # requests". A ticket makes a few calls, so keep it well below the graph timeout.
+    llm_rate_limit_max_wait: float = 25.0
 
     # ── RAG ───────────────────────────────────────────────────────────────
     # Minimum cross-encoder score for "the KB has a real answer". Note: the
@@ -76,6 +79,9 @@ class Settings(BaseSettings):
 
     # ── Auth ──────────────────────────────────────────────────────────────
     token_expire_minutes: int = 480
+    # Wrong passwords in a row for one email address before sign-in pauses for it.
+    login_max_attempts: int = 10
+    login_lock_minutes: int = 15
 
     # ── Per-organisation IT/HR systems ────────────────────────────────────
     # May an organisation's own API address be http:// or on a private network?

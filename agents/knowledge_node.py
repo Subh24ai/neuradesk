@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import date
 
 import structlog
@@ -10,6 +11,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from agents.state import RetrievedChunk, TicketState
 from core.config import get_settings
 from core.llm import get_llm
+from core.llm_retry import retry_on_rate_limit
 from rag.retriever import get_retriever
 from tracing.langsmith import traceable
 
@@ -36,7 +38,9 @@ _RESOLUTION_SYSTEM_PROMPT: str = (
     "The employee has already sent this request to the helpdesk: never tell them to "
     "submit, open or raise a ticket with NeuraDesk or the helpdesk. "
     "Never add anything the excerpts don't state — no invented timelines, emails, "
-    "contacts, statuses or generic advice."
+    "contacts, statuses or generic advice. "
+    "You cannot see any records about this employee: never state or calculate how much leave, "
+    "budget or allowance they have used or have left. If that is what they ask, reply NOT_COVERED."
 )
 
 # Sentinel the model returns when the excerpts don't answer the question at all.
@@ -45,6 +49,30 @@ _NOT_COVERED: str = "NOT_COVERED"
 # Sentinel the model returns when the excerpts hold no follow-up guidance for an
 # action NeuraDesk is already performing; the reply then uses the standard text.
 _NO_GUIDANCE: str = "NONE"
+
+
+# Claims about the employee's own record ("You have used 3 days", "you should have 23
+# days remaining"). NeuraDesk has no such data, so the model made them up.
+_AMOUNT = r"(?:[$£€]\s?)?\d[\d.,]*"
+_PERSONAL_BALANCE = re.compile(
+    rf"\byou(?:['’]ve|\s+have|\s+had)?\s+(?:already\s+|now\s+|so\s+far\s+)?(?:used|taken|spent|claimed)\s+"
+    rf"(?:up\s+)?{_AMOUNT}"
+    rf"|\b(?:you(?:['’]ll|['’]ve|r)?|leaving|leaves)\b[^.!?\n]*{_AMOUNT}[^.!?\n]*\b(?:remaining|left)\b"
+    rf"|\byour\s+(?:(?:remaining|current|leave|annual|new)\s+)*(?:balance|remaining\s+\w+)\b[^.!?\n]*{_AMOUNT}",
+    re.I,
+)
+# Policy rules may mention the same words ("If you have 5 days left in December, ...").
+_CONDITIONAL = re.compile(r"\b(?:if|when|unless|until|up\s+to)\b", re.I)
+
+
+def _drop_invented_balances(reply: str) -> str:
+    """Remove sentences that state the employee's own usage or balance."""
+    parts = re.split(r"(?<=[.!?])(\s+)|(\n+)", reply)
+    kept = [
+        p for p in parts
+        if p and not (_PERSONAL_BALANCE.search(p) and not _CONDITIONAL.search(p))
+    ]
+    return "".join(kept).strip()
 
 
 def _day(iso: str) -> str:
@@ -172,13 +200,19 @@ def knowledge_node(state: TicketState) -> TicketState:
                 f"such guidance, reply exactly {_NO_GUIDANCE}."
             )
         )
-        response = llm.invoke([
+        messages = [
             SystemMessage(content=_RESOLUTION_SYSTEM_PROMPT),
             HumanMessage(
                 content=f"Employee's request:\n{ticket_text}\n\nKnowledge base excerpts:\n{context}{situation}"
             ),
-        ])
-        resolution: str = str(response.content).strip()
+        ]
+        response = retry_on_rate_limit(lambda: llm.invoke(messages))
+        raw_reply: str = str(response.content).strip()
+        resolution: str = _drop_invented_balances(raw_reply)
+        if resolution != raw_reply:
+            log.warning("knowledge_node.invented_balance_removed", ticket_id=state.get("ticket_id"))
+        if not resolution:
+            return {**state, "retrieved_chunks": chunks, "kb_grounded": False, "status": "acting"}
         if resolution.strip(" .").upper() == _NOT_COVERED:
             log.info("knowledge_node.not_covered", ticket_id=state.get("ticket_id"),
                      score=top_chunk["score"], borderline=borderline)
@@ -193,12 +227,11 @@ def knowledge_node(state: TicketState) -> TicketState:
             ticket_id=state.get("ticket_id"),
             exc_type=type(exc).__name__,
             error=str(exc),
-            hint="LLM call failed — resolution degraded to raw KB chunk, not a retrieval failure",
+            hint="LLM call failed — no written answer, not a retrieval failure",
         )
-        if borderline:
-            # Unverified low-scoring passage: don't present it as an answer.
-            return {**state, "retrieved_chunks": chunks, "kb_grounded": False, "status": "acting"}
-        resolution = top_chunk["content"][:200]
+        # A raw policy passage isn't an answer: it may be cut off or off the point.
+        # A question goes to a person; an action still runs with its standard reply.
+        return {**state, "retrieved_chunks": chunks, "kb_grounded": False, "status": "acting"}
 
     # The reply is shown to the employee as-is (second person, no identifiers).
     resolution_template: str = resolution

@@ -653,6 +653,7 @@ async def confirm_action(
             detail={"error": "Ticket is not awaiting confirmation", "code": "INVALID_TICKET_STATUS"},
         )
 
+    db.commit()  # release this request's connection while the action runs
     await _process_ticket(ticket_id, resume_confirmed=True)
 
     db.expire_all()  # _process_ticket committed through its own session
@@ -890,6 +891,10 @@ async def _process_ticket(
             initial_state["confidence"] = ticket.confidence
             initial_state["action_confirmed"] = True
         final_state: dict = {}
+        # Return the connection to the pool while the agents work (up to minutes when
+        # the LLM is busy). Holding one per ticket let a handful of simultaneous
+        # tickets use up the pool and freeze the whole server.
+        db.commit()
 
         async def _run() -> None:
             async for chunk in langgraph_graph.astream(
@@ -1061,6 +1066,8 @@ async def websocket_ticket(
             return
 
         log.info("ws.ticket_found", ticket_id=ticket_id, status=ticket.status)
+        owner_id: str = ticket.user_id
+        db.close()  # don't hold a database connection while waiting for the client
 
         try:
             payload: dict = await asyncio.wait_for(
@@ -1084,7 +1091,9 @@ async def websocket_ticket(
             await websocket.close(1008)
             return
 
-        if ticket.user_id != caller_id:
+        db.close()  # nor while the agents work (the session reopens if used again)
+
+        if owner_id != caller_id:
             await websocket.send_json({"error": "Ticket not owned by caller", "code": "WS_FORBIDDEN"})
             await websocket.close(1008)
             return

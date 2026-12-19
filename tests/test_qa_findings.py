@@ -270,7 +270,7 @@ def test_simultaneous_signups_on_postgres() -> None:
     from fastapi.testclient import TestClient
 
     from api.main import app
-    from api.models import Base, get_db
+    from api.models import Base, UserModel, get_db
 
     engine = create_engine(_PG_URL, pool_size=20)
     Base.metadata.create_all(bind=engine)
@@ -305,7 +305,10 @@ def test_simultaneous_signups_on_postgres() -> None:
         admin = _register_and_verify(TestClient(app), "pg@qa.ai", "password123", "PG Org")
         code = TestClient(app).post("/admin/invites", json={}, headers=_auth(admin)).json()["code"]
         with patch("api.auth.send_otp_email"):
-            assert together([{"email": f"i{n}@qa.ai", "invite_code": code} for n in range(6)]) == [201] + [400] * 5
+            # A late sign-up may take over from one that isn't verified yet; only one account may remain.
+            assert set(together([{"email": f"i{n}@qa.ai", "invite_code": code} for n in range(6)])) <= {201, 400}
+            with S() as db:
+                assert db.query(UserModel).filter(UserModel.email.like("i%@qa.ai")).count() == 1
             assert together([{"email": f"o{n}@qa.ai", "org_name": "Twin"} for n in range(6)]) == [201] * 6
             assert together([{"email": "same@qa.ai", "org_name": "Solo Twin"}] * 5) == [201] + [409] * 4
     finally:

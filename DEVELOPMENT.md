@@ -257,6 +257,8 @@ RAGAS runs only when a `GROQ_API_KEY` secret is present.
 | `KB_SAMPLE_FALLBACK` | `false` | if an org's own docs don't match, answer from the samples instead of escalating |
 | `LANGCHAIN_TRACING_V2` / `LANGCHAIN_API_KEY` / `LANGCHAIN_PROJECT` | `false` / — / `neuradesk-dev` | LangSmith tracing |
 | `TRUSTED_PROXY_HOPS` | `0` | Proxies in front of the app that append to `X-Forwarded-For`; rate limits key on the real client IP. **Set `1` on Cloud Run** |
+| `LOGIN_MAX_ATTEMPTS` / `LOGIN_LOCK_MINUTES` | `10` / `15` | Wrong passwords in a row for one email before sign-in pauses for it, and for how long. A password reset lifts the pause |
+| `LLM_RATE_LIMIT_MAX_WAIT` | `25` | Longest total wait in seconds per AI call while the provider answers "too many requests" |
 | `RATE_LIMIT_STORAGE_URI` | `memory://` | Shared limit store (e.g. `redis://…`) so limits hold across instances |
 | `ENABLE_API_DOCS` | `false` | `/docs` and `/openapi.json` are off in production unless `true` |
 | `MAX_AUTO_LEAVE_DAYS` | `10` | Leave longer than this (working days) goes to a person |

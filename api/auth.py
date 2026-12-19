@@ -18,6 +18,7 @@ from pydantic import Field, field_validator
 from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.exc import StaleDataError
 
 from api.email import (
     EmailNotConfiguredError,
@@ -26,6 +27,7 @@ from api.email import (
 from api.models import (
     ForgotPasswordRequest,
     InviteModel,
+    LoginAttemptModel,
     LoginRequest,
     OrganizationModel,
     OtpResendRequest,
@@ -275,6 +277,54 @@ def _email_not_configured() -> HTTPException:
     )
 
 
+# ── Wrong-password limit ──────────────────────────────────────────────────────
+
+
+def _count_login_attempt(db: Session, email: str) -> None:
+    """Count one sign-in attempt for ``email``; raise 429 once there are too many.
+
+    Counted BEFORE the password is checked, in one conditional UPDATE, so parallel
+    guesses can't slip past the limit. Unknown addresses are counted the same way:
+    otherwise being locked would reveal which emails have an account. Attempts made
+    while locked don't extend the lock. Commits.
+    """
+    cfg = get_settings()
+    now = datetime.now(UTC)
+    unlocked_before = now - timedelta(minutes=cfg.login_lock_minutes)
+    row = db.query(LoginAttemptModel).filter(LoginAttemptModel.email == email)
+
+    def _increment() -> bool:
+        row.filter(LoginAttemptModel.last_attempt_at < unlocked_before).update(
+            {"attempts": 0, "last_attempt_at": now}, synchronize_session=False)
+        return row.filter(LoginAttemptModel.attempts < cfg.login_max_attempts).update(
+            {"attempts": LoginAttemptModel.attempts + 1, "last_attempt_at": now}, synchronize_session=False) == 1
+
+    allowed = _increment()
+    if not allowed and row.first() is None:
+        # First attempt for this address: also tidy up old rows.
+        db.query(LoginAttemptModel).filter(LoginAttemptModel.last_attempt_at < now - timedelta(days=1)).delete(
+            synchronize_session=False)
+        try:
+            with db.begin_nested():
+                db.add(LoginAttemptModel(email=email, attempts=1, last_attempt_at=now))
+            allowed = True
+        except IntegrityError:
+            allowed = _increment()  # another attempt created the row a moment ago
+    db.commit()
+    if not allowed:
+        log.warning("auth.login.locked")
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail={"error": f"Too many sign-in attempts. Wait {cfg.login_lock_minutes} minutes, "
+                             "or use “Forgot password?” to get back in now.", "code": "LOGIN_LOCKED"},
+        )
+
+
+def _clear_login_attempts(db: Session, email: str) -> None:
+    """Forget earlier attempts once the person has proved who they are. The caller commits."""
+    db.query(LoginAttemptModel).filter(LoginAttemptModel.email == email).delete(synchronize_session=False)
+
+
 # ── Org utilities ─────────────────────────────────────────────────────────────
 
 def _slugify(name: str) -> str:
@@ -321,6 +371,28 @@ def _email_taken() -> HTTPException:
         detail={"error": "This email is already registered. Sign in instead — if you never entered "
                          "your verification code, we'll send you a new one.", "code": "EMAIL_TAKEN"},
     )
+
+
+def _release_unverified_invite(db: Session, invite: InviteModel) -> bool:
+    """Free an invite held by a sign-up whose email was never verified.
+
+    Someone who mistypes their address never gets the code; they go back and use the
+    same invite with the right one. The unverified account is removed, so whoever owns
+    the mistyped address can't join with it. Returns False when the invite was really
+    used, or another sign-up got there first. The caller commits.
+    """
+    removed = (
+        db.query(UserModel)
+        .filter(func.lower(UserModel.email) == invite.used_by_email, UserModel.org_id == invite.org_id,
+                UserModel.is_verified == False)  # noqa: E712
+        .delete(synchronize_session=False)
+    ) if invite.used_by_email else 0
+    if removed != 1:
+        return False
+    db.query(InviteModel).filter(InviteModel.id == invite.id).update(
+        {"used_at": None, "used_by_email": None}, synchronize_session=False)
+    log.info("auth.register.invite_released", invite_id=invite.id, org_id=invite.org_id)
+    return True
 
 
 # ── OTP utilities ─────────────────────────────────────────────────────────────
@@ -459,8 +531,6 @@ def register(request: Request, req: RegisterRequest, db: Session = Depends(get_d
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail={"error": "This invite has already been used", "code": "INVITE_USED"},
             )
-            if invite.used_at is not None:
-                raise invite_used
             if invite.expires_at and (
                 invite.expires_at.replace(tzinfo=UTC)
                 if invite.expires_at.tzinfo is None
@@ -476,6 +546,8 @@ def register(request: Request, req: RegisterRequest, db: Session = Depends(get_d
                     status_code=status.HTTP_404_NOT_FOUND,
                     detail={"error": "Organisation not found", "code": "ORG_NOT_FOUND"},
                 )
+            if invite.used_at is not None and not _release_unverified_invite(db, invite):
+                raise invite_used
             # Consume the invite in one conditional UPDATE: of several simultaneous
             # sign-ups only one can match "still unused"; the rest update no row.
             consumed = (
@@ -607,7 +679,11 @@ def verify_otp(request: Request, req: OtpVerifyRequest, db: Session = Depends(ge
     user.otp = None
     user.otp_expires_at = None
     user.otp_attempts = 0
-    db.commit()
+    try:
+        db.commit()
+    except StaleDataError as exc:  # the invite was just used again with another email
+        db.rollback()
+        raise _invalid from exc
 
     org = db.get(OrganizationModel, user.org_id) if user.org_id else None
     log.info("auth.verify_otp.success", user_id=user.id, org_id=user.org_id)
@@ -730,6 +806,7 @@ def reset_password(request: Request, req: ResetPasswordRequest, db: Session = De
     user.otp = None
     user.otp_expires_at = None
     user.otp_attempts = 0
+    _clear_login_attempts(db, req.email)
     # Account recovery: whoever else was signed in (e.g. with a stolen session) loses access.
     _revoke_other_sessions(db, user.id, keep_jti=None)
     db.commit()
@@ -1019,12 +1096,15 @@ def update_me(
 def login(request: Request, req: LoginRequest, db: Session = Depends(get_db)) -> TokenResponse:
     """Verify credentials and return an 8-hour access token. Rejects unverified accounts."""
     try:
+        _count_login_attempt(db, req.email)
         user = db.query(UserModel).filter(func.lower(UserModel.email) == req.email).first()
         if not user or not verify_password(req.password, user.hashed_password):
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail={"error": "Invalid email or password", "code": "BAD_CREDENTIALS"},
             )
+        _clear_login_attempts(db, req.email)
+        db.commit()
         if not user.is_verified:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
