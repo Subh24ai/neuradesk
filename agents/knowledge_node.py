@@ -11,7 +11,14 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from agents.state import RetrievedChunk, TicketState
 from core.config import get_settings
 from core.llm import ask, with_fallback
-from core.security import DATA_RULE, drop_unknown_links, fenced, without_instructions
+from core.security import (
+    DATA_REMINDER,
+    DATA_RULE,
+    asks_for_secret,
+    drop_unknown_links,
+    fenced,
+    without_instructions,
+)
 from rag.retriever import get_retriever
 from tracing.langsmith import traceable
 
@@ -213,6 +220,7 @@ def knowledge_node(state: TicketState) -> TicketState:
                 content=(
                     f"Employee's request:\n{fenced('REQUEST', ticket_text)}\n\n"
                     f"Knowledge base excerpts:\n{fenced('EXCERPTS', context)}{situation}"
+                    f"\n\n{DATA_REMINDER}"
                 )
             ),
         ]
@@ -221,6 +229,10 @@ def knowledge_node(state: TicketState) -> TicketState:
         if resolution != raw_reply:
             log.warning("knowledge_node.invented_balance_removed", ticket_id=state.get("ticket_id"))
         resolution = drop_unknown_links(resolution, context)
+        if asks_for_secret(resolution):
+            # Whatever led to it, the rest of such an answer can't be trusted either.
+            log.warning("security.answer_asked_for_secret", ticket_id=state.get("ticket_id"))
+            return {**state, "retrieved_chunks": chunks, "kb_grounded": False, "status": "acting"}
         if not resolution:
             return {**state, "retrieved_chunks": chunks, "kb_grounded": False, "status": "acting"}
         if resolution.strip(" .").upper() == _NOT_COVERED:
