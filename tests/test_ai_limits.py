@@ -18,7 +18,7 @@ from api.models import (
 )
 from api.usage import LIMIT_REACHED_MESSAGE, _today, limit_reached, record_usage, usage_summary
 from core import llm
-from core.llm import Model, models, with_fallback
+from core.llm import Model, models, primary_model, with_fallback
 from core.usage import Meter, add_tokens, metered
 
 A, B, C = Model("groq", "a"), Model("groq", "b"), Model("openai", "c")
@@ -178,6 +178,78 @@ def test_reused_answers_are_not_counted(monkeypatch):
         assert (m.calls, m.tokens) == first and m.calls == 1 == len(asked)
         lm("another question")
     assert m.calls == 2
+
+
+# ── DSPy: what an upgrade could break without anyone noticing ──────────────────
+
+
+def _triage_with(monkeypatch, completion):
+    """Run the real classifier with the provider call replaced."""
+    import dspy
+
+    import core.dspy_config as dc
+    import dspy_modules.triage as triage
+
+    dc._build.cache_clear()
+    monkeypatch.setattr(triage, "_classifier", None)
+    monkeypatch.setattr("dspy.clients.lm.litellm.completion", completion)
+    return dspy.settings.context(lm=dc.lm_for(primary_model()), adapter=dc._Adapter()), triage.predict
+
+
+def test_classifier_uses_its_trained_examples(monkeypatch):
+    """The saved examples must reach the model; without them DSPy only logs a warning."""
+    import litellm
+
+    real, sent = litellm.completion, []
+
+    def completion(*args, **kwargs):
+        sent.append(kwargs["messages"])
+        return real(*args, **{**kwargs, "mock_response":
+            "[[ ## category ## ]]\npassword_reset\n\n[[ ## confidence ## ]]\n0.9\n\n"
+            "[[ ## reasoning ## ]]\nx\n\n[[ ## completed ## ]]"})
+
+    context, predict = _triage_with(monkeypatch, completion)
+    with context:
+        assert predict("I can't remember my password (trained examples)") == ("password_reset", 0.9)
+    assert len(sent) == 1 and len(sent[0]) == 34  # instructions, 16 examples, the ticket
+
+
+def test_classifier_moves_to_the_backup_when_the_provider_fails(monkeypatch):
+    """One call to the failing model, then the backup: DSPy must not hide the error."""
+    import litellm
+
+    real, asked = litellm.completion, []
+
+    def completion(*args, **kwargs):
+        asked.append(kwargs["model"])
+        if len(asked) == 1:
+            raise litellm.ServiceUnavailableError("down", "groq", kwargs["model"])
+        return real(*args, **{**kwargs, "mock_response":
+            "[[ ## category ## ]]\naccess_request\n\n[[ ## confidence ## ]]\n0.8\n\n"
+            "[[ ## reasoning ## ]]\nx\n\n[[ ## completed ## ]]"})
+
+    monkeypatch.setenv("GROQ_API_KEY", "x")
+    context, predict = _triage_with(monkeypatch, completion)
+    with context:
+        assert predict("I need Jira (backup test)") == ("access_request", 0.8)
+    assert asked == ["groq/openai/gpt-oss-20b", "groq/openai/gpt-oss-120b"]
+
+
+def test_unreadable_answer_is_asked_for_again(monkeypatch):
+    """An answer in the wrong format gets a second try in JSON, from the same model."""
+    import litellm
+
+    real, asked = litellm.completion, []
+
+    def completion(*args, **kwargs):
+        asked.append(kwargs["model"])
+        text = "no idea" if len(asked) == 1 else '{"category": "leave_approval", "confidence": 0.7, "reasoning": "x"}'
+        return real(*args, **{**kwargs, "mock_response": text})
+
+    context, predict = _triage_with(monkeypatch, completion)
+    with context:
+        assert predict("Friday off please (format test)") == ("leave_approval", 0.7)
+    assert asked == ["groq/openai/gpt-oss-20b"] * 2
 
 
 # ── Limit per organisation ────────────────────────────────────────────────────

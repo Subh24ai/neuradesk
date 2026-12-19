@@ -126,5 +126,8 @@
         }
       ]
     }
+  },
+  "metadata": {
+    "dependency_versions": {}
   }
 }

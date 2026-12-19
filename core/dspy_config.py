@@ -7,6 +7,8 @@ from functools import lru_cache
 from typing import Any
 
 import dspy
+from dspy.adapters.base import Adapter
+from dspy.utils.exceptions import AdapterParseError
 
 from core.config import get_settings
 from core.llm import PROVIDER_KEYS, Model, primary_model
@@ -15,19 +17,23 @@ from core.usage import add_tokens
 _cfg = get_settings()
 
 
-def _from_cache(response: Any) -> bool:
-    """True when DSPy reused an earlier answer, so the provider was not asked.
+class _Adapter(dspy.ChatAdapter):
+    """DSPy's normal format, with provider errors passed on unchanged.
 
-    Its disk cache marks the answer; its memory cache returns the same object again,
-    so the first time we see an object we mark it ourselves.
+    DSPy would answer every error by asking again in JSON, and then hide the real error
+    in a RuntimeError. Here only an unreadable answer is asked for again: a failing
+    provider has to look like one, or the backup model never takes over.
     """
-    notes = getattr(response, "_hidden_params", None)
-    if not isinstance(notes, dict):
-        return False
-    if notes.get("cache_hit") or notes.get("neuradesk_seen"):
-        return True
-    notes["neuradesk_seen"] = True
-    return False
+
+    def __call__(self, *args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        """Ask the model; ask once more in JSON if its answer can't be read."""
+        try:
+            return Adapter.__call__(self, *args, **kwargs)
+        except AdapterParseError:
+            try:
+                return dspy.JSONAdapter()(*args, **kwargs)
+            except RuntimeError as exc:
+                raise (exc.__cause__ or exc) from None
 
 
 class _History(list):  # type: ignore[type-arg]
@@ -40,9 +46,8 @@ class _History(list):  # type: ignore[type-arg]
     _KEEP = 20
 
     def append(self, entry: dict[str, Any]) -> None:
-        """Store the call and report its tokens."""
-        if not _from_cache(entry.get("response")):
-            add_tokens((entry.get("usage") or {}).get("total_tokens"))
+        """Store the call and report its tokens (a reused answer comes without any)."""
+        add_tokens((entry.get("usage") or {}).get("total_tokens"))
         super().append(entry)
         del self[: -self._KEEP]
 
@@ -50,7 +55,8 @@ class _History(list):  # type: ignore[type-arg]
 @lru_cache(maxsize=16)
 def _build(name: str, api_key: str) -> dspy.LM:
     """One DSPy model per name and key."""
-    lm = dspy.LM(name, api_key=api_key, timeout=_cfg.llm_timeout)
+    # No retries here: with_fallback() waits or moves to the backup model.
+    lm = dspy.LM(name, api_key=api_key, timeout=_cfg.llm_timeout, max_tokens=1000, num_retries=0)
     lm.history = _History()
     return lm
 
@@ -71,4 +77,4 @@ def configure_dspy() -> None:
     from the FastAPI lifespan without double-configuring.
     """
     if dspy.settings.lm is None:
-        dspy.configure(lm=lm_for(primary_model()))
+        dspy.configure(lm=lm_for(primary_model()), adapter=_Adapter())
