@@ -58,9 +58,10 @@ class TicketState(TypedDict):
     org_name: str | None             # human-readable org name for notifications
     org_kb_docs: list[dict] | None   # [{title, content}] from OrgKnowledgeDocModel
     org_api_url: str | None          # per-org enterprise API base URL override
+    org_api_secret: str | None       # its password, ENCRYPTED (state is traced); see core.secretbox
     support_email: str | None        # support team email for escalation alerts
     user_email: str | None           # submitting user's email for notifications
-    slack_webhook_url: str | None    # org Slack webhook URL for escalation alerts
+    slack_webhook_url: str | None    # org Slack webhook, ENCRYPTED; see core.secretbox
 
     # ── Graph control ─────────────────────────────────────────────────────
     status: Literal["triaging", "retrieving", "acting", "resolved", "escalated", "awaiting_confirmation"]

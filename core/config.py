@@ -77,6 +77,11 @@ class Settings(BaseSettings):
     # ── Auth ──────────────────────────────────────────────────────────────
     token_expire_minutes: int = 480
 
+    # ── Per-organisation IT/HR systems ────────────────────────────────────
+    # May an organisation's own API address be http:// or on a private network?
+    # None → allowed in development, refused when APP_ENV=production.
+    allow_private_org_urls: bool | None = None
+
     # ── Admin SSE ─────────────────────────────────────────────────────────
     admin_sse_queue_size: int = 64
 

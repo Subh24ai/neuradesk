@@ -43,6 +43,7 @@ dependencies = [
     "PyJWT==2.9.0",
     "bcrypt==4.2.0",
     "email-validator==2.2.0",
+    "cryptography>=42.0.0",
 
     # Document parsing (KB file upload)
     "pypdf>=4.0.0",

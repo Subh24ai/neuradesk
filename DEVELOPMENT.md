@@ -152,10 +152,25 @@ if all pass:
 
 ---
 
+### 4.3 Per-company settings
+
+`org_configs` holds each company's IT/HR address and password, Slack webhook and
+support email; `GET/PATCH /orgs/settings` manages them. When you touch this code:
+
+- Secrets are encrypted with `core/secretbox.py` and stay encrypted in `TicketState`,
+  because LangSmith traces the state. Decrypt only at the moment of the call.
+- The shared `ENTERPRISE_API_SECRET` is never sent to an address a company entered.
+- Company addresses pass `core/outbound.check_outbound_url` when saved **and** before
+  every call, so they can't point at the hosting network in production.
+- Every new query on company data needs an `org_id` filter. Add new endpoints to the
+  two-company test in `tests/test_org_settings.py`.
+
+---
+
 ## 5. Testing
 
 ```bash
-pytest tests/ -v                      # full unit + integration suite (443 tests)
+pytest tests/ -v                      # full unit + integration suite (471 tests)
 pytest tests/test_action_node.py -v   # one file
 pytest tests/ -k "confirm or otp"     # by keyword
 ```
@@ -232,7 +247,9 @@ RAGAS runs only when a `GROQ_API_KEY` secret is present.
 | `ENTERPRISE_API_SECRET` | — | bearer secret shared with the mock API |
 | `A2A_API_KEY` | — | **optional** — required only to use the A2A endpoints |
 | `SMTP_HOST` / `SMTP_USER` / `SMTP_PASS` / `SMTP_PORT` / `SMTP_FROM` | — / — / — / 587 / — | OTP + notification email; unset → OTP returned inline as `dev_otp` |
-| `SUPPORT_EMAIL` | — | escalation alert recipient |
+| `SUPPORT_EMAIL` | — | Escalation alerts for tickets without an organisation only. Organisations use their own address (Admin → Settings), else their longest-standing admin |
+| `SETTINGS_ENCRYPTION_KEY` | `API_SECRET_KEY` | Encrypts the passwords and Slack addresses companies save. **Set it in production and keep it**: after a change, admins must re-enter them |
+| `ALLOW_PRIVATE_ORG_URLS` | dev `true`, prod `false` | Let a company's IT/HR address be `http://` or on a private network. Only for self-hosting a single company |
 | `ALLOWED_ORIGINS` | `localhost:5173,4173` | CORS allowlist (comma-separated) |
 | `GCS_BUCKET` | — | screenshot upload target; unset → uploads skipped |
 | `ORG_CREATION_SECRET` | — | if set, creating a new org requires this token |

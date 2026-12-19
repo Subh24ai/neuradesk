@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { apiError } from '../lib/errors'
+import OrgSettings from './OrgSettings'
 import { CATEGORY_LABEL, statusMeta } from '../lib/tickets'
 
 interface OrgInfo {
@@ -1258,7 +1259,7 @@ function MemberRow({ m, isSelf, token, onToast, onChanged }: {
 
 // ── Main component ───────────────────────────────────────────────────────────
 
-type AdminTab = 'review' | 'tickets' | 'kb' | 'people'
+type AdminTab = 'review' | 'tickets' | 'kb' | 'people' | 'settings'
 
 function dismissKey(orgId: string) { return `nd_setup_dismissed_${orgId}` }
 
@@ -1388,6 +1389,7 @@ export default function AdminDashboard({ token, currentUserId, onNewTicket, onTo
     { key: 'tickets', label: 'All tickets', count: s?.total },
     { key: 'kb', label: 'Knowledge base', count: kbCount ?? undefined },
     { key: 'people', label: 'People', count: members.length },
+    { key: 'settings', label: 'Settings' },
   ]
 
   return (
@@ -1466,6 +1468,7 @@ export default function AdminDashboard({ token, currentUserId, onNewTicket, onTo
         {tab === 'review' && <ReviewQueue tickets={queue} loading={queueLoading} token={token} onToast={onToast} onChanged={refreshAll} />}
         {tab === 'tickets' && <AllTickets token={token} stats={stats} version={ticketsVersion} onToast={onToast} onChanged={refreshAll} />}
         {tab === 'kb' && <KnowledgeBasePanel token={token} onToast={onToast} onCountChange={setKbCount} />}
+        {tab === 'settings' && <OrgSettings token={token} onToast={onToast} />}
         {tab === 'people' && (
           <div className="space-y-5">
             <section className="overflow-hidden rounded-2xl border border-slate-200 bg-white" aria-labelledby="members-h">

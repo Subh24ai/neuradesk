@@ -29,4 +29,6 @@ def send_slack_escalation(
         resp.raise_for_status()
         log.info("slack.escalation_sent", ticket_id=ticket_id)
     except Exception as exc:
-        log.warning("slack.escalation_failed", ticket_id=ticket_id, error=str(exc))
+        # httpx puts the webhook URL in its messages, and that URL is a password.
+        status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
+        log.warning("slack.escalation_failed", ticket_id=ticket_id, error=type(exc).__name__, status=status)

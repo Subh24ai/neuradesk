@@ -3,6 +3,7 @@
 import base64
 import binascii
 import os
+import re
 import uuid
 from collections.abc import Generator
 from datetime import UTC, datetime
@@ -75,7 +76,10 @@ class OrgConfigModel(Base):
     smtp_pass: Mapped[str | None] = mapped_column(String(255), nullable=True)
     smtp_port: Mapped[int | None] = mapped_column(Integer, nullable=True)
     custom_categories: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Secrets are stored encrypted (core.secretbox) and never returned by the API.
     slack_webhook_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    itsm_secret_enc: Mapped[str | None] = mapped_column(Text, nullable=True)
+    support_email: Mapped[str | None] = mapped_column(String(255), nullable=True)
 
 
 class UserModel(Base):
@@ -445,6 +449,42 @@ class OrgResponse(UTCResponse):
     created_at: datetime
 
     model_config = {"from_attributes": True}
+
+
+class OrgSettingsResponse(BaseModel):
+    """GET/PATCH /orgs/settings — secrets are reported only as set or not set."""
+
+    api_url: str | None = None
+    api_secret_set: bool = False
+    slack_connected: bool = False
+    support_email: str | None = None
+    # Who gets escalation emails right now (the fallback when support_email is unset).
+    escalations_go_to: str | None = None
+
+
+class OrgSettingsUpdateRequest(RequestBody):
+    """PATCH /orgs/settings body. Omitted fields stay as they are; null clears one."""
+
+    api_url: TrimmedStr | None = Field(None, min_length=1, max_length=500)
+    api_secret: TrimmedStr | None = Field(None, min_length=8, max_length=1000)
+    slack_webhook_url: TrimmedStr | None = Field(None, max_length=200)
+    support_email: EmailStr | None = None
+
+    @field_validator("slack_webhook_url")
+    @classmethod
+    def _is_slack(cls, value: str | None) -> str | None:
+        """Only Slack's own webhook host: the server posts ticket details to it."""
+        if value is not None and not re.fullmatch(r"https://hooks\.slack\.com/[A-Za-z0-9/_-]+", value):
+            raise ValueError("Paste the webhook address from Slack; it starts with https://hooks.slack.com/")
+        return value
+
+    @field_validator("api_secret")
+    @classmethod
+    def _header_safe(cls, value: str | None) -> str | None:
+        """The password travels in an HTTP header, which allows only plain characters."""
+        if value is not None and not (value.isascii() and value.isprintable() and " " not in value):
+            raise ValueError("The password can only contain letters, digits and symbols, without spaces")
+        return value
 
 
 class MemberResponse(UTCResponse):
