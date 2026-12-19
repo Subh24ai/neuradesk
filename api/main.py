@@ -56,6 +56,7 @@ from api.models import (
     UserModel,
     engine,
     get_db,
+    release_db,
 )
 from api.org import escalation_email, has_other_active_admin, org_router
 from api.row_security import enable_row_security, is_active, limit_to_org
@@ -156,17 +157,25 @@ def _recover_stale_tickets() -> None:
         db.close()
 
 
+def _delete_old_audit_entries() -> None:
+    """Remove activity entries older than the retention period."""
+    with SessionLocal() as db:
+        audit.delete_old_entries(db, _cfg.audit_retention_days)
+
+
+# The loops below share the event loop with every request, so their database work runs
+# in threads: waiting for a connection on the event loop would stop the whole server.
+
 async def _stale_ticket_recovery_loop() -> None:
     """Run _recover_stale_tickets every _STALE_TICKET_POLL_SECONDS indefinitely."""
     while True:
         await asyncio.sleep(_STALE_TICKET_POLL_SECONDS)
         try:
-            _recover_stale_tickets()
+            await asyncio.to_thread(_recover_stale_tickets)
         except Exception:
             log.exception("stale_ticket_recovery.loop_error")
         try:
-            with SessionLocal() as db:
-                audit.delete_old_entries(db, _cfg.audit_retention_days)
+            await asyncio.to_thread(_delete_old_audit_entries)
         except Exception:
             log.exception("audit.cleanup_error")
 
@@ -203,6 +212,20 @@ _PENDING_TICKET_POLL_SECONDS: float = 2.0
 _PENDING_TICKET_GRACE_SECONDS: int = 5
 
 
+def _unclaimed_ticket_ids() -> list[str]:
+    """The oldest pending tickets whose grace period is over."""
+    cutoff = datetime.now(UTC) - timedelta(seconds=_PENDING_TICKET_GRACE_SECONDS)
+    with SessionLocal() as db:
+        return [
+            r.id
+            for r in db.query(TicketModel.id)
+            .filter(TicketModel.status == "pending", TicketModel.created_at < cutoff)
+            .order_by(TicketModel.created_at.asc())
+            .limit(20)
+            .all()
+        ]
+
+
 async def _pending_ticket_worker() -> None:
     """Process tickets that no WebSocket claimed (API clients, dropped connections).
 
@@ -213,21 +236,8 @@ async def _pending_ticket_worker() -> None:
     while True:
         await asyncio.sleep(_PENDING_TICKET_POLL_SECONDS)
         try:
-            cutoff = datetime.now(UTC) - timedelta(seconds=_PENDING_TICKET_GRACE_SECONDS)
-            db = SessionLocal()
-            try:
-                ids = [
-                    r.id
-                    for r in db.query(TicketModel.id)
-                    .filter(TicketModel.status == "pending", TicketModel.created_at < cutoff)
-                    .order_by(TicketModel.created_at.asc())
-                    .limit(20)
-                    .all()
-                ]
-            finally:
-                db.close()
-            for tid in ids:
-                if _claim_ticket(tid):
+            for tid in await asyncio.to_thread(_unclaimed_ticket_ids):
+                if await asyncio.to_thread(_claim_ticket, tid):
                     try:
                         await _process_ticket(tid)
                     except Exception:
@@ -315,8 +325,8 @@ _SECURITY_HEADERS: dict[str, str] = {
     "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
     "Content-Security-Policy": (
         "default-src 'self'; script-src 'self'; "
-        "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
-        "font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob: https:; "
+        "style-src 'self' 'unsafe-inline'; "
+        "font-src 'self'; img-src 'self' data: blob: https:; "
         "connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
     ),
 }
@@ -677,11 +687,11 @@ async def confirm_action(
 
     audit.record(db, "action.confirmed", org_id=ticket.org_id, actor=current_user,
                  ticket_id=ticket_id, intent=ticket.intent or ticket.category)
-    db.commit()  # also releases this request's connection while the action runs
+    db.commit()
+    release_db(db)  # others may use the connection while the action runs
     await _process_ticket(ticket_id, resume_confirmed=True)
 
-    db.expire_all()  # _process_ticket committed through its own session
-    ticket = db.get(TicketModel, ticket_id)
+    ticket = await asyncio.to_thread(db.get, TicketModel, ticket_id)  # read again: it was just changed
     log.info("tickets.confirm_action.done", ticket_id=ticket_id, status=ticket.status)
     return _orm_to_response(ticket)
 
@@ -891,11 +901,12 @@ async def _process_ticket(
     confirmed: the persisted triage is carried in (intake_node short-circuits, so
     the LLM never re-classifies) and ``action_confirmed`` is set.
     """
-    db = SessionLocal()
-    try:
+    db = SessionLocal()  # one step at a time uses it, each in a thread
+
+    def _prepare() -> tuple[TicketModel, UserModel | None, str, Any, bool] | None:
         ticket = db.get(TicketModel, ticket_id)
         if ticket is None:
-            return {"status": "failed"}
+            return None
         limit_to_org(db, ticket.org_id)
         owner = db.get(UserModel, ticket.user_id)
         user_email = owner.email if owner else ""
@@ -919,50 +930,18 @@ async def _process_ticket(
             initial_state["action_confirmed"] = True
         # A confirmed action was already paid for: it needs no AI to run.
         over_limit = not resume_confirmed and limit_reached(db, ticket.org_id)
-        final_state: dict = {}
         # Return the connection to the pool while the agents work (up to minutes when
         # the LLM is busy). Holding one per ticket let a handful of simultaneous
         # tickets use up the pool and freeze the whole server.
         db.commit()
+        return ticket, owner, user_email, initial_state, over_limit
 
-        async def _run() -> None:
-            if over_limit:
-                log.warning("ticket.usage_limit_reached", ticket_id=ticket_id, org_id=initial_state["org_id"])
-                handed_over = await asyncio.to_thread(
-                    escalation_node, {**initial_state, "escalation_reason": LIMIT_REACHED_MESSAGE}
-                )
-                final_state.update(handed_over)
-                if on_node is not None:
-                    await on_node("escalation_node", dict(handed_over))
-                return
-            async for chunk in langgraph_graph.astream(
-                initial_state,
-                config={"configurable": {"thread_id": ticket_id}},
-                stream_mode="updates",
-            ):
-                for node_name, node_output in chunk.items():
-                    final_state.update(node_output)
-                    if on_node is not None:
-                        await on_node(node_name, node_output)
+    def _save_timeout() -> None:
+        ticket.status = "failed"
+        ticket.escalation_reason = _FAILED_MESSAGE
+        db.commit()
 
-        try:
-            with metered() as meter:
-                try:
-                    await asyncio.wait_for(_run(), timeout=_GRAPH_EXECUTION_TIMEOUT)
-                finally:
-                    record_usage(db, ticket.org_id, meter)
-        except TimeoutError:
-            log.error("ticket.process_timeout", ticket_id=ticket_id)
-            ticket.status = "failed"
-            ticket.escalation_reason = _FAILED_MESSAGE
-            db.commit()
-            return {"status": "failed", "escalation_reason": _FAILED_MESSAGE}
-        except asyncio.CancelledError:
-            # Client vanished (WS path) — keep going so results still persist.
-            log.info("ticket.process_cancelled", ticket_id=ticket_id)
-        except Exception as exc:
-            log.exception("ticket.process_error", ticket_id=ticket_id, error=str(exc))
-
+    def _save_result() -> dict:
         trace_url: str | None = get_trace_url() or final_state.get("trace_url")
         final_status = final_state.get("status")
         # Only a graph that reached an ending may set the ticket's status. A run
@@ -1022,14 +1001,60 @@ async def _process_ticket(
                 "priority": ticket.priority,
                 "assignee_group": ticket.assignee_group,
             })
+        return result
+
+    try:
+        prepared = await asyncio.to_thread(_prepare)
+        if prepared is None:
+            return {"status": "failed"}
+        ticket, owner, user_email, initial_state, over_limit = prepared
+        final_state: dict = {}
+
+        async def _run() -> None:
+            if over_limit:
+                log.warning("ticket.usage_limit_reached", ticket_id=ticket_id, org_id=initial_state["org_id"])
+                handed_over = await asyncio.to_thread(
+                    escalation_node, {**initial_state, "escalation_reason": LIMIT_REACHED_MESSAGE}
+                )
+                final_state.update(handed_over)
+                if on_node is not None:
+                    await on_node("escalation_node", dict(handed_over))
+                return
+            async for chunk in langgraph_graph.astream(
+                initial_state,
+                config={"configurable": {"thread_id": ticket_id}},
+                stream_mode="updates",
+            ):
+                for node_name, node_output in chunk.items():
+                    final_state.update(node_output)
+                    if on_node is not None:
+                        await on_node(node_name, node_output)
+
+        try:
+            with metered() as meter:
+                try:
+                    await asyncio.wait_for(_run(), timeout=_GRAPH_EXECUTION_TIMEOUT)
+                finally:
+                    await asyncio.to_thread(record_usage, db, initial_state["org_id"], meter)
+        except TimeoutError:
+            log.error("ticket.process_timeout", ticket_id=ticket_id)
+            await asyncio.to_thread(_save_timeout)
+            return {"status": "failed", "escalation_reason": _FAILED_MESSAGE}
+        except asyncio.CancelledError:
+            # Client vanished (WS path) — keep going so results still persist.
+            log.info("ticket.process_cancelled", ticket_id=ticket_id)
+        except Exception as exc:
+            log.exception("ticket.process_error", ticket_id=ticket_id, error=str(exc))
+
+        result = await asyncio.to_thread(_save_result)
 
         # Owner email on resolution (escalations notify from escalation_node).
-        if ticket.status == "resolved" and user_email:
+        if result["status"] == "resolved" and user_email:
             try:
                 asyncio.get_running_loop().run_in_executor(
                     None, send_ticket_notification,
-                    user_email, ticket_id, ticket.status,
-                    ticket.resolution, ticket.escalation_reason,
+                    user_email, ticket_id, result["status"],
+                    result["resolution"], result["escalation_reason"],
                 )
             except Exception:
                 log.warning("ticket.notify_failed", ticket_id=ticket_id)
@@ -1046,14 +1071,12 @@ async def _observe_ticket(ticket_id: str, websocket: WebSocket) -> dict:
     processing — polls the DB until terminal and emits a synthetic final event
     so the client's timeline still renders the result.
     """
-    deadline = time.monotonic() + _GRAPH_EXECUTION_TIMEOUT
-    while time.monotonic() < deadline:
-        db = SessionLocal()
-        try:
+    def _outcome() -> dict | None:
+        with SessionLocal() as db:
             t = db.get(TicketModel, ticket_id)
             if t is None:
-                return {"status": "failed"}
-            fields = {
+                return None
+            return {
                 "status": t.status,
                 "resolution": t.resolution,
                 "escalation_reason": t.escalation_reason,
@@ -1061,8 +1084,12 @@ async def _observe_ticket(ticket_id: str, websocket: WebSocket) -> dict:
                 "category": t.category,
                 "trace_url": t.trace_url,
             }
-        finally:
-            db.close()
+
+    deadline = time.monotonic() + _GRAPH_EXECUTION_TIMEOUT
+    while time.monotonic() < deadline:
+        fields = await asyncio.to_thread(_outcome)
+        if fields is None:
+            return {"status": "failed"}
         if fields["status"] in _TERMINAL_STATUSES:
             with suppress(Exception):
                 await websocket.send_json({
@@ -1098,10 +1125,14 @@ async def websocket_ticket(
     await websocket.accept()
     log.info("ws.accepted", ticket_id=ticket_id)
     db = SessionLocal()
+
+    def _find_ticket() -> TicketModel | None:
+        return db.query(TicketModel).filter_by(id=ticket_id).first()
+
     try:
         ticket = None
         for _ in range(_cfg.ticket_poll_attempts):
-            ticket = db.query(TicketModel).filter_by(id=ticket_id).first()
+            ticket = await asyncio.to_thread(_find_ticket)
             if ticket:
                 break
             await asyncio.sleep(_cfg.ticket_poll_interval)
@@ -1130,7 +1161,7 @@ async def websocket_ticket(
             jwt_payload = _decode_token(token)
             caller_id: str = jwt_payload.get("sub", "")
             jti = jwt_payload.get("jti")
-            if jti and db.get(TokenBlocklistModel, jti):
+            if jti and await asyncio.to_thread(db.get, TokenBlocklistModel, jti):
                 raise PermissionError("token revoked")
         except Exception:
             await websocket.send_json({"error": "Unauthorized", "code": "WS_UNAUTHORIZED"})
@@ -1157,7 +1188,7 @@ async def websocket_ticket(
                     "output": _public_node_output(node_output),
                 })
 
-        if _claim_ticket(ticket_id):
+        if await asyncio.to_thread(_claim_ticket, ticket_id):
             result = await _process_ticket(ticket_id, on_node=_send_node)
         else:
             result = await _observe_ticket(ticket_id, websocket)

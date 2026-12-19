@@ -559,7 +559,7 @@ def _extract_text(filename: str, raw: bytes) -> str:
     status_code=status.HTTP_201_CREATED,
     summary="Upload a file (PDF, TXT, MD, DOCX) as a knowledge base document",
 )
-async def upload_kb_doc(
+def upload_kb_doc(
     file: UploadFile = File(..., description="PDF, TXT, MD, or DOCX file — max 10 MB"),
     title: str | None = Form(None, max_length=255),
     audience: str = Form("everyone", description="everyone, admins or teams"),
@@ -595,7 +595,7 @@ async def upload_kb_doc(
             },
         )
 
-    raw = await file.read()
+    raw = file.file.read()
     if len(raw) > _MAX_UPLOAD_BYTES:
         raise HTTPException(
             status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
@@ -818,25 +818,29 @@ async def _sse_event_stream(org_id: str, start_after_id: int) -> AsyncGenerator[
     from api.models import AdminEventModel, SessionLocal
 
     last_id = start_after_id
-    # Send something at once: proxies pass on the response only with its first bytes,
-    # and until then the browser shows "Connecting".
-    yield ": connected\n\n"
-    idle = 0.0
-    while True:
-        db = SessionLocal()
-        limit_to_org(db, org_id)
-        try:
+
+    def _new_events() -> list[tuple[int, str]]:
+        with SessionLocal() as db:
+            limit_to_org(db, org_id)
             rows = (
                 db.query(AdminEventModel)
                 .filter(AdminEventModel.org_id == org_id, AdminEventModel.id > last_id)
                 .order_by(AdminEventModel.id.asc())
                 .all()
             )
-            payloads = [(r.id, r.payload) for r in rows]
+            return [(r.id, r.payload) for r in rows]
+
+    # Send something at once: proxies pass on the response only with its first bytes,
+    # and until then the browser shows "Connecting".
+    yield ": connected\n\n"
+    idle = 0.0
+    while True:
+        try:
+            # In a thread: waiting for a connection here would stop the whole server.
+            payloads = await asyncio.to_thread(_new_events)
         except Exception:
+            log.exception("admin.stream_poll_failed", org_id=org_id)
             payloads = []
-        finally:
-            db.close()
 
         if payloads:
             idle = 0.0
@@ -876,7 +880,7 @@ def admin_stream_token(current_user: UserModel = Depends(get_current_user)) -> d
     "/stream",
     summary="SSE stream of resolved/escalated ticket events for this organisation (admin only)",
 )
-async def admin_stream(
+def admin_stream(
     token: str = Query(..., description="Stream token from POST /admin/stream-token (EventSource cannot set headers)"),
     db: Session = Depends(get_db),
 ) -> StreamingResponse:
