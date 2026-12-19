@@ -123,9 +123,12 @@ if all pass:
    authenticated submitter** (`state["user_id"]`, from the JWT). A different
    identity named in the ticket text is an untrusted hint, never the target.
    `_mentioned_other_user` detects this and routes to a human.
-4. **Destructive intent** (`access_revoke`, `account_lock`, `account_delete`)
+4. **Leave dates** — no dates (unless policy answers the question), dates in the
+   past or in reverse order, or more than `MAX_AUTO_LEAVE_DAYS` working days → escalate.
+5. **Privileged access** (admin, production, "every system") → escalate.
+6. **Destructive intent** (`access_revoke`, `account_lock`, `account_delete`)
    without `action_confirmed=True` → `awaiting_confirmation` (halts the graph).
-5. Otherwise → call the mapped enterprise endpoint with a payload whose
+7. Otherwise → call the mapped enterprise endpoint with a payload whose
    `user_id` is the authenticated submitter.
 
 > ⚠️ **Never** set the enterprise `user_id` from `entities` / ticket text. That
@@ -141,14 +144,18 @@ if all pass:
    action twice), then resumes through the same `_process_ticket` path as every
    other ticket with the **persisted triage** (`intake_node` short-circuits — no
    LLM re-classification) and `action_confirmed=True`. `POST /tickets/{id}/cancel`
-   escalates instead.
+   closes the ticket as `cancelled` instead; nothing is changed.
+4. After a confirmed `account_lock` or `account_delete` succeeds, `_end_sign_in`
+   deactivates the NeuraDesk user and revokes their sessions. The row is kept, so an
+   admin can reactivate it. An organisation's only admin gets `409 LAST_ADMIN`
+   before anything runs.
 
 ---
 
 ## 5. Testing
 
 ```bash
-pytest tests/ -v                      # full unit + integration suite (250 tests)
+pytest tests/ -v                      # full unit + integration suite (443 tests)
 pytest tests/test_action_node.py -v   # one file
 pytest tests/ -k "confirm or otp"     # by keyword
 ```
@@ -166,6 +173,17 @@ pytest tests/ -k "confirm or otp"     # by keyword
   never read/write your real database, never spend API quota, and pass even when
   Postgres or the network is down. (Live-model quality checks live in
   `tests/eval_rag.py`, not pytest.)
+
+**Simultaneous sign-ups (Postgres)** — SQLite can't reproduce these races, so this
+test is skipped unless you point it at an **empty, throwaway** database (it drops
+its tables at the end):
+
+```bash
+docker exec neuradesk-db-1 createdb -U neuradesk neuradesk_race
+TEST_POSTGRES_URL=postgresql://neuradesk:neuradesk@localhost:5432/neuradesk_race \
+  pytest tests/test_qa_findings.py -k postgres
+docker exec neuradesk-db-1 dropdb -U neuradesk neuradesk_race
+```
 
 **Knowledge coverage (labelled, live LLM)** — 20 questions the sample policies
 answer and 15 they don't; fails if any unanswerable one is answered:

@@ -1,13 +1,15 @@
 """SQLAlchemy 2.0 ORM models and Pydantic request/response schemas."""
 
+import base64
+import binascii
 import os
 import uuid
 from collections.abc import Generator
 from datetime import UTC, datetime
-from typing import Any
+from typing import Annotated, Any
 
 from dotenv import load_dotenv
-from pydantic import BaseModel, EmailStr, Field, field_validator
+from pydantic import BaseModel, EmailStr, Field, StringConstraints, field_validator
 from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, String, Text, create_engine
 from sqlalchemy import true as sa_true
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
@@ -301,7 +303,38 @@ class UTCResponse(BaseModel):
         return value
 
 
-class EmailRequest(BaseModel):
+# Text people type: surrounding whitespace is dropped before length checks, so a
+# field of only spaces counts as empty.
+TrimmedStr = Annotated[str, StringConstraints(strip_whitespace=True)]
+
+# Largest page offset accepted. Beyond 64 bits Postgres raises instead of
+# returning an empty page.
+MAX_OFFSET = 1_000_000
+
+# bcrypt only reads the first 72 bytes, so anything longer would be ignored.
+MAX_PASSWORD_BYTES = 72
+
+
+def check_new_password(value: str) -> str:
+    """Reject a new password bcrypt would silently cut short."""
+    if len(value.encode("utf-8")) > MAX_PASSWORD_BYTES:
+        raise ValueError(f"Password is too long (max {MAX_PASSWORD_BYTES} characters; accents and emoji count as more)")
+    return value
+
+
+class RequestBody(BaseModel):
+    """Base for request bodies: rejects text that Postgres cannot store."""
+
+    @field_validator("*", mode="after")
+    @classmethod
+    def _no_nul(cls, value: Any) -> Any:
+        """NUL is valid JSON text but crashes a Postgres insert or bcrypt."""
+        if isinstance(value, str) and "\x00" in value:
+            raise ValueError("Text contains a character that can't be stored (NUL)")
+        return value
+
+
+class EmailRequest(RequestBody):
     """Base for auth requests: emails are case-insensitive, so store/compare lowercase."""
 
     @field_validator("email", mode="after", check_fields=False)
@@ -315,12 +348,14 @@ class RegisterRequest(EmailRequest):
     """POST /auth/register body."""
 
     email: EmailStr
-    password: str = Field(..., min_length=8, description="Minimum 8 characters")
-    first_name: str = Field(..., min_length=1, max_length=100, description="Given name")
-    last_name: str = Field(..., min_length=1, max_length=100, description="Family name")
-    org_name: str | None = Field(None, min_length=2, max_length=100, description="Create a new org (caller becomes admin)")
+    password: str = Field(..., min_length=8, description="8 to 72 characters")
+    first_name: TrimmedStr = Field(..., min_length=1, max_length=100, description="Given name")
+    last_name: TrimmedStr = Field(..., min_length=1, max_length=100, description="Family name")
+    org_name: TrimmedStr | None = Field(None, min_length=2, max_length=100, description="Create a new org (caller becomes admin)")
     invite_code: str | None = Field(None, description="Join an existing org by invite code")
     org_creation_token: str | None = Field(None, description="Platform token required when ORG_CREATION_SECRET is set")
+
+    _password_length = field_validator("password")(check_new_password)
 
 
 class LoginRequest(EmailRequest):
@@ -343,7 +378,7 @@ class PasswordChangedResponse(TokenResponse):
     other_sessions_signed_out: int = 0
 
 
-class ProfileUpdateRequest(BaseModel):
+class ProfileUpdateRequest(RequestBody):
     """PATCH /auth/me body."""
 
     first_name: str = Field(..., min_length=1, max_length=100)
@@ -387,6 +422,8 @@ class ResetPasswordRequest(EmailRequest):
     otp: str = Field(..., min_length=6, max_length=6, pattern=r"^\d{6}$")
     new_password: str = Field(..., min_length=8)
 
+    _password_length = field_validator("new_password")(check_new_password)
+
 
 class OtpSentResponse(BaseModel):
     """Returned when an OTP email is dispatched successfully."""
@@ -424,7 +461,7 @@ class MemberResponse(UTCResponse):
     model_config = {"from_attributes": True}
 
 
-class MemberUpdateRequest(BaseModel):
+class MemberUpdateRequest(RequestBody):
     """PATCH /orgs/members/{user_id} body — change role and/or access."""
 
     role: str | None = Field(None, pattern="^(admin|member)$")
@@ -444,14 +481,37 @@ _MAX_TEXT_CHARS = 4_000
 _MAX_IMAGE_B64_CHARS = 1_400_000  # ~1 MB decoded (~1.4 MB base64)
 
 
-class TicketCreateRequest(BaseModel):
+# First bytes of the screenshot formats the vision model and browsers can read.
+_IMAGE_SIGNATURES: tuple[bytes, ...] = (b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff", b"GIF87a", b"GIF89a")
+
+
+def _is_supported_image(raw: bytes) -> bool:
+    """True for PNG, JPEG, GIF and WebP data."""
+    return raw.startswith(_IMAGE_SIGNATURES) or (raw[:4] == b"RIFF" and raw[8:12] == b"WEBP")
+
+
+class TicketCreateRequest(RequestBody):
     """POST /tickets body."""
 
-    text: str = Field(..., min_length=1, max_length=_MAX_TEXT_CHARS, description="Free-text ticket description")
+    text: TrimmedStr = Field(..., min_length=1, max_length=_MAX_TEXT_CHARS, description="Free-text ticket description")
     image_b64: str | None = Field(
         None, max_length=_MAX_IMAGE_B64_CHARS, description="Base-64 encoded screenshot (max ~1 MB decoded)"
     )
     user_id: str | None = Field(None, description="Resolved from JWT — ignored if provided")
+
+    @field_validator("image_b64")
+    @classmethod
+    def _image_is_readable(cls, value: str | None) -> str | None:
+        """Reject attachments that aren't a screenshot we can process."""
+        if not value:
+            return None
+        try:
+            raw = base64.b64decode(value, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise ValueError("The screenshot isn't valid base64 data") from exc
+        if not _is_supported_image(raw):
+            raise ValueError("The screenshot must be a PNG, JPEG, GIF or WebP image")
+        return value
 
 
 class TicketResponse(UTCResponse):
@@ -484,20 +544,20 @@ class TicketListResponse(BaseModel):
     offset: int = 0
 
 
-class TicketResolveRequest(BaseModel):
+class TicketResolveRequest(RequestBody):
     """PATCH /admin/tickets/{ticket_id} body."""
 
     status: str = Field("resolved", pattern="^(resolved|escalated|pending)$")
-    admin_note: str | None = Field(None, max_length=2000)
+    admin_note: TrimmedStr | None = Field(None, max_length=2000)
 
 
 # ── Knowledge base schemas ────────────────────────────────────────────────────
 
-class KnowledgeDocCreate(BaseModel):
+class KnowledgeDocCreate(RequestBody):
     """POST /admin/kb body."""
 
-    title: str = Field(..., min_length=1, max_length=255)
-    content: str = Field(..., min_length=10)
+    title: TrimmedStr = Field(..., min_length=1, max_length=255)
+    content: TrimmedStr = Field(..., min_length=10)
 
 
 class KnowledgeDocResponse(UTCResponse):
@@ -522,10 +582,10 @@ class KnowledgeDocListResponse(BaseModel):
 
 # ── Comment schemas ───────────────────────────────────────────────────────────
 
-class CommentCreate(BaseModel):
+class CommentCreate(RequestBody):
     """POST /admin/tickets/{id}/comments body."""
 
-    content: str = Field(..., min_length=1, max_length=2000)
+    content: TrimmedStr = Field(..., min_length=1, max_length=2000)
 
 
 class CommentResponse(UTCResponse):
@@ -569,7 +629,7 @@ class SessionListResponse(BaseModel):
     total: int
 
 
-class InviteCreateRequest(BaseModel):
+class InviteCreateRequest(RequestBody):
     """POST /admin/invites body."""
 
     note: str | None = Field(None, max_length=200, description="Optional label for this invite (e.g. 'For Alice from Marketing')")

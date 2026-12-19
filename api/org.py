@@ -31,6 +31,16 @@ def _require_admin(user: UserModel) -> None:
         )
 
 
+def has_other_active_admin(db: Session, user: UserModel) -> bool:
+    """True when the user's organisation keeps an active admin without them."""
+    return (
+        db.query(UserModel)
+        .filter(UserModel.org_id == user.org_id, UserModel.role == "admin",
+                UserModel.is_active == True, UserModel.id != user.id)  # noqa: E712
+        .count()
+    ) > 0
+
+
 @org_router.get("/me", response_model=OrgResponse, summary="Get the caller's organisation")
 def get_my_org(
     current_user: UserModel = Depends(get_current_user),
@@ -158,18 +168,11 @@ def update_member(
     new_role = req.role if req.role is not None else member.role
     new_active = req.is_active if req.is_active is not None else member.is_active
     loses_admin = member.role == "admin" and member.is_active and (new_role != "admin" or not new_active)
-    if loses_admin:
-        other_admins = (
-            db.query(UserModel)
-            .filter(UserModel.org_id == current_user.org_id, UserModel.role == "admin",
-                    UserModel.is_active == True, UserModel.id != member.id)  # noqa: E712
-            .count()
+    if loses_admin and not has_other_active_admin(db, member):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"error": "Your organisation needs at least one active admin", "code": "LAST_ADMIN"},
         )
-        if other_admins == 0:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail={"error": "Your organisation needs at least one active admin", "code": "LAST_ADMIN"},
-            )
 
     member.role = new_role
     deactivating = member.is_active and not new_active

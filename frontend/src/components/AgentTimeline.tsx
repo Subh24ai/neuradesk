@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { apiError } from '../lib/errors'
 
 interface Props {
   ticketId: string
@@ -152,6 +153,7 @@ export default function AgentTimeline({ ticketId, text, token, imageB64, onReset
   const [elapsedSec, setElapsedSec] = useState<number | null>(null)
   const [liveElapsed, setLiveElapsed] = useState(0)
   const wsRef = useRef<WebSocket | null>(null)
+  const [confirmError, setConfirmError] = useState<string | null>(null)
   const [confirmStatus, setConfirmStatus] = useState<'idle' | 'pending' | 'confirmed' | 'cancelled'>('idle')
 
   const connect = useCallback(() => {
@@ -245,19 +247,22 @@ export default function AgentTimeline({ ticketId, text, token, imageB64, onReset
 
   const handleConfirm = async () => {
     setConfirmStatus('pending')
+    setConfirmError(null)
     try {
       const res = await fetch(`/tickets/${ticketId}/confirm-action`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${token}` },
       })
-      const data = await res.json()
+      const data = await res.json().catch(() => null)
       if (res.ok) {
         setFinalSnapshot((prev) => ({ ...prev, status: data.status, resolution: data.resolution }))
         setConfirmStatus('confirmed')
       } else {
+        setConfirmError(apiError(data, 'Could not confirm this request. Please try again.'))
         setConfirmStatus('idle')
       }
     } catch {
+      setConfirmError('Can’t reach NeuraDesk — check your connection and try again.')
       setConfirmStatus('idle')
     }
   }
@@ -441,6 +446,7 @@ export default function AgentTimeline({ ticketId, text, token, imageB64, onReset
                     {finalSnapshot.escalation_reason ?? 'This change needs your OK. Confirm to go ahead, or cancel and nothing will change.'}
                   </p>
                 </div>
+                {confirmError && <p role="alert" className="text-sm font-medium text-red-600">{confirmError}</p>}
                 <div className="flex gap-3 pt-1">
                   <button
                     onClick={handleConfirm}

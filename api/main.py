@@ -22,7 +22,7 @@ from fastapi import (
     status,
 )
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
@@ -34,9 +34,10 @@ from agents.graph import build_graph, build_initial_state, get_checkpointer
 from agents.graph import graph as langgraph_graph
 from api.a2a import router as a2a_router
 from api.admin import _publish_sse, admin_router
-from api.auth import _decode_token, auth_router, get_current_user
+from api.auth import _decode_token, _revoke_other_sessions, auth_router, get_current_user
 from api.email import send_ticket_notification
 from api.models import (
+    MAX_OFFSET,
     Base,
     CommentListResponse,
     CommentResponse,
@@ -54,7 +55,7 @@ from api.models import (
     engine,
     get_db,
 )
-from api.org import org_router
+from api.org import has_other_active_admin, org_router
 from core.config import get_settings
 from core.dspy_config import configure_dspy
 from core.ratelimit import make_limiter
@@ -307,6 +308,17 @@ _SECURITY_HEADERS: dict[str, str] = {
 
 
 @app.middleware("http")
+async def _reject_nul(request: Request, call_next: Callable[[Request], Awaitable[Any]]) -> Any:
+    """Answer 400 to a NUL character in the URL; Postgres can't take one in any lookup."""
+    if "%00" in request.scope.get("query_string", b"").decode("latin-1") or "\x00" in request.url.path:
+        return JSONResponse(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            content={"detail": {"error": "The address contains an invalid character.", "code": "INVALID_CHARACTER"}},
+        )
+    return await call_next(request)
+
+
+@app.middleware("http")
 async def _security_headers(request: Request, call_next: Callable[[Request], Awaitable[Any]]) -> Any:
     """Add browser security headers to every HTTP response (HSTS on HTTPS only)."""
     response = await call_next(request)
@@ -446,7 +458,7 @@ def _orm_to_response(ticket: TicketModel) -> TicketResponse:
 )
 def list_tickets(
     limit: int = Query(20, ge=1, le=100),
-    offset: int = Query(0, ge=0),
+    offset: int = Query(0, ge=0, le=MAX_OFFSET),
     status_filter: str | None = Query(
         None, alias="status", max_length=120,
         description="Comma-separated statuses to include, e.g. 'pending,processing'",
@@ -613,13 +625,25 @@ async def confirm_action(
     owner email included.
 
     Returns 404 if the ticket does not exist or is not owned by the caller.
-    Returns 409 if the ticket is not awaiting confirmation (or is already being confirmed).
+    Returns 409 if the ticket is not awaiting confirmation (or is already being confirmed),
+    or if it would remove the organisation's only active admin.
     """
     ticket = db.get(TicketModel, ticket_id)
     if ticket is None or ticket.user_id != current_user.id:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail={"error": "Ticket not found", "code": "TICKET_NOT_FOUND"},
+        )
+    if (
+        ticket.status == "awaiting_confirmation"
+        and (ticket.intent or ticket.category) in _SIGN_IN_ENDING_INTENTS
+        and current_user.role == "admin"
+        and not has_other_active_admin(db, current_user)
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"error": "You're the only admin of your organisation. Make someone else an admin "
+                             "first, or cancel this request.", "code": "LAST_ADMIN"},
         )
     if ticket.status != "awaiting_confirmation" or not _claim_ticket(
         ticket_id, from_status="awaiting_confirmation"
@@ -769,6 +793,29 @@ def _queue_extra_requests(db: Session, ticket: TicketModel, extra: list[str]) ->
     return f"Your other {noun} ({quoted}) will be handled separately — see My Tickets."
 
 
+# Confirmed actions after which the employee must not be able to sign in here.
+_SIGN_IN_ENDING_INTENTS: frozenset[str] = frozenset({"account_lock", "account_delete"})
+
+
+def _end_sign_in(db: Session, owner: UserModel, final_state: dict) -> str:
+    """Switch off the NeuraDesk sign-in after a confirmed account lock or deletion.
+
+    The enterprise API only changes the corporate account. Without this the reply
+    says the account is gone while its NeuraDesk login still works. The user row
+    stays (tickets and audit history refer to it), deactivated exactly as when an
+    admin does it, so an admin can reactivate it. Returns the sentence to add to
+    the reply, or '' when nothing was done. The caller commits.
+    """
+    intent = final_state.get("intent")
+    executed = final_state.get("action_taken") == f"{intent}_executed"
+    if intent not in _SIGN_IN_ENDING_INTENTS or not executed or final_state.get("status") != "resolved":
+        return ""
+    owner.is_active = False
+    _revoke_other_sessions(db, owner.id, keep_jti=None)
+    log.info("ticket.sign_in_ended", user_id=owner.id, intent=intent)
+    return "Your NeuraDesk sign-in has been turned off too."
+
+
 def _claim_ticket(ticket_id: str, from_status: str = "pending") -> bool:
     """Atomically move a ticket from ``from_status`` to 'processing'.
 
@@ -885,6 +932,10 @@ async def _process_ticket(
         ticket.assignee_group = final_state.get("assignee_group")
         ticket.priority = final_state.get("priority")
         ticket.trace_url = trace_url
+        if resume_confirmed and not failed_reason and owner is not None:
+            note = _end_sign_in(db, owner, final_state)
+            if note:
+                ticket.resolution = f"{ticket.resolution or ''} {note}".strip()
         if not failed_reason:
             note = _queue_extra_requests(db, ticket, final_state.get("extra_requests") or [])
             if note:

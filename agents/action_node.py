@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import re
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 import httpx
@@ -53,8 +53,8 @@ _STANDARD_REPLY: dict[str, str] = {
 # Plain-language confirmation prompts shown to the user (never raw intent names).
 _CONFIRM_PROMPT: dict[str, str] = {
     "access_revoke": "This will remove access from your account. Please confirm before we proceed.",
-    "account_lock": "This will lock your account — you won't be able to sign in until it's unlocked. Please confirm before we proceed.",
-    "account_delete": "This will permanently delete your account. It can't be undone. Please confirm before we proceed.",
+    "account_lock": "This will lock your account and sign you out — you won't be able to sign in until an admin unlocks it. Please confirm before we proceed.",
+    "account_delete": "This will permanently delete your account and sign you out of NeuraDesk. It can't be undone. Please confirm before we proceed.",
 }
 
 
@@ -238,8 +238,8 @@ def _leave_gate(state: TicketState, entities: dict[str, str]) -> TicketState | N
     """Decide whether a leave request may be recorded automatically.
 
     Returns None to let the request through, or the final state when it must not
-    be recorded: no dates (a question, or a request we can't act on) or a length
-    above ``max_auto_leave_days`` working days.
+    be recorded: no dates (a question, or a request we can't act on), dates that
+    are in the past or run backwards, or a length above ``max_auto_leave_days`` working days.
     """
     start, end = entities.get("start_date"), entities.get("end_date")
     if not start:
@@ -264,6 +264,16 @@ def _leave_gate(state: TicketState, entities: dict[str, str]) -> TicketState | N
             ),
             "status": "escalated",
         }
+    problem = _leave_date_problem(start, end or start)
+    if problem:
+        return {
+            **state,
+            "escalated": True,
+            "escalation_reason": (
+                f"{problem} A support agent will follow up, or send a new request with the right dates."
+            ),
+            "status": "escalated",
+        }
     days = _working_days(start, end or start)
     if days > _cfg.max_auto_leave_days:
         return {
@@ -275,6 +285,24 @@ def _leave_gate(state: TicketState, entities: dict[str, str]) -> TicketState | N
             ),
             "status": "escalated",
         }
+    return None
+
+
+def _today() -> date:
+    """Today in UTC, the clock intake uses to resolve dates (tests pin it)."""
+    return datetime.now(UTC).date()
+
+
+def _leave_date_problem(start_iso: str, end_iso: str) -> str | None:
+    """Say why these leave dates can't be recorded automatically (None if they can)."""
+    try:
+        start, end = date.fromisoformat(start_iso), date.fromisoformat(end_iso)
+    except ValueError:
+        return "We couldn't read the leave dates."
+    if end < start:
+        return f"The leave ends ({_fmt_day(end_iso)}) before it starts ({_fmt_day(start_iso)})."
+    if start < _today():
+        return f"The leave starts on {_fmt_day(start_iso)}, which is in the past."
     return None
 
 
@@ -298,12 +326,12 @@ def _join_names(names: list[str]) -> str:
 
 
 def _fmt_day(iso: str) -> str:
-    """'2026-12-03' → '3 Dec' (falls back to the raw value)."""
+    """'2026-12-03' → '3 Dec 2026' (falls back to the raw value)."""
     try:
         d = date.fromisoformat(iso)
     except ValueError:
         return iso
-    return f"{d.day} {d.strftime('%b')}"
+    return f"{d.day} {d.strftime('%b %Y')}"
 
 
 def _leave_reply(entities: dict[str, str]) -> str:
@@ -560,9 +588,11 @@ async def action_node(state: TicketState) -> TicketState:
                 "Sign out and back in if it doesn't appear.")
     else:
         done = _STANDARD_REPLY.get(intent, "Your request has been completed.")
+    # Confirmed destructive actions get no guidance: policy text about them says how
+    # to ask and confirm, which reads as "confirm again" once the action is done.
     guidance: str = (
         _render(state["resolution_template"], fmt)  # type: ignore[arg-type]
-        if state.get("kb_grounded") and state.get("resolution_template")
+        if intent not in _DESTRUCTIVE_INTENTS and state.get("kb_grounded") and state.get("resolution_template")
         else ""
     )
     resolution: str = f"{done} {guidance}".strip()

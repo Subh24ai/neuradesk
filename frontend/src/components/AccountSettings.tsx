@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
+import { apiError, isPasswordTooLong } from '../lib/errors'
 
 type ToastVariant = 'success' | 'error' | 'info'
 
@@ -226,7 +227,7 @@ function PasswordSection({ token, onToast, onPasswordChanged }: Pick<Props, 'tok
   const [error, setError] = useState<string | null>(null)
 
   const rules = [
-    { ok: next.length >= 8, label: 'At least 8 characters' },
+    { ok: next.length >= 8 && !isPasswordTooLong(next), label: 'Between 8 and 72 characters' },
     { ok: next.length > 0 && next !== current, label: 'Different from your current password' },
     { ok: confirm.length > 0 && confirm === next, label: 'Both new passwords match' },
   ]
@@ -248,7 +249,7 @@ function PasswordSection({ token, onToast, onPasswordChanged }: Pick<Props, 'tok
         body: JSON.stringify({ current_password: current, new_password: next }),
       })
       const d = await r.json()
-      if (!r.ok) { setError(d?.detail?.error ?? 'Could not change your password.'); return }
+      if (!r.ok) { setError(apiError(d, 'Could not change your password.')); return }
       setCurrent(''); setNext(''); setConfirm('')
       const n: number = d.other_sessions_signed_out ?? 0
       onToast(n > 0 ? `Password updated — signed out of ${n} other session${n > 1 ? 's' : ''}.` : 'Password updated.', 'success')

@@ -244,19 +244,28 @@ _MONTH_RE = (
 _DAY_RE = r"(?:3[01]|[12]\d|0?[1-9])(?:st|nd|rd|th)?"
 _RANGE_SEP = r"\s*(?:-|–|—|to|until|till|through|thru)\s*"
 
-# One date: "22 December", "the 3rd of Jan", "December 22", "2026-12-22".
+# An optional year straight after a date: " 2026", ", 2026".
+_YEAR_RE = r"(?:,?\s+(?P<{name}>20\d{{2}})\b)?"
+# An optional weekday straight before a date: "Tuesday 22 December", "Tue, 22 Dec".
+_WEEKDAY_PREFIX = (
+    r"(?:(?:mon|tues?|wed(?:nes)?|thu(?:rs?)?|fri|sat(?:ur)?|sun)(?:day)?\b,?\s+)?"
+)
+
+# One date: "22 December", "the 3rd of Jan", "December 22, 2026", "2026-12-22".
 _ONE_DATE = (
-    rf"(?:the\s+)?(?P<d1>{_DAY_RE})\s+(?:of\s+)?(?P<m1>{_MONTH_RE})\b"
-    rf"|(?P<m2>{_MONTH_RE})\s+(?P<d2>{_DAY_RE})\b"
+    rf"(?:the\s+)?(?P<d1>{_DAY_RE})\s+(?:of\s+)?(?P<m1>{_MONTH_RE})\b{_YEAR_RE.format(name='y1')}"
+    rf"|(?P<m2>{_MONTH_RE})\s+(?P<d2>{_DAY_RE})\b{_YEAR_RE.format(name='y2')}"
     r"|(?P<iso>\d{4}-\d{2}-\d{2})"
 )
 _DATE_PATTERNS: list[re.Pattern[str]] = [
     # "10-14 June" — shared month after the range
-    re.compile(rf"\b(?P<a>{_DAY_RE}){_RANGE_SEP}(?P<b>{_DAY_RE})\s+(?:of\s+)?(?P<m>{_MONTH_RE})\b", re.I),
+    re.compile(rf"\b(?P<a>{_DAY_RE}){_RANGE_SEP}(?P<b>{_DAY_RE})\s+(?:of\s+)?(?P<m>{_MONTH_RE})\b"
+               + _YEAR_RE.format(name="y"), re.I),
     # "June 10-14" — shared month before the range (not "June 10 to July 2")
-    re.compile(rf"\b(?P<m>{_MONTH_RE})\s+(?P<a>{_DAY_RE}){_RANGE_SEP}(?P<b>{_DAY_RE})\b(?!\s*(?:of\s+)?{_MONTH_RE})", re.I),
+    re.compile(rf"\b(?P<m>{_MONTH_RE})\s+(?P<a>{_DAY_RE}){_RANGE_SEP}(?P<b>{_DAY_RE})\b(?!\s*(?:of\s+)?{_MONTH_RE})"
+               + _YEAR_RE.format(name="y"), re.I),
 ]
-_ONE_DATE_RE: re.Pattern[str] = re.compile(rf"\b(?:{_ONE_DATE})", re.I)
+_ONE_DATE_RE: re.Pattern[str] = re.compile(rf"\b{_WEEKDAY_PREFIX}(?:{_ONE_DATE})", re.I)
 _WEEKDAYS: dict[str, int] = {
     "monday": 0, "tuesday": 1, "wednesday": 2, "thursday": 3, "friday": 4, "saturday": 5, "sunday": 6,
 }
@@ -286,15 +295,32 @@ def _resolve(month: int, day: int, today: date) -> date | None:
     return None
 
 
+def _safe_date(year: int, month: int, day: int) -> date | None:
+    """date(year, month, day), or None when no such day exists (30 February)."""
+    try:
+        return date(year, month, day)
+    except ValueError:
+        return None
+
+
+def _year_of(m: re.Match[str]) -> int | None:
+    """The year written in a _ONE_DATE_RE match, or None when it was left out."""
+    if m.group("iso"):
+        return int(m.group("iso")[:4])
+    year = m.group("y1") or m.group("y2")
+    return int(year) if year else None
+
+
 def _match_to_date(m: re.Match[str], today: date) -> date | None:
-    """Convert a _ONE_DATE_RE match to a date."""
+    """Convert a _ONE_DATE_RE match to a date (a written year is used as is)."""
     if m.group("iso"):
         try:
             return date.fromisoformat(m.group("iso"))
         except ValueError:
             return None
     day, month = (m.group("d1"), m.group("m1")) if m.group("d1") else (m.group("d2"), m.group("m2"))
-    return _resolve(_MONTHS[month[:3].lower()], _day(day), today)
+    month_no, day_no, year = _MONTHS[month[:3].lower()], _day(day), _year_of(m)
+    return _safe_date(year, month_no, day_no) if year else _resolve(month_no, day_no, today)
 
 
 def _relative_to_date(m: re.Match[str], today: date) -> date:
@@ -349,20 +375,21 @@ def _find_date_span(text: str, today: date) -> tuple[str, date, date] | None:
 
     Returns (matched text, start, end). Dates without a year are taken as the
     next occurrence on or after ``today``; a range whose end falls before its
-    start rolls the end into the following year ("30 Dec to 2 Jan").
+    start rolls the end into the following year ("30 Dec to 2 Jan"). A written
+    year is always respected, so a date can be in the past, and an end written
+    before the start is returned as is: the caller must not record either.
     """
     for pattern in _DATE_PATTERNS:
         m = pattern.search(text)
         if m:
             month = _MONTHS[m.group("m")[:3].lower()]
-            start = _resolve(month, _day(m.group("a")), today)
-            if start is None:
+            day_a, day_b = _day(m.group("a")), _day(m.group("b"))
+            start = (_safe_date(int(m.group("y")), month, day_a) if m.group("y")
+                     else _resolve(month, day_a, today))
+            end = _safe_date(start.year, month, day_b) if start else None
+            if start is None or end is None:
                 continue
-            try:
-                end = start.replace(day=_day(m.group("b")))
-            except ValueError:
-                continue
-            return m.group(), start, end if end >= start else start
+            return m.group(), start, end
 
     found = _first_date(text, today)
     if not found:
@@ -373,8 +400,16 @@ def _find_date_span(text: str, today: date) -> tuple[str, date, date] | None:
     sep = _SEP_RE.match(text, first.end())
     if sep:
         second = _date_at(text, sep.end(), start)  # resolve relative to the start
-        if second is not None and second[1] >= start:
+        if second is not None:
             end = second[1]
+            # "1 to 3 December 2026" spelled "1 December to 3 December 2026": the
+            # year belongs to both dates, not only to the second.
+            end_year = _year_of(second[0]) if second[0].re is _ONE_DATE_RE else None
+            if end_year and first.re is _ONE_DATE_RE and _year_of(first) is None:
+                same_year = _safe_date(end_year, start.month, start.day)
+                if same_year and same_year > end:  # "30 December to 2 January 2027"
+                    same_year = _safe_date(end_year - 1, start.month, start.day)
+                start = same_year or start
             raw = text[first.start():second[0].end()]
     return raw, start, end
 

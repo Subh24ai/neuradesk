@@ -38,9 +38,12 @@ The action node checks this before dispatching — it never auto-executes.
 
 | Guard | Trigger | Behaviour |
 |---|---|---|
-| **Destructive action gate** | `action_taken` ∈ `{password_reset, provision_access}` | Requires `action_confirmed=True` in state; escalates with reason `"Destructive action requires explicit confirmation"` if absent |
-| **Confidence threshold** | `confidence < 0.6` after intake | Routing function in `graph.py` sends ticket to escalation without reaching action |
-| **Unknown category** | `category == "unknown"` | Short-circuits to escalation — no knowledge retrieval attempted |
+| **Destructive action gate** | `intent` ∈ `{access_revoke, account_lock, account_delete}` | Requires `action_confirmed=True` in state; otherwise stops at `status="awaiting_confirmation"` until the employee confirms or cancels |
+| **Account removal** | Confirmed `account_lock` / `account_delete` | Deactivates the NeuraDesk sign-in and revokes its sessions; refused for an organisation's only admin |
+| **Leave dates** | No dates, past or reversed dates, or more than `MAX_AUTO_LEAVE_DAYS` | Escalates instead of recording leave (a question without dates is answered from policy) |
+| **Cross-user and privileged requests** | Names another person, or asks for admin/production access | Escalates; the action target is always the signed-in submitter |
+| **Confidence threshold** | `confidence < 0.6` after intake | `action_node` escalates before any enterprise API call |
+| **Unknown category** | `category == "unknown"` | Answered from the organisation's knowledge base when it covers the question; otherwise escalated. No API call either way |
 | **API error escalation** | Any `httpx` exception in action node | Sets `status="escalated"`, `error=str(exc)`, routes to escalation node |
 | **LangSmith silent-execution ban** | Project-wide (CLAUDE.md) | Every node decorated with `@traceable` — untraceable execution is a failing test |
 
@@ -80,9 +83,9 @@ The triage classifier (`dspy_modules/triage.py`) is compiled once with `Bootstra
 
 ### 4. Explicit confirmation gate for destructive operations
 
-The action node checks `state["action_confirmed"]` before calling any API marked destructive (`password_reset`, `provision_access`). If the flag is absent the node sets `status="escalated"` without making the API call.
+The action node checks `state["action_confirmed"]` before calling any API for a destructive intent (`access_revoke`, `account_lock`, `account_delete`). If the flag is absent the node sets `status="awaiting_confirmation"` without making the API call, and the employee confirms or cancels in the UI.
 
-**Why:** Autonomous agents that silently reset passwords or revoke access at scale are a security and compliance liability. The gate means an orchestrator (or the future UI) must explicitly set `action_confirmed=True` — it cannot happen by omission. The test `test_destructive_action_blocked_without_confirmation` enforces this invariant.
+**Why:** Autonomous agents that silently revoke access or delete accounts at scale are a security and compliance liability. The gate means `action_confirmed=True` is only set by `POST /tickets/{id}/confirm-action` — it cannot happen by omission. The test `test_destructive_action_blocked_without_confirmation` enforces this invariant.
 
 ---
 
@@ -98,6 +101,6 @@ The knowledge agent is exposed as a standalone A2A-compatible endpoint (`/tasks/
 
 The API exposes `GET /ws/{ticket_id}` which streams per-node events as each LangGraph node completes. The frontend renders a live timeline without polling.
 
-**Why:** A synchronous `POST /tickets` endpoint (which also exists) blocks the HTTP response for the full graph duration — typically 1–4s. WebSocket streaming makes every node transition visible in real time, giving users confidence the system is working rather than showing a blank spinner.
+**Why:** `POST /tickets` only saves the ticket and returns immediately; the result arrives seconds later. WebSocket streaming makes every node transition visible in real time, giving users confidence the system is working rather than showing a blank spinner.
 
-**Implementation detail:** `graph.stream(..., stream_mode="updates")` runs in a background thread (blocking I/O), pushing events onto an `asyncio.Queue`. The async WebSocket handler drains the queue, keeping the event loop free.
+**Implementation detail:** `_process_ticket` in `api/main.py` runs `graph.astream(..., stream_mode="updates")`. The WebSocket handler claims the pending ticket and streams each node as it finishes. If no client connects, a background worker claims the ticket instead, so it is always processed, and an atomic claim ensures only one of them runs it.

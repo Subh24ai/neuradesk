@@ -1,6 +1,7 @@
 """Admin-only endpoints — org-wide ticket views, resolution, comments, knowledge base, and invites."""
 
 import asyncio
+import codecs
 import io
 import json
 import secrets
@@ -22,6 +23,7 @@ from api.auth import (
     get_current_user,
 )
 from api.models import (
+    MAX_OFFSET,
     CommentCreate,
     CommentListResponse,
     CommentResponse,
@@ -118,7 +120,7 @@ def _orm_to_response(ticket: TicketModel, db: Session | None = None) -> TicketRe
 )
 def list_org_tickets(
     limit: int = Query(20, ge=1, le=100),
-    offset: int = Query(0, ge=0),
+    offset: int = Query(0, ge=0, le=MAX_OFFSET),
     status_filter: str | None = Query(
         None, alias="status", max_length=120,
         description="Comma-separated statuses to include",
@@ -355,6 +357,45 @@ _MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB
 _ALLOWED_EXTENSIONS = {".pdf", ".txt", ".md", ".docx"}
 
 
+def _unreadable_text_file() -> HTTPException:
+    """422 for a .txt/.md upload that isn't text."""
+    return HTTPException(
+        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+        detail={"error": "This doesn't look like a text file. Save it as plain text (UTF-8) and retry.",
+                "code": "TEXT_UNREADABLE"},
+    )
+
+
+def _decode_text(raw: bytes) -> str:
+    """Decode a text file in the encodings people actually save (UTF-8, UTF-16, Windows)."""
+    encodings: tuple[str, ...]
+    if raw.startswith((codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE)):
+        encodings = ("utf-32",)  # checked first: its LE mark starts with UTF-16's
+    elif raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        encodings = ("utf-16",)  # Windows Notepad "Unicode"
+    elif b"\x00" in raw:
+        # UTF-16 without a mark: Western text has its zero bytes on one side only.
+        encodings = ("utf-16-le",) if raw[1::2].count(0) > raw[::2].count(0) else ("utf-16-be",)
+    else:
+        encodings = ("utf-8-sig", "cp1252", "latin-1")
+    for encoding in encodings:
+        try:
+            text = raw.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+        # Binary data read as UTF-16 decodes to noise, so require real text.
+        if "\x00" in text or (encoding.startswith("utf-16-") and not _mostly_latin(text)):
+            break
+        return text
+    raise _unreadable_text_file()
+
+
+def _mostly_latin(text: str) -> bool:
+    """True when most characters are ordinary printable Latin text or whitespace."""
+    ok = sum(1 for c in text if c < "\u0250" and (c.isprintable() or c.isspace()))
+    return ok >= 0.8 * len(text)
+
+
 def _extract_text(filename: str, raw: bytes) -> str:
     """Extract plain text from an uploaded file based on its extension."""
     ext = "." + filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
@@ -363,7 +404,7 @@ def _extract_text(filename: str, raw: bytes) -> str:
             import pypdf  # noqa: PLC0415
             reader = pypdf.PdfReader(io.BytesIO(raw))
             pages = [page.extract_text() or "" for page in reader.pages]
-            text = "\n\n".join(p.strip() for p in pages if p.strip())
+            text = "\n\n".join(p.strip() for p in pages if p.strip()).replace("\x00", "").strip()
             if not text:
                 raise HTTPException(
                     status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -396,10 +437,13 @@ def _extract_text(filename: str, raw: bytes) -> str:
                 detail={"error": "This Word file couldn't be read. Save it again as .docx and retry.", "code": "DOCX_PARSE_ERROR"},
             ) from exc
     # .txt and .md
-    try:
-        return raw.decode("utf-8").strip()
-    except UnicodeDecodeError:
-        return raw.decode("latin-1").strip()
+    text = _decode_text(raw).strip()
+    if not text:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={"error": "This file has no text in it.", "code": "TEXT_EMPTY"},
+        )
+    return text
 
 
 @admin_router.post(
@@ -419,7 +463,8 @@ async def upload_kb_doc(
     if not current_user.org_id:
         raise HTTPException(status_code=404, detail={"code": "NO_ORG"})
 
-    filename = file.filename or "upload"
+    filename = (file.filename or "upload").replace("\x00", "")
+    title = title.replace("\x00", "") if title else title
     ext = "." + filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
     if ext not in _ALLOWED_EXTENSIONS:
         raise HTTPException(

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { apiError } from '../lib/errors'
 import { CATEGORY_LABEL, statusMeta } from '../lib/tickets'
 
 interface OrgInfo {
@@ -177,7 +178,7 @@ function ResolvePanel({ ticket, token, onDone, onToast }: {
         method: 'PATCH', headers: json,
         body: JSON.stringify({ status: newStatus, admin_note: reply.trim() || undefined }),
       })
-      if (!r.ok) throw new Error((await r.json()).detail?.error ?? `HTTP ${r.status}`)
+      if (!r.ok) throw new Error(apiError(await r.json(), `HTTP ${r.status}`))
       onDone(await r.json())
       onToast?.(newStatus === 'resolved' ? 'Resolved — the employee can see your reply.' : 'Moved to the review queue.', 'success')
     } catch (e) {
@@ -535,7 +536,7 @@ function KnowledgeBasePanel({ token, onToast, onCountChange }: {
         headers: { ...authHeaders, 'Content-Type': 'application/json' },
         body: JSON.stringify({ title: title.trim(), content: content.trim() }),
       })
-      if (!r.ok) throw new Error((await r.json()).detail?.error ?? `HTTP ${r.status}`)
+      if (!r.ok) throw new Error(apiError(await r.json(), `HTTP ${r.status}`))
       const doc: KbDoc = await r.json()
       setDocs(prev => [doc, ...prev])
       setTitle(''); setContent('')

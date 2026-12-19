@@ -7,6 +7,7 @@ pick up test values when the modules are first imported by a fixture.
 
 import os
 import tempfile
+from datetime import date
 
 # The app's module-level SessionLocal (used by the WebSocket handler, background
 # worker and admin SSE publisher) binds to DATABASE_URL at import time. Point it
@@ -65,6 +66,12 @@ from api.models import engine as _app_engine  # noqa: E402
 
 # Tables for the module-level engine (used outside request-scoped DI).
 Base.metadata.create_all(bind=_app_engine)
+
+@pytest.fixture(autouse=True)
+def _pin_leave_clock(monkeypatch):
+    """Leave tests use December 2026 dates; keep them in the future whenever the suite runs."""
+    monkeypatch.setattr("agents.action_node._today", lambda: date(2026, 12, 2))
+
 
 # ── Database fixtures ─────────────────────────────────────────────────────────
 

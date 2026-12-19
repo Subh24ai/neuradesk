@@ -6,6 +6,7 @@ import LoginForm from './components/LoginForm'
 import { HowItWorks, NeedsActionBanner, RecentTickets } from './components/HomePanels'
 import TicketForm from './components/TicketForm'
 import TicketHistory, { type HistoryFilter } from './components/TicketHistory'
+import { apiError } from './lib/errors'
 import { SESSION_ENDED_EVENT, type SessionEndReason } from './lib/session'
 
 interface Auth {
@@ -288,7 +289,7 @@ export default function App() {
       if (res.status === 401) { handleLogout(); return }
       if (!res.ok) {
         const body = await res.json().catch(() => ({}))
-        throw new Error(body?.detail?.error ?? `HTTP ${res.status}`)
+        throw new Error(apiError(body, `HTTP ${res.status}`))
       }
       const data = (await res.json()) as TicketCreateResponse
       setSubmission({ ticketId: data.ticket_id, text, imageB64 })

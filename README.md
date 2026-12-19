@@ -4,7 +4,7 @@
 
 [![Python 3.11](https://img.shields.io/badge/python-3.11-blue)](https://python.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
-[![Tests](https://img.shields.io/badge/tests-250%20passing-brightgreen)](tests/)
+[![Tests](https://img.shields.io/badge/tests-442%20passing-brightgreen)](tests/)
 
 ## Live Demo
 - **App**: https://neuradesk-112430812621.us-central1.run.app
@@ -71,7 +71,7 @@ graph TD
 - ✅ Multi-agent orchestration with LangGraph — 4 nodes, typed `TicketState`, conditional routing
 - ✅ Hybrid RAG — FAISS semantic + BM25 lexical + cross-encoder reranking
 - ✅ DSPy-optimized ticket classifier with offline prompt compilation
-- ✅ Multimodal input — plain text and base-64 encoded screenshots
+- ✅ Multimodal input — plain text and base-64 encoded screenshots (PNG, JPEG, GIF or WebP, up to 1 MB)
 - ✅ A2A protocol endpoint on the Knowledge Agent (agent-to-agent interop)
 - ✅ Production safety — destructive actions gated behind explicit confirmation; **every** enterprise action targets only the authenticated submitter (identity comes from the JWT, never from free-text in the ticket), and cross-user requests escalate to a human
 - ✅ Pre-action safety gate — low-confidence, injected, or off-topic tickets escalate **before** any enterprise API call, never after
@@ -205,7 +205,7 @@ curl http://localhost:8001/docs          # mock enterprise API is running
 
 **Tests and code quality**
 ```bash
-pytest tests/ -v                      # 250 backend tests (offline; no API key needed)
+pytest tests/ -v                      # 443 backend tests (offline; no API key needed)
 ruff check .                          # Python lint (same as CI)
 (cd frontend && npx tsc --noEmit)     # TypeScript type check
 (cd frontend && npm run build)        # production frontend build
@@ -254,19 +254,23 @@ neuradesk/
 |---|---|---|---|
 | `POST` | `/auth/register` | — | Create account, sends OTP email; returns dev_otp hint when SMTP unset |
 | `POST` | `/auth/verify-otp` | — | Verify OTP code — returns 8-hour JWT access_token |
+| `POST` | `/auth/resend-otp` | — | New sign-up code; does nothing for verified accounts |
+| `POST` | `/auth/forgot-password` | — | Send (or resend) a password-reset code |
+| `POST` | `/auth/reset-password` | — | Set a new password with the reset code; signs out every other session |
 | `POST` | `/auth/login` | — | Login, returns 8-hour JWT |
-| `POST` | `/tickets` | JWT | Create pending ticket — agent graph runs over WebSocket /ws/{ticket_id} |
-| `GET` | `/tickets/` | JWT | Last 20 tickets for the authenticated user |
+| `POST` | `/tickets` | JWT | Create pending ticket — a background worker processes it; open /ws/{ticket_id} for the live timeline |
+| `GET` | `/tickets/` | JWT | The caller's tickets, newest first — `limit`, `offset`, `status` and `q` (search) |
 | `GET` | `/tickets/{id}` | JWT | Full ticket state by ID |
-| `WS` | `/ws/{ticket_id}` | — | Stream per-node status events in real time |
-| `POST` | `/tickets/{id}/confirm-action` | JWT | Execute a confirmed destructive action — resumes from the original triage (never re-classifies) |
-| `POST` | `/tickets/{id}/cancel` | JWT | Cancel a destructive action (routes to escalation) |
+| `WS` | `/ws/{ticket_id}` | JWT (first message) | Stream per-node status events in real time |
+| `POST` | `/tickets/{id}/confirm-action` | JWT | Execute a confirmed destructive action — resumes from the original triage (never re-classifies). Account lock/delete also turns off the NeuraDesk sign-in; `409 LAST_ADMIN` for an organisation's only admin |
+| `POST` | `/tickets/{id}/cancel` | JWT | Cancel a destructive action — closes the ticket as `cancelled`, nothing is changed |
 | `GET` | `/auth/sessions` | JWT | List active sessions for the current user |
 | `DELETE` | `/auth/sessions/{jti}` | JWT | Revoke a session by JTI (remote sign-out) |
-| `GET` | `/admin/stream` | JWT (query) | SSE stream of ticket events (admin) — durable, DB-backed, correct across multiple workers |
+| `POST` | `/admin/stream-token` | JWT | 60-second token that can only open the admin stream |
+| `GET` | `/admin/stream` | Stream token (query) | SSE stream of ticket events (admin) — durable, DB-backed, correct across multiple workers |
 | `GET` | `/health/deep` | — | Readiness probe — verifies DB, RAG index, and LLM provider config |
 | `GET` | `/.well-known/agent.json` | — | A2A Agent Card |
-| `POST` | `/tasks/send` | — | A2A synchronous knowledge-retrieval task |
+| `POST` | `/tasks/send` | `A2A_API_KEY` | A2A synchronous knowledge-retrieval task |
 
 ### Enterprise Mock API — port 8001
 
@@ -393,6 +397,20 @@ Figures above were measured with Groq `llama-3.3-70b-versatile` / `llama-3.1-8b-
 | ✅ Test suite wrote to the developer's real database and called the live LLM | Tests use a throwaway SQLite DB and no LLM keys — hermetic and quota-free |
 | ✅ Misc | Constant-time secret compares, `/health/deep` LLM check wired to the UI status badge, retrieval query cleanups |
 
+### Fixed in v1.5 (QA round, December 2026)
+
+| Issue | Fix |
+|---|---|
+| ✅ "22 December 2026 to 24 December 2026" recorded as 1 day | Ranges with a year or weekday keep both dates; past or reversed dates go to a person |
+| ✅ "Resend code" did nothing on the password-reset screen | It now requests a new reset code |
+| ✅ One invite could admit several simultaneous sign-ups | Invite is consumed by a single conditional `UPDATE` |
+| ✅ UTF-16 text files and NUL characters caused a server error on Postgres | Uploads are decoded by encoding; unreadable input gets a 4xx with an explanation |
+| ✅ A confirmed account deletion or lock left the NeuraDesk sign-in working | Sign-in is deactivated and all sessions revoked (an admin can reactivate it); an only admin is refused |
+| ✅ Simultaneous sign-ups with the same organisation name or email could return 500 | Slug clash is retried; duplicate email returns `409 EMAIL_TAKEN` |
+| ✅ Passwords were silently cut at 72 bytes | Longer new passwords are refused |
+| ✅ Blank tickets, blank documents and non-image attachments were accepted | Refused with a clear message |
+| ✅ 9 vulnerable development packages (`npm audit`) | Updated; 0 remaining |
+
 ### Remaining
 
 - Mock enterprise APIs — `services/enterprise_api.py` stubs only; no real ITSM/HR integration
@@ -401,7 +419,8 @@ Figures above were measured with Groq `llama-3.3-70b-versatile` / `llama-3.1-8b-
 - RAG answer relevancy 0.44 — corpus too small; improves with more KB documents
 - `SUPPORT_EMAIL` / SMTP must be configured manually per org
 - Cross-user / delegated actions escalate to a human — no admin "act on behalf of" role yet
-- Admin SSE passes the JWT as a query param (EventSource protocol limitation)
+- Leave dates written as numbers (`22/12/2026`) aren't read, because day and month can be swapped; the ticket goes to a person
+- Groq's free tier (8,000 tokens/minute) slows back-to-back tickets, and a rate-limited triage goes to a person
 
 ## Roadmap
 
@@ -413,6 +432,7 @@ Figures above were measured with Groq `llama-3.3-70b-versatile` / `llama-3.1-8b-
 - ✅ **v1.2 security** — prompt injection guard, RAG threshold fix, real session management, Docker env fix, GCP Cloud Run deploy — 202 tests green
 - ✅ **v1.3 hardening** — authorization fix (JWT-only action identity), pre-action safety gate, confirm-action resume, cross-worker admin SSE, OTP lockout, `.dockerignore`, lazy A2A key — 209 tests green
 - ✅ **v1.4 real-world readiness** — org-uploaded policies chunked and authoritative, policy questions answered from the org KB, decoupled ticket worker, safe `migrate_db`, Groq model update (`openai/gpt-oss-20b`), confirm-action and IAM-secret fixes, hermetic tests — 234 tests green, 12/12 live end-to-end checks
+- ✅ **v1.5 QA fixes** — leave dates, reset codes, single-use invites, text uploads, account removal, input checks — 442 tests green, 10/10 live browser checks
 
 ---
 

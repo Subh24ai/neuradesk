@@ -47,7 +47,7 @@ The pipeline is **Intake** (classifies, checks for injection) → **Knowledge** 
 
 | Type this | Expected result |
 |---|---|
-| Please delete my account | Waiting for your confirmation, with a **Confirm and proceed** button. Use a test account. |
+| Please delete my account | Waiting for your confirmation, with a **Confirm and proceed** button. Use a test **employee** account: confirming turns off its sign-in, and an organisation's only admin is refused. |
 
 **Handed to a person** (Escalation agent; appears in Admin → Tickets)
 

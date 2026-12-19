@@ -38,6 +38,8 @@ const TEMPLATE_GROUPS: { group: string; items: Template[] }[] = [
 
 const PLACEHOLDER = /\[[^\]]+\]/
 const isMac = typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform)
+// The formats the server accepts (see TicketCreateRequest).
+const IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp']
 const MAX_IMAGE_BYTES = 1_048_576
 const MAX_CHARS = 4000
 
@@ -81,7 +83,7 @@ export default function TicketForm({ onSubmit, isSubmitting = false, initialText
 
   function processFile(file: File) {
     setImageError(null)
-    if (!file.type.startsWith('image/')) { setImageError('Only image files are supported.'); return }
+    if (!IMAGE_TYPES.includes(file.type)) { setImageError('Only PNG, JPEG, GIF or WebP images are supported.'); return }
     if (file.size > MAX_IMAGE_BYTES) {
       setImageError(`Image too large (${(file.size / 1_048_576).toFixed(1)} MB). Max 1 MB.`)
       return
@@ -192,9 +194,9 @@ export default function TicketForm({ onSubmit, isSubmitting = false, initialText
           </div>
         )}
 
-        {(imageError || blankError) && (
-          <p role="alert" className="px-5 pb-3 text-xs font-medium text-red-600">{blankError ?? imageError}</p>
-        )}
+        {[blankError, imageError].map((message) => message && (
+          <p key={message} role="alert" className="px-5 pb-3 text-xs font-medium text-red-600">{message}</p>
+        ))}
 
         <div className="flex flex-wrap items-center gap-3 border-t border-slate-100 bg-slate-50/70 px-4 py-3">
           <button
@@ -207,7 +209,7 @@ export default function TicketForm({ onSubmit, isSubmitting = false, initialText
             </svg>
             {imagePreviewUrl ? 'Change screenshot' : 'Attach screenshot'}
           </button>
-          <input ref={fileRef} type="file" accept="image/*" onChange={(e) => { const f = e.target.files?.[0]; if (f) processFile(f) }} className="hidden" aria-hidden="true" />
+          <input ref={fileRef} type="file" accept={IMAGE_TYPES.join(',')} onChange={(e) => { const f = e.target.files?.[0]; if (f) processFile(f) }} className="hidden" aria-hidden="true" />
 
           <p id="ticket-help" className="hidden flex-1 text-xs text-slate-400 md:block">
             Include names, error messages and dates — the more detail, the more we can resolve automatically.

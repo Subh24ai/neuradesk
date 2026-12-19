@@ -14,8 +14,9 @@ from dotenv import load_dotenv
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from jwt.exceptions import ExpiredSignatureError, InvalidTokenError
-from pydantic import BaseModel, Field
+from pydantic import Field, field_validator
 from sqlalchemy import func
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from api.email import (
@@ -33,6 +34,7 @@ from api.models import (
     PasswordChangedResponse,
     ProfileUpdateRequest,
     RegisterRequest,
+    RequestBody,
     ResetPasswordRequest,
     SessionListResponse,
     SessionResponse,
@@ -40,6 +42,7 @@ from api.models import (
     TokenResponse,
     UserModel,
     UserSessionModel,
+    check_new_password,
     get_db,
 )
 from core.config import get_settings
@@ -293,6 +296,33 @@ def _unique_slug(name: str, db: Session) -> str:
     return slug
 
 
+def _create_org(name: str, db: Session) -> OrganizationModel:
+    """Insert a new organisation with a unique slug and return it (flushed, not committed).
+
+    Two sign-ups can pick the same free slug at the same moment; the database lets
+    only one keep it, so the other retries with a random suffix.
+    """
+    slug = _unique_slug(name, db)
+    for _ in range(3):
+        org = OrganizationModel(name=name, slug=slug, invite_code=secrets.token_urlsafe(12))
+        try:
+            with db.begin_nested():  # a clash undoes only this insert
+                db.add(org)
+            return org
+        except IntegrityError:
+            slug = f"{_slugify(name)}-{secrets.token_hex(4)}"
+    raise RuntimeError("Could not find a free organisation slug")
+
+
+def _email_taken() -> HTTPException:
+    """409 for an email that already has an account, saying how to get back in."""
+    return HTTPException(
+        status_code=status.HTTP_409_CONFLICT,
+        detail={"error": "This email is already registered. Sign in instead — if you never entered "
+                         "your verification code, we'll send you a new one.", "code": "EMAIL_TAKEN"},
+    )
+
+
 # ── OTP utilities ─────────────────────────────────────────────────────────────
 
 def generate_otp(length: int = 6) -> str:
@@ -411,10 +441,7 @@ def register(request: Request, req: RegisterRequest, db: Session = Depends(get_d
     try:
         # Check email uniqueness first — before any org creation work.
         if db.query(UserModel).filter(func.lower(UserModel.email) == req.email).first():
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail={"error": "Email already registered", "code": "EMAIL_TAKEN"},
-            )
+            raise _email_taken()
 
         # Resolve org ─────────────────────────────────────────────────────────
         if req.invite_code:
@@ -428,11 +455,12 @@ def register(request: Request, req: RegisterRequest, db: Session = Depends(get_d
                     status_code=status.HTTP_404_NOT_FOUND,
                     detail={"error": "Invalid invite code", "code": "INVALID_INVITE"},
                 )
+            invite_used = HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={"error": "This invite has already been used", "code": "INVITE_USED"},
+            )
             if invite.used_at is not None:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail={"error": "This invite has already been used", "code": "INVITE_USED"},
-                )
+                raise invite_used
             if invite.expires_at and (
                 invite.expires_at.replace(tzinfo=UTC)
                 if invite.expires_at.tzinfo is None
@@ -448,19 +476,21 @@ def register(request: Request, req: RegisterRequest, db: Session = Depends(get_d
                     status_code=status.HTTP_404_NOT_FOUND,
                     detail={"error": "Organisation not found", "code": "ORG_NOT_FOUND"},
                 )
-            # Mark invite as consumed — prevents any reuse, including concurrent attempts
-            invite.used_at = datetime.now(UTC)
-            invite.used_by_email = req.email
+            # Consume the invite in one conditional UPDATE: of several simultaneous
+            # sign-ups only one can match "still unused"; the rest update no row.
+            consumed = (
+                db.query(InviteModel)
+                .filter(InviteModel.id == invite.id, InviteModel.used_at.is_(None))
+                .update(
+                    {"used_at": datetime.now(UTC), "used_by_email": req.email},
+                    synchronize_session=False,
+                )
+            )
+            if consumed != 1:
+                raise invite_used
             role = "member"
         else:
-            slug = _unique_slug(req.org_name, db)  # type: ignore[arg-type]
-            org = OrganizationModel(
-                name=req.org_name,
-                slug=slug,
-                invite_code=secrets.token_urlsafe(12),
-            )
-            db.add(org)
-            db.flush()  # populate org.id before creating user
+            org = _create_org(req.org_name, db)  # type: ignore[arg-type]
             role = "admin"
 
         otp = generate_otp()
@@ -476,6 +506,10 @@ def register(request: Request, req: RegisterRequest, db: Session = Depends(get_d
             otp_expires_at=datetime.now(UTC) + timedelta(minutes=_OTP_EXPIRE_MINUTES),
         )
         db.add(user)
+        try:
+            db.flush()  # claim the email address before any code is sent to it
+        except IntegrityError as exc:
+            raise _email_taken() from exc  # lost a race with the same email
 
         # Send email BEFORE committing so a delivery failure rolls back cleanly.
         # The user record never lands in the DB if email can't be sent.
@@ -753,11 +787,13 @@ def refresh_token(
     return TokenResponse(access_token=token_str)
 
 
-class ChangePasswordRequest(BaseModel):
+class ChangePasswordRequest(RequestBody):
     """POST /auth/change-password body."""
 
     current_password: str
     new_password: str = Field(..., min_length=8)
+
+    _password_length = field_validator("new_password")(check_new_password)
 
 
 @auth_router.post(

@@ -1,5 +1,6 @@
 """Tests for FastAPI routes — auth endpoints, ticket CRUD, and access control."""
 
+import base64
 from unittest.mock import patch
 
 
@@ -35,6 +36,20 @@ def _register_member(client, admin_token: str, email: str, password: str) -> str
     r = client.post("/auth/verify-otp", json={"email": email, "otp": otp})
     assert r.status_code == 200, f"member verify-otp failed: {r.text}"
     return r.json()["access_token"]
+
+
+def _add_second_admin(db_engine, existing_email: str) -> None:
+    """Give the organisation of ``existing_email`` another active admin."""
+    from sqlalchemy.orm import sessionmaker
+
+    from api.models import UserModel
+
+    db = sessionmaker(bind=db_engine)()
+    org_id = db.query(UserModel).filter(UserModel.email == existing_email).one().org_id
+    db.add(UserModel(email=f"second.{existing_email}", hashed_password="x", is_verified=True,
+                     org_id=org_id, role="admin"))
+    db.commit()
+    db.close()
 
 
 class TestAuth:
@@ -698,6 +713,7 @@ class TestConfirmCancel:
 
         ticket_id, token = self._create_awaiting_ticket(test_client, db_engine, "confirm@action.ai", "Confirm Org")
         self._as_triaged_delete(db_engine, ticket_id)
+        _add_second_admin(db_engine, "confirm@action.ai")  # a sole admin may not delete themselves
         monkeypatch.setattr(main_mod, "SessionLocal", sessionmaker(bind=db_engine))
         llm = MagicMock()
         llm.invoke.return_value = MagicMock(content="Your account deletion is complete, {username}.")
@@ -780,6 +796,10 @@ class TestConfirmCancel:
         assert r.json()["detail"]["code"] == "INVALID_TICKET_STATUS"
 
 
+# Smallest data the API accepts as a screenshot: a PNG signature.
+_PNG_B64 = base64.b64encode(b"\x89PNG\r\n\x1a\n").decode()
+
+
 class TestImagePersistence:
     """POST /tickets image upload via GCS."""
 
@@ -790,7 +810,7 @@ class TestImagePersistence:
         with patch("api.main.upload_image_b64", return_value=fake_url):
             r = test_client.post(
                 "/tickets",
-                json={"text": "My screen is broken", "image_b64": "aGVsbG8="},
+                json={"text": "My screen is broken", "image_b64": _PNG_B64},
                 headers={"Authorization": f"Bearer {token}"},
             )
         assert r.status_code == 201
@@ -813,7 +833,7 @@ class TestImagePersistence:
         with patch("api.main.upload_image_b64", return_value=None):
             r = test_client.post(
                 "/tickets",
-                json={"text": "Screenshot attached but GCS is down", "image_b64": "aGVsbG8="},
+                json={"text": "Screenshot attached but GCS is down", "image_b64": _PNG_B64},
                 headers={"Authorization": f"Bearer {token}"},
             )
         assert r.status_code == 201
@@ -826,7 +846,7 @@ class TestImagePersistence:
         with patch("api.main.upload_image_b64", return_value=fake_url):
             create_r = test_client.post(
                 "/tickets",
-                json={"text": "Persisted screenshot", "image_b64": "aGVsbG8="},
+                json={"text": "Persisted screenshot", "image_b64": _PNG_B64},
                 headers={"Authorization": f"Bearer {token}"},
             )
         assert create_r.status_code == 201

@@ -1,3 +1,5 @@
+import { apiError } from './errors'
+
 // Shared ticket vocabulary for every screen that shows tickets, so a status can
 // never mean one thing on the New Ticket page and another in My Tickets.
 
@@ -85,7 +87,7 @@ export async function decideTicket(
     })
     if (r.ok) return null
     const body = await r.json().catch(() => ({}))
-    return body?.detail?.error ?? `Request failed (HTTP ${r.status})`
+    return apiError(body, `Request failed (HTTP ${r.status})`)
   } catch {
     return 'Network error — please try again.'
   }

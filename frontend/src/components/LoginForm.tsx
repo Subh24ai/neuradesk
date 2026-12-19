@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { PASSWORD_TOO_LONG, apiError, isPasswordTooLong } from '../lib/errors'
 
 /** Shown for 5xx responses so a server fault never reads like a wrong password. */
 const SERVER_FAULT = 'NeuraDesk is having trouble on our side — your details are fine. Please try again in a minute.'
@@ -253,18 +254,29 @@ export default function LoginForm({ onLogin, notice = null }: Props) {
 
   async function handleResend() {
     if (resendCooldown > 0) return
+    // Reset codes and sign-up codes come from different endpoints: /auth/resend-otp
+    // deliberately does nothing for an account that is already verified.
+    await requestNewCode(step === 'reset-otp' ? '/auth/forgot-password' : '/auth/resend-otp', pendingEmail)
+  }
+
+  async function requestNewCode(endpoint: string, to: string) {
     setError(null)
     try {
-      const res = await fetch('/auth/resend-otp', {
+      const res = await fetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email: pendingEmail }),
+        body: JSON.stringify({ email: to }),
       })
-      const data = res.ok ? await res.json() as { dev_otp?: string } : {}
-      const devDigits = data.dev_otp ? data.dev_otp.split('') : Array(6).fill('')
-      setOtpDigits(devDigits)
+      const data = await res.json().catch(() => null) as { dev_otp?: string } | null
+      if (!res.ok) {
+        setError(res.status === 429 ? 'Too many code requests — wait a minute and try again.'
+          : apiError(data, 'Failed to resend code'))
+        return
+      }
+      setOtpDigits(Array(6).fill(''))
+      setDevOtp(data?.dev_otp ?? null)
       setResendCooldown(60)
-      setTimeout(() => otpRefs.current[data.dev_otp ? 5 : 0]?.focus(), 50)
+      setTimeout(() => otpRefs.current[0]?.focus(), 50)
     } catch {
       setError('Failed to resend code')
     }
@@ -298,6 +310,7 @@ export default function LoginForm({ onLogin, notice = null }: Props) {
   async function handleResetSubmit() {
     const otp = otpDigits.join('')
     if (otp.length < 6 || !newPassword) return
+    if (isPasswordTooLong(newPassword)) { setError(PASSWORD_TOO_LONG); return }
     setError(null)
     setLoading(true)
     try {
@@ -308,8 +321,7 @@ export default function LoginForm({ onLogin, notice = null }: Props) {
       })
       const data = await res.json() as { access_token?: string; detail?: { error?: string } | string }
       if (!res.ok) {
-        const detail = data.detail
-        setError(typeof detail === 'string' ? detail : (detail?.error ?? 'Reset failed'))
+        setError(apiError(data, 'Reset failed'))
         setOtpDigits(Array(6).fill(''))
         setTimeout(() => otpRefs.current[0]?.focus(), 50)
         return
@@ -342,6 +354,7 @@ export default function LoginForm({ onLogin, notice = null }: Props) {
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault()
     setError(null)
+    if (tab === 'register' && isPasswordTooLong(password)) { setError(PASSWORD_TOO_LONG); return }
     setLoading(true)
     try {
       if (tab === 'login') {
@@ -357,9 +370,9 @@ export default function LoginForm({ onLogin, notice = null }: Props) {
           if (code === 'EMAIL_NOT_VERIFIED') {
             setPendingEmail(email)
             setOtpDigits(Array(6).fill(''))
-            setResendCooldown(0)
             setStep('otp')
-            setTimeout(() => otpRefs.current[0]?.focus(), 50)
+            // The sign-up code has probably expired by now, so send a fresh one.
+            await requestNewCode('/auth/resend-otp', email)
             return
           }
           setError(res.status >= 500
@@ -379,9 +392,7 @@ export default function LoginForm({ onLogin, notice = null }: Props) {
         })
         const data = await res.json() as { message?: string; dev_otp?: string; detail?: { error?: string } | string }
         if (!res.ok) {
-          const detail = data.detail
-          setError(res.status >= 500 ? SERVER_FAULT
-            : typeof detail === 'string' ? detail : (detail?.error ?? 'Registration failed'))
+          setError(res.status >= 500 ? SERVER_FAULT : apiError(data, 'Registration failed'))
           return
         }
         setPendingEmail(email)
