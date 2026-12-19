@@ -161,8 +161,8 @@ class TestKnowledgeNode:
         assert "{username}" not in result["resolution_template"]
         assert "Ticket raised by" not in result["resolution_template"]
 
-    def test_llm_error_falls_back_to_chunk_content(self) -> None:
-        """LLM exception causes graceful fallback to the raw top-chunk content."""
+    def test_llm_error_gives_no_answer_rather_than_raw_policy_text(self) -> None:
+        """The node must not raise, and must not present a cut-off passage as the answer."""
         chunks = _make_chunks(1)
         mock_lm = MagicMock()
         mock_lm.invoke.side_effect = RuntimeError("network error")
@@ -174,8 +174,8 @@ class TestKnowledgeNode:
         ):
             result = knowledge_node(state)
 
-        # Falls back to chunk content — node must not raise.
-        assert result["retrieved_chunks"] is not None
+        assert result["retrieved_chunks"] == chunks
+        assert result["kb_grounded"] is False and not result.get("resolution_template")
         assert result["status"] == "acting"
 
     def test_low_rag_score_marks_not_grounded(self) -> None:

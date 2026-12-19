@@ -224,3 +224,31 @@ Log in to NeuraDesk to view the full details.
     </div>
     """
     _send(email, subject, text, html)
+
+
+def send_admin_reply(email: str, ticket_id: str, message: str | None, *, resolved: bool) -> None:
+    """Tell the ticket owner that a person resolved their ticket or wrote to them."""
+    if resolved:
+        subject, badge, accent = "Your NeuraDesk request has been resolved", "Resolved", "#16a34a"
+        body = message or "Your support team has marked this request as resolved."
+    else:
+        subject, badge, accent = "New message about your NeuraDesk request", "New message", "#4f46e5"
+        body = message or ""
+    text = (
+        f"NeuraDesk — {badge}\n\n{body}\n\n"
+        f"Ticket ID: {ticket_id}\nSee the full request under My Tickets in NeuraDesk.\n"
+    )
+    html = f"""
+    <div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;
+                max-width:520px;margin:40px auto;padding:32px;
+                background:#fff;border-radius:12px;border:1px solid #e2e8f0;">
+      <h2 style="margin:0 0 4px;color:#4f46e5;font-size:20px;">NeuraDesk</h2>
+      <p style="margin:0 0 16px;color:{accent};font-size:14px;font-weight:600;">{badge}</p>
+      <div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:16px 20px;
+                  color:#334155;font-size:14px;white-space:pre-wrap;">{_esc(body)}</div>
+      <p style="color:#94a3b8;font-size:12px;margin-top:20px;">
+        Ticket ID: <code style="font-family:monospace;">{ticket_id[:8]}…</code> · See it under My Tickets in NeuraDesk.
+      </p>
+    </div>
+    """
+    _send(email, subject, text, html)

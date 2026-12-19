@@ -172,3 +172,42 @@ def test_claim_records_claim_time(processing_db) -> None:
     assert _claim_ticket("tkt-old") is True
     main_mod._recover_stale_tickets()
     assert _status(processing_db, "tkt-old") == "processing"
+
+
+# ── Database connections while the agents work ────────────────────────────────
+
+def _graph_recording_connections(engine, held: list[int]) -> MagicMock:
+    """A graph that notes how many pooled connections are in use while it runs."""
+    async def _astream(*_args, **_kwargs):
+        held.append(engine.pool.checkedout())
+        yield {"action_node": {"status": "resolved", "category": "password_reset", "resolution": "Done"}}
+
+    fake = MagicMock()
+    fake.astream = _astream
+    return fake
+
+
+async def test_no_connection_is_held_while_the_agents_work(processing_db) -> None:
+    """A few simultaneous tickets used to take every connection and freeze the server."""
+    held: list[int] = []
+    _claim_ticket("tkt-proc-001")
+    with patch.object(main_mod, "langgraph_graph", _graph_recording_connections(processing_db.kw["bind"], held)):
+        out = await _process_ticket("tkt-proc-001")
+    assert out["status"] == "resolved" and held == [0]
+
+
+def test_websocket_holds_no_connection_while_the_agents_work(processing_db) -> None:
+    from fastapi.testclient import TestClient
+
+    from api.auth import create_access_token
+
+    held: list[int] = []
+    with processing_db() as db:
+        owner = db.query(UserModel).one()
+        token = create_access_token(owner.id, owner.email, owner.org_id, "Proc Org", owner.role)
+    with (patch.object(main_mod, "langgraph_graph", _graph_recording_connections(processing_db.kw["bind"], held)),
+          TestClient(main_mod.app).websocket_connect("/ws/tkt-proc-001") as ws):
+        ws.send_json({"token": token})
+        while (msg := ws.receive_json()).get("status") != "complete":
+            assert "error" not in msg, msg
+    assert held == [0]

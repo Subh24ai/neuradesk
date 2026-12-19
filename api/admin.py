@@ -10,7 +10,17 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import structlog
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    File,
+    Form,
+    HTTPException,
+    Query,
+    UploadFile,
+    status,
+)
 from fastapi.responses import StreamingResponse
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
@@ -22,6 +32,7 @@ from api.auth import (
     create_stream_token,
     get_current_user,
 )
+from api.email import send_admin_reply
 from api.models import (
     MAX_OFFSET,
     CommentCreate,
@@ -202,6 +213,28 @@ def org_stats(
     }
 
 
+# ── Telling the employee ──────────────────────────────────────────────────────
+
+
+def _send_admin_reply_safely(email: str, ticket_id: str, message: str | None, resolved: bool) -> None:
+    """Send the email; a delivery problem is logged and never fails the admin's request."""
+    try:
+        send_admin_reply(email, ticket_id, message, resolved=resolved)
+    except Exception as exc:
+        log.warning("admin.reply_email_failed", ticket_id=ticket_id, error=str(exc))
+
+
+def _email_owner(
+    tasks: BackgroundTasks, db: Session, ticket: TicketModel, admin: UserModel,
+    message: str | None, *, resolved: bool,
+) -> None:
+    """Email the ticket's owner after the response is sent (not for an admin's own ticket)."""
+    owner = db.get(UserModel, ticket.user_id)
+    if owner is None or not owner.is_active or owner.id == admin.id:
+        return
+    tasks.add_task(_send_admin_reply_safely, owner.email, ticket.id, message, resolved)
+
+
 # ── Ticket resolution ─────────────────────────────────────────────────────────
 
 @admin_router.patch(
@@ -212,10 +245,11 @@ def org_stats(
 def resolve_ticket(
     ticket_id: str,
     req: TicketResolveRequest,
+    tasks: BackgroundTasks,
     current_user: UserModel = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> TicketResponse:
-    """Allow an admin to manually set ticket status and add a resolution note."""
+    """Set a ticket's status and reply. The employee is emailed when it is resolved or the reply is new."""
     _require_admin(current_user)
 
     ticket = db.get(TicketModel, ticket_id)
@@ -225,6 +259,8 @@ def resolve_ticket(
             detail={"error": "Ticket not found", "code": "TICKET_NOT_FOUND"},
         )
 
+    newly_resolved = req.status == "resolved" and ticket.status != "resolved"
+    new_reply = bool(req.admin_note) and req.admin_note != ticket.admin_note
     ticket.status = req.status
     if req.admin_note:
         ticket.admin_note = req.admin_note
@@ -238,6 +274,8 @@ def resolve_ticket(
     db.commit()
     db.refresh(ticket)
 
+    if newly_resolved or new_reply:
+        _email_owner(tasks, db, ticket, current_user, req.admin_note, resolved=req.status == "resolved")
     log.info("admin.ticket_resolved", ticket_id=ticket_id, status=req.status, admin=current_user.id)
     return _orm_to_response(ticket, db)
 
@@ -253,10 +291,11 @@ def resolve_ticket(
 def add_comment(
     ticket_id: str,
     req: CommentCreate,
+    tasks: BackgroundTasks,
     current_user: UserModel = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> CommentResponse:
-    """Attach a visible comment/note to a ticket. Visible to the ticket owner."""
+    """Attach a note to a ticket. The ticket owner can see it and is emailed."""
     _require_admin(current_user)
 
     ticket = db.get(TicketModel, ticket_id)
@@ -275,6 +314,7 @@ def add_comment(
     db.add(comment)
     db.commit()
     db.refresh(comment)
+    _email_owner(tasks, db, ticket, current_user, comment.content, resolved=False)
     log.info("admin.comment_added", ticket_id=ticket_id, comment_id=comment.id)
     return CommentResponse(
         id=comment.id,

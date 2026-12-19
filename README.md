@@ -280,7 +280,7 @@ neuradesk/
 | `POST` | `/auth/register` | — | Create account, sends OTP email; returns dev_otp hint when SMTP unset |
 | `POST` | `/auth/verify-otp` | — | Verify OTP code — returns 8-hour JWT access_token |
 | `POST` | `/auth/resend-otp` | — | New sign-up code; does nothing for verified accounts |
-| `POST` | `/auth/login` | — | Login, returns 8-hour JWT |
+| `POST` | `/auth/login` | — | Login, returns 8-hour JWT. `429 LOGIN_LOCKED` for 15 minutes after 10 wrong passwords in a row |
 | `POST` | `/auth/forgot-password` | — | Send (or resend) a password-reset code |
 | `POST` | `/auth/reset-password` | — | Set a new password with the reset code; signs out every other session |
 | `GET` | `/auth/me` | JWT | The caller's name, email, role and organisation name |
@@ -322,15 +322,15 @@ neuradesk/
 |---|---|---|---|
 | `GET` | `/admin/tickets` | JWT (admin) | All tickets of the organisation — `limit`, `offset`, `status` and `q` (search) |
 | `GET` | `/admin/stats` | JWT (admin) | Ticket statistics |
-| `PATCH` | `/admin/tickets/{ticket_id}` | JWT (admin) | Set the status and add a reply; when resolving, the reply becomes the ticket's resolution |
+| `PATCH` | `/admin/tickets/{ticket_id}` | JWT (admin) | Set the status and add a reply; when resolving, the reply becomes the ticket's resolution. The employee is emailed |
 | `GET` | `/admin/tickets/{ticket_id}/comments` | JWT (admin) | Notes on a ticket |
-| `POST` | `/admin/tickets/{ticket_id}/comments` | JWT (admin) | Add a note — the employee can see it |
+| `POST` | `/admin/tickets/{ticket_id}/comments` | JWT (admin) | Add a note — the employee can see it and is emailed |
 | `GET` | `/admin/kb` | JWT (admin) | The organisation's policy documents |
 | `POST` | `/admin/kb` | JWT (admin) | Add a policy document as text |
 | `POST` | `/admin/kb/upload` | JWT (admin) | Add one from a PDF, TXT, MD or DOCX file (10 MB at most) |
 | `DELETE` | `/admin/kb/{doc_id}` | JWT (admin) | Delete a policy document |
 | `GET` | `/admin/invites` | JWT (admin) | All invites, newest first |
-| `POST` | `/admin/invites` | JWT (admin) | New single-use invite code — expires after 7 days by default |
+| `POST` | `/admin/invites` | JWT (admin) | New single-use invite code — expires after 7 days by default. Until the email is verified, the same code works again with a corrected address |
 | `DELETE` | `/admin/invites/{invite_id}` | JWT (admin) | Revoke an invite that hasn't been used |
 | `POST` | `/admin/stream-token` | JWT (admin) | 60-second token that can only open the admin stream |
 | `GET` | `/admin/stream` | Stream token (query) | SSE stream of ticket events (admin) — durable, DB-backed, correct across multiple workers |

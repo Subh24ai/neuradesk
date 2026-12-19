@@ -18,6 +18,7 @@ import structlog
 from dotenv import load_dotenv
 
 from core.dspy_config import configure_dspy
+from core.llm_retry import retry_on_rate_limit
 from dspy_modules.training_data import TRAINING_EXAMPLES
 
 # Auto-configure the DSPy LM when this module is imported outside FastAPI.
@@ -167,12 +168,13 @@ def classify(text: str) -> tuple[str, float]:
     """
     classifier = _get_classifier()
     try:
-        prediction = classifier(ticket_text=text)
+        prediction = retry_on_rate_limit(lambda: classifier(ticket_text=text))
     except Exception as exc:
         # DSPy's adapter raises if it cannot parse a typed output field (e.g.
-        # confidence: float when the LM returns a non-numeric string).  Fall
-        # back to a safe default rather than propagating the error.
-        log.warning("triage.parse_error_fallback", error=str(exc))
+        # confidence: float when the LM returns a non-numeric string), and the
+        # provider may be down or still rate limiting. Fall back to a safe default
+        # (a person handles the ticket) rather than propagating the error.
+        log.warning("triage.error_fallback", exc_type=type(exc).__name__, error=str(exc))
         return "unknown", 0.5
 
     raw_category = str(prediction.category).strip().lower()

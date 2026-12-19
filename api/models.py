@@ -217,6 +217,16 @@ class TokenBlocklistModel(Base):
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
+class LoginAttemptModel(Base):
+    """Sign-in attempts since the last success, per email address (known or not)."""
+
+    __tablename__ = "login_attempts"
+
+    email: Mapped[str] = mapped_column(String(255), primary_key=True)
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    last_attempt_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
+
+
 class UserSessionModel(Base):
     """Active user session — one row per issued JWT, used for session listing and remote revocation."""
 
