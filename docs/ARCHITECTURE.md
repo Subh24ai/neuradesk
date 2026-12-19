@@ -4,13 +4,16 @@
 
 ```mermaid
 flowchart TD
-    U([Employee<br/>text or screenshot]) --> API[FastAPI<br/>saves a pending ticket]
+    U([Employee<br/>text or screenshot]) --> API[FastAPI<br/>saves a pending ticket<br/>under the employee's company]
     API -->|claimed once by the WebSocket<br/>or the background worker| IN
+
+    ORG[(Company data<br/>policies · IT/HR system · Slack · support email)]
+    ORG -.->|loaded for this ticket only| LangGraph
 
     subgraph LangGraph["LangGraph Workflow: TicketState"]
         IN[intake_node<br/>vision · DSPy classifier · injection guard<br/>category · intent · priority · confidence · entities]
         KN[knowledge_node<br/>BM25 + FAISS + cross-encoder, then LLM<br/>retrieved_chunks · kb_grounded · resolution_template]
-        AC[action_node<br/>safety gates, then enterprise API call]
+        AC[action_node<br/>safety gates, then the company's IT/HR system]
         ES[escalation_node<br/>escalation_reason · assignee_group]
 
         IN -->|always| KN
@@ -42,6 +45,8 @@ The action node checks this before dispatching — it never auto-executes.
 | **Account removal** | Confirmed `account_lock` / `account_delete` | Deactivates the NeuraDesk sign-in and revokes its sessions; refused for an organisation's only admin |
 | **Leave dates** | No dates, past or reversed dates, or more than `MAX_AUTO_LEAVE_DAYS` | Escalates instead of recording leave (a question without dates is answered from policy) |
 | **Cross-user and privileged requests** | Names another person, or asks for admin/production access | Escalates; the action target is always the signed-in submitter |
+| **Company separation** | Any request for another company's ticket, member, policy or invite | `404`, as if it did not exist |
+| **Company-entered addresses** | Saving an IT/HR address, and again before every call | In production only public `https://` addresses are called; otherwise the ticket escalates |
 | **Confidence threshold** | `confidence < 0.6` after intake | `action_node` escalates before any enterprise API call |
 | **Unknown category** | `category == "unknown"` | Answered from the organisation's knowledge base when it covers the question; otherwise escalated. No API call either way |
 | **API error escalation** | Any `httpx` exception in action node | Sets `status="escalated"`, `error=str(exc)`, routes to escalation node |
@@ -104,3 +109,35 @@ The API exposes `GET /ws/{ticket_id}` which streams per-node events as each Lang
 **Why:** `POST /tickets` only saves the ticket and returns immediately; the result arrives seconds later. WebSocket streaming makes every node transition visible in real time, giving users confidence the system is working rather than showing a blank spinner.
 
 **Implementation detail:** `_process_ticket` in `api/main.py` runs `graph.astream(..., stream_mode="updates")`. The WebSocket handler claims the pending ticket and streams each node as it finishes. If no client connects, a background worker claims the ticket instead, so it is always processed, and an atomic claim ensures only one of them runs it.
+
+---
+
+### 7. Multi-tenancy: one installation, many companies
+
+All companies share one database and one set of servers. Users, tickets, policy documents, invites and live-feed events carry an `org_id`, taken from the signed-in user and never from the request.
+
+**How companies are kept apart**
+
+| Area | How |
+|---|---|
+| Tickets, members, invites | Employees see their own tickets; admins see their organisation's. Another company's ID returns `404`, so an ID can't be probed |
+| Policies | Loaded from the database for each ticket (`_load_org_context` in `api/main.py`) and searched alongside the bundled samples. They are never added to the shared FAISS index |
+| Live admin feed | Events are stored and streamed by `org_id` |
+| IT/HR system | An admin can save the company's own address and password. Calls carry `X-NeuraDesk-Org-Id`. A company with none uses `ENTERPRISE_API_BASE_URL` |
+| Escalation alerts | The company's Slack and support email, else its longest-standing admin. `SUPPORT_EMAIL` is used only for tickets without an organisation |
+
+**Protecting each company's password**
+
+- Passwords and Slack addresses are encrypted in the database (`core/secretbox.py`) and stay encrypted in `TicketState`, because that state is traced. They are decrypted only when the call is made, and the API reports them only as set or not set.
+- The shared `ENTERPRISE_API_SECRET` is never sent to an address a company entered.
+- Changing the address requires entering the password again; otherwise an admin could read it by pointing it at their own server.
+- `core/outbound.py` checks the address when it is saved and before every call, so a company can't aim NeuraDesk at the hosting network. `ALLOW_PRIVATE_ORG_URLS` relaxes this for self-hosting.
+
+**Why:** one shared database keeps migrations and hosting simple, and adding a company needs no deployment.
+
+**Trade-offs and current limits:**
+
+- The separation lives in the application's queries. PostgreSQL row-level security is not enabled, so a query that forgets its `org_id` filter would not be caught by the database.
+- Rate limits are not per company, so one busy company can use up the shared LLM quota.
+- The MCP server is a local tool for operators. It connects straight to the database and can read any ticket by ID, so don't give it to a customer.
+- Sign-in and notification emails for every company come from the same SMTP sender.
