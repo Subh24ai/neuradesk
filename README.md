@@ -24,7 +24,7 @@ NeuraDesk routes every incoming ticket through four specialized LangGraph agents
 ```mermaid
 graph TD
     EMP([Employee]) -->|text or screenshot| API[Web app + FastAPI<br/>JWT sign-in · saves the ticket as pending]
-    API <--> DB[(PostgreSQL<br/>tickets · users · org policies)]
+    API <--> DB[(PostgreSQL<br/>all data kept per company)]
     API -->|WebSocket or background worker<br/>claims the ticket once| B
 
     subgraph GRAPH["LangGraph workflow: shared TicketState, every node traced in LangSmith"]
@@ -44,7 +44,7 @@ graph TD
 
     B -.->|several requests in one ticket:<br/>the others become new tickets| API
     S -->|policy question answered<br/>no API call| E
-    GATE -->|no| ENT[Enterprise APIs<br/>ITSM · HR · IAM<br/>bearer auth · audit log]
+    GATE -->|no| ENT[The company's own IT/HR system<br/>or the shared default]
     GATE -->|yes| WAIT{Employee confirms?}
     WAIT -->|confirm: resumes with the same triage| ENT
     WAIT -->|cancel| X([Cancelled<br/>nothing changed])
@@ -62,6 +62,7 @@ graph TD
 **Key:**
 - Solid arrows — the path of a ticket
 - Dashed arrows — extra tickets and outside connections (A2A and MCP never run actions)
+- Many companies share one installation: each sees only its own tickets, people and policies, and can connect its own IT/HR system, Slack and support email ([how it works](docs/ARCHITECTURE.md#7-multi-tenancy-one-installation-many-companies))
 - Every action targets the signed-in employee only; a confirmed account lock or deletion also turns off their NeuraDesk sign-in
 
 | Agent | Role |
@@ -255,7 +256,7 @@ neuradesk/
 │   ├── action_node.py   # Enterprise API dispatch + destructive-action gate
 │   └── escalation_node.py # Human handoff with full state
 ├── api/                 # FastAPI app — auth, ticket routes, WebSocket stream, admin SSE
-├── core/                # LLM factory, DSPy config, security (injection guard)
+├── core/                # settings, LLM factory, DSPy config, injection guard, secret encryption, outbound address checks
 ├── notifications/       # Slack incoming-webhook alerts
 ├── storage/             # GCS image upload utility
 ├── services/            # Mock ITSM/HR endpoints + async JSON-lines audit log
@@ -271,29 +272,78 @@ neuradesk/
 
 ### Main API — port 8000
 
+**Sign-in and account**
+
 | Method | Endpoint | Auth | Description |
 |---|---|---|---|
+| `GET` | `/auth/config` | — | Public sign-up flags: whether creating an organisation needs a token, and whether a work email is required |
 | `POST` | `/auth/register` | — | Create account, sends OTP email; returns dev_otp hint when SMTP unset |
 | `POST` | `/auth/verify-otp` | — | Verify OTP code — returns 8-hour JWT access_token |
 | `POST` | `/auth/resend-otp` | — | New sign-up code; does nothing for verified accounts |
+| `POST` | `/auth/login` | — | Login, returns 8-hour JWT |
 | `POST` | `/auth/forgot-password` | — | Send (or resend) a password-reset code |
 | `POST` | `/auth/reset-password` | — | Set a new password with the reset code; signs out every other session |
-| `POST` | `/auth/login` | — | Login, returns 8-hour JWT |
+| `GET` | `/auth/me` | JWT | The caller's name, email, role and organisation name |
+| `PATCH` | `/auth/me` | JWT | Change first and last name |
+| `POST` | `/auth/change-password` | JWT | Change the password; signs out every other session and returns a new token |
+| `POST` | `/auth/refresh` | JWT | Swap a valid token for a new 8-hour one; the old one stops working |
+| `POST` | `/auth/logout` | JWT | Sign out this session |
+| `GET` | `/auth/sessions` | JWT | List active sessions for the current user |
+| `DELETE` | `/auth/sessions/{jti}` | JWT | Revoke a session by JTI (remote sign-out) |
+| `DELETE` | `/auth/sessions` | JWT | Sign out every session except this one |
+
+**Tickets**
+
+| Method | Endpoint | Auth | Description |
+|---|---|---|---|
 | `POST` | `/tickets` | JWT | Create pending ticket — a background worker processes it; open /ws/{ticket_id} for the live timeline |
 | `GET` | `/tickets/` | JWT | The caller's tickets, newest first — `limit`, `offset`, `status` and `q` (search) |
+| `GET` | `/tickets/summary` | JWT | The caller's ticket counts by status |
 | `GET` | `/tickets/{id}` | JWT | Full ticket state by ID |
+| `GET` | `/tickets/{id}/comments` | JWT | Admin notes on one of the caller's tickets |
 | `WS` | `/ws/{ticket_id}` | JWT (first message) | Stream per-node status events in real time |
 | `POST` | `/tickets/{id}/confirm-action` | JWT | Execute a confirmed destructive action — resumes from the original triage (never re-classifies). Account lock/delete also turns off the NeuraDesk sign-in; `409 LAST_ADMIN` for an organisation's only admin |
 | `POST` | `/tickets/{id}/cancel` | JWT | Cancel a destructive action — closes the ticket as `cancelled`, nothing is changed |
-| `GET` | `/auth/sessions` | JWT | List active sessions for the current user |
-| `DELETE` | `/auth/sessions/{jti}` | JWT | Revoke a session by JTI (remote sign-out) |
+
+**Organisation**
+
+| Method | Endpoint | Auth | Description |
+|---|---|---|---|
+| `GET` | `/orgs/me` | JWT | The caller's organisation |
 | `GET` | `/orgs/settings` | JWT (admin) | The organisation's IT/HR system, Slack and support email — secrets only as set / not set |
 | `PATCH` | `/orgs/settings` | JWT (admin) | Change them; omitted fields stay, `null` clears one |
-| `POST` | `/admin/stream-token` | JWT | 60-second token that can only open the admin stream |
+| `GET` | `/orgs/members` | JWT (admin) | Verified members of the organisation |
+| `PATCH` | `/orgs/members/{user_id}` | JWT (admin) | Change a member's role, or deactivate / reactivate them. Not your own account, and one active admin must remain |
+| `POST` | `/orgs/invite/regenerate` | JWT (admin) | Replace the organisation's own code. People join with the single-use codes from `/admin/invites`, not with this one |
+
+**Admin — always limited to the admin's own organisation**
+
+| Method | Endpoint | Auth | Description |
+|---|---|---|---|
+| `GET` | `/admin/tickets` | JWT (admin) | All tickets of the organisation — `limit`, `offset`, `status` and `q` (search) |
+| `GET` | `/admin/stats` | JWT (admin) | Ticket statistics |
+| `PATCH` | `/admin/tickets/{ticket_id}` | JWT (admin) | Set the status and add a reply; when resolving, the reply becomes the ticket's resolution |
+| `GET` | `/admin/tickets/{ticket_id}/comments` | JWT (admin) | Notes on a ticket |
+| `POST` | `/admin/tickets/{ticket_id}/comments` | JWT (admin) | Add a note — the employee can see it |
+| `GET` | `/admin/kb` | JWT (admin) | The organisation's policy documents |
+| `POST` | `/admin/kb` | JWT (admin) | Add a policy document as text |
+| `POST` | `/admin/kb/upload` | JWT (admin) | Add one from a PDF, TXT, MD or DOCX file (10 MB at most) |
+| `DELETE` | `/admin/kb/{doc_id}` | JWT (admin) | Delete a policy document |
+| `GET` | `/admin/invites` | JWT (admin) | All invites, newest first |
+| `POST` | `/admin/invites` | JWT (admin) | New single-use invite code — expires after 7 days by default |
+| `DELETE` | `/admin/invites/{invite_id}` | JWT (admin) | Revoke an invite that hasn't been used |
+| `POST` | `/admin/stream-token` | JWT (admin) | 60-second token that can only open the admin stream |
 | `GET` | `/admin/stream` | Stream token (query) | SSE stream of ticket events (admin) — durable, DB-backed, correct across multiple workers |
-| `GET` | `/health/deep` | — | Readiness probe — verifies DB, RAG index, and LLM provider config |
+
+**External agents and health**
+
+| Method | Endpoint | Auth | Description |
+|---|---|---|---|
 | `GET` | `/.well-known/agent.json` | — | A2A Agent Card |
 | `POST` | `/tasks/send` | `A2A_API_KEY` | A2A synchronous knowledge-retrieval task |
+| `POST` | `/tasks/sendSubscribe` | `A2A_API_KEY` | The same task, streamed as server-sent events |
+| `GET` | `/health` | — | Liveness probe |
+| `GET` | `/health/deep` | — | Readiness probe — verifies DB, RAG index, and LLM provider config |
 
 ### Enterprise Mock API — port 8001
 

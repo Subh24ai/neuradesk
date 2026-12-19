@@ -262,6 +262,10 @@ RAGAS runs only when a `GROQ_API_KEY` secret is present.
 | `MAX_AUTO_LEAVE_DAYS` | `10` | Leave longer than this (working days) goes to a person |
 | `GROQ_VISION_MODEL` | `qwen/qwen3.8-27b` | Screenshot reading model |
 | `RAG_VERIFY_FLOOR` | `-9.0` | Passages between this and `RAG_SCORE_THRESHOLD` are checked by the LLM instead of discarded (see `tests/eval_kb_coverage.py`) |
+| `AUDIT_LOG_PATH` | `services/audit.jsonl` | Where the mock enterprise API writes its audit log |
+| `AUDIT_LOG_MAX_BYTES` / `AUDIT_LOG_BACKUP_COUNT` | `10485760` (10 MB) / `5` | Size at which the audit log rotates / how many old files are kept |
+| `FAISS_INDEX_PATH` | `faiss_index.bin` | Saved search index; its documents go next to it in `faiss_index.docs.json` |
+| `FAISS_RELOAD_SENTINEL` | `faiss_reload.sentinel` | File touched when the saved index changes, so every running worker reloads it. Workers must share this path |
 
 All tunable constants (timeouts, retry delays, RAG thresholds,
 `escalation_confidence_threshold`) live in `core/config.py` and are overridable
@@ -400,7 +404,7 @@ docker run --rm neuradesk sh -c 'ls -la /app/.env 2>/dev/null || echo "no .env i
 neuradesk/
 ├── agents/          # LangGraph nodes + typed TicketState (the agent workflow)
 ├── api/             # FastAPI app: auth, tickets, WebSocket, admin, A2A, models
-├── core/            # config, LLM factory, DSPy config, security (injection guard)
+├── core/            # config, LLM factory, DSPy config, injection guard, secret encryption, outbound address checks
 ├── services/        # mock ITSM/HR/IAM enterprise APIs + audit log
 ├── rag/             # hybrid retriever (FAISS + BM25 + cross-encoder) + loader + data/
 ├── dspy_modules/    # DSPy triage signature + compiled classifier + training data
