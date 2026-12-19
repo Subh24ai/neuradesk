@@ -45,7 +45,7 @@ from sqlalchemy.orm import sessionmaker
 class _OfflineLM(dspy.LM):
     """Default DSPy LM for tests: fails instantly instead of reaching the network.
 
-    The triage classifier then takes its documented fallback (unknown, 0.5) — the
+    The triage classifier then takes its documented fallback (unknown, 0.0) — the
     same outcome as an outage — without retrying against a real provider. Tests
     that need classifier output patch classify() or install a DummyLM.
     """

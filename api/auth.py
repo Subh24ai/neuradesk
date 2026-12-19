@@ -215,7 +215,7 @@ def _deactivated() -> HTTPException:
     """Error for accounts an admin has deactivated."""
     return HTTPException(
         status_code=status.HTTP_403_FORBIDDEN,
-        detail={"error": "Your account has been deactivated. Contact your administrator.",
+        detail={"error": "Your account has been turned off. Ask an admin in your organisation to turn it back on.",
                 "code": "ACCOUNT_DEACTIVATED"},
     )
 

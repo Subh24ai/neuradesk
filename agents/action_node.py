@@ -588,8 +588,7 @@ async def action_node(state: TicketState) -> TicketState:
             **state,
             "escalated": True,
             "escalation_reason": (
-                "Request names another user's account — a human must authorize "
-                "cross-user actions."
+                "This is about someone else's account, so a support agent needs to check it first."
             ),
             "status": "escalated",
         }  # type: ignore[return-value]
@@ -609,8 +608,8 @@ async def action_node(state: TicketState) -> TicketState:
             **state,
             "escalated": True,
             "escalation_reason": (
-                "Privileged or wide-ranging access needs approval from the system owner — "
-                "routed to IT for review."
+                "This kind of access needs approval from the person who owns the system, "
+                "so a support agent will arrange it."
             ),
             "status": "escalated",
         }  # type: ignore[return-value]

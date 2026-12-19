@@ -74,7 +74,17 @@ export default function AdminDashboard({ token, section, filter, currentUserId, 
   }, [token])
 
   const loadAll = useCallback(() => { setError(null); loadTickets(); loadPeople(); loadSetup() }, [loadTickets, loadPeople, loadSetup])
-  useEffect(() => { loadAll() }, [loadAll])
+  useEffect(() => { loadTickets(); loadSetup() }, [loadTickets, loadSetup])
+
+  // People change without this page knowing (someone joins, or locks their account),
+  // so the list is read again whenever it is opened or the tab is returned to.
+  const onPeople = section === 'people'
+  useEffect(() => {
+    loadPeople()
+    if (!onPeople) return
+    window.addEventListener('focus', loadPeople)
+    return () => window.removeEventListener('focus', loadPeople)
+  }, [loadPeople, onPeople])
 
   const ticketsChanged = useCallback(() => { loadTickets(); setVersion((v) => v + 1) }, [loadTickets])
 

@@ -195,7 +195,7 @@ def classify(text: str) -> tuple[str, float]:
         # provider may be down or still rate limiting. Fall back to a safe default
         # (a person handles the ticket) rather than propagating the error.
         log.warning("triage.error_fallback", exc_type=type(exc).__name__, error=str(exc))
-        return "unknown", 0.5
+        return "unknown", 0.0  # zero means "not read": see escalation_node
 
     log.info("triage.classified", category=category, confidence=confidence)
     return category, confidence

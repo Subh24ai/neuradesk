@@ -78,6 +78,10 @@ export const categoryLabel = (category: string | null | undefined) =>
 export type Decision = 'confirm-action' | 'cancel'
 
 /** Go ahead with, or cancel, a change that waits for the employee's OK. */
-export function decideTicket(ticketId: string, token: string, decision: Decision): Promise<ApiResult<TicketSummary>> {
-  return api<TicketSummary>(`/tickets/${ticketId}/${decision}`, token, { method: 'POST' })
+export async function decideTicket(ticketId: string, token: string, decision: Decision): Promise<ApiResult<TicketSummary>> {
+  const r = await api<TicketSummary>(`/tickets/${ticketId}/${decision}`, token, { method: 'POST' })
+  // Locking or deleting the account ends this session. Asking who we are makes the
+  // session guard sign the person out now, not at their next click.
+  if (r.ok && r.data.status === 'resolved' && ['account_lock', 'account_delete'].includes(r.data.category ?? '')) await api('/auth/me', token)
+  return r
 }
