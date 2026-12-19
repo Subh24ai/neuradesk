@@ -157,6 +157,23 @@ def _get_classifier() -> TriageClassifier:
 # ── Public API ────────────────────────────────────────────────────────────────
 
 
+def predict(text: str) -> tuple[str, float]:
+    """Ask the AI for (category, confidence). Raises when no model gives a usable answer."""
+    classifier = _get_classifier()
+    text = strip_prompt_markup(text)
+
+    def _ask(model: Model) -> dspy.Prediction:
+        if model == primary_model():
+            return classifier(ticket_text=text)
+        with dspy.settings.context(lm=lm_for(model)):
+            return classifier(ticket_text=text)
+
+    prediction = with_fallback(_ask)
+    raw_category = str(prediction.category).strip().lower()
+    category = raw_category if raw_category in VALID_CATEGORIES else "unknown"
+    return category, _safe_confidence(prediction.confidence)
+
+
 def classify(text: str) -> tuple[str, float]:
     """Classify a ticket text into a category and return confidence.
 
@@ -170,17 +187,8 @@ def classify(text: str) -> tuple[str, float]:
         Tuple of (category, confidence) where category is one of VALID_CATEGORIES
         and confidence is clamped to [0.0, 1.0].
     """
-    classifier = _get_classifier()
-    text = strip_prompt_markup(text)
-
-    def _ask(model: Model) -> dspy.Prediction:
-        if model == primary_model():
-            return classifier(ticket_text=text)
-        with dspy.settings.context(lm=lm_for(model)):
-            return classifier(ticket_text=text)
-
     try:
-        prediction = with_fallback(_ask)
+        category, confidence = predict(text)
     except Exception as exc:
         # DSPy's adapter raises if it cannot parse a typed output field (e.g.
         # confidence: float when the LM returns a non-numeric string), and the
@@ -188,10 +196,6 @@ def classify(text: str) -> tuple[str, float]:
         # (a person handles the ticket) rather than propagating the error.
         log.warning("triage.error_fallback", exc_type=type(exc).__name__, error=str(exc))
         return "unknown", 0.5
-
-    raw_category = str(prediction.category).strip().lower()
-    category = raw_category if raw_category in VALID_CATEGORIES else "unknown"
-    confidence = _safe_confidence(prediction.confidence)
 
     log.info("triage.classified", category=category, confidence=confidence)
     return category, confidence
