@@ -7,6 +7,7 @@ Settings are validated on first access and cached for the process lifetime.
 from __future__ import annotations
 
 from functools import lru_cache
+from typing import Literal
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -102,6 +103,11 @@ class Settings(BaseSettings):
     # May an organisation's own API address be http:// or on a private network?
     # None → allowed in development, refused when APP_ENV=production.
     allow_private_org_urls: bool | None = None
+
+    # ── Database ──────────────────────────────────────────────────────────
+    # PostgreSQL row-level security: auto (on when possible), required (refuse to start
+    # without it) or off. See api/row_security.py.
+    db_row_security: Literal["auto", "required", "off"] = "auto"
 
     # ── Admin SSE ─────────────────────────────────────────────────────────
     admin_sse_queue_size: int = 64

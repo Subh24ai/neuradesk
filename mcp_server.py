@@ -19,7 +19,9 @@ from mcp.server.fastmcp import FastMCP
 # api.models runs load_dotenv() at import, so DATABASE_URL is loaded before the
 # engine is created. Importing it first also means env is set before triage's
 # module-level DSPy configuration runs.
-from api.models import OrgKnowledgeDocModel, SessionLocal, TicketModel
+from api.kb_access import readable_docs
+from api.models import SessionLocal, TicketModel, engine
+from api.row_security import enable_row_security, limit_to_org
 from dspy_modules.triage import VALID_CATEGORIES
 from rag.retriever import get_retriever
 
@@ -75,17 +77,17 @@ def _session() -> Iterator:
         db.close()
 
 
-def _load_org_chunks(org_id: str) -> list[dict]:
-    """Return this org's private KB docs as [{title, content}] for retrieval merge."""
+def _load_org_chunks(org_id: str) -> tuple[list[dict], bool]:
+    """Return (this org's documents for everyone, whether it has any documents).
+
+    An MCP client doesn't say which employee is asking, so documents limited to
+    admins or teams are never returned.
+    """
     if not org_id:
-        return []
+        return [], False
     with _session() as db:
-        rows = (
-            db.query(OrgKnowledgeDocModel)
-            .filter(OrgKnowledgeDocModel.org_id == org_id)
-            .all()
-        )
-        return [{"title": r.title, "content": r.content} for r in rows]
+        limit_to_org(db, org_id)
+        return readable_docs(db, org_id, None)
 
 
 # ── Tools ─────────────────────────────────────────────────────────────────────
@@ -96,7 +98,7 @@ def search_knowledge(query: str, org_id: str) -> dict:
     """Search the NeuraDesk knowledge base for a free-text query.
 
     Runs hybrid FAISS + BM25 + cross-encoder retrieval over the global IT/HR
-    runbooks and the given organisation's private knowledge-base documents, and
+    runbooks and the given organisation's documents that are open to everyone, and
     returns the top 3 matching chunks with their source and relevance score.
 
     Args:
@@ -107,7 +109,9 @@ def search_knowledge(query: str, org_id: str) -> dict:
     Returns:
         {"query", "org_id", "results": [{"source", "content", "score"}, ...]}
     """
-    org_chunks = _load_org_chunks(org_id)
+    org_chunks, has_docs = _load_org_chunks(org_id)
+    if has_docs and not org_chunks:
+        return {"query": query, "org_id": org_id, "results": []}
     chunks = get_retriever().search(query, top_k=3, org_chunks=org_chunks or None)
     return {"query": query, "org_id": org_id, "results": [dict(c) for c in chunks]}
 
@@ -197,4 +201,5 @@ def list_ticket_categories() -> dict:
 
 
 if __name__ == "__main__":
+    enable_row_security(engine)
     mcp.run()  # stdio transport by default

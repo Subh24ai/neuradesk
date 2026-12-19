@@ -63,6 +63,7 @@ from api.auth import hash_password  # noqa: E402
 from api.main import app  # noqa: E402
 from api.models import Base, OrganizationModel, UserModel, get_db  # noqa: E402
 from api.models import engine as _app_engine  # noqa: E402
+from api.row_security import _protected, enable_row_security  # noqa: E402
 
 # Tables for the module-level engine (used outside request-scoped DI).
 Base.metadata.create_all(bind=_app_engine)
@@ -77,7 +78,21 @@ def _pin_leave_clock(monkeypatch):
 
 @pytest.fixture(scope="function")
 def db_engine(tmp_path):
-    """Fresh SQLite engine + all tables, dropped and disposed after each test."""
+    """Fresh SQLite engine + all tables, dropped and disposed after each test.
+
+    With TEST_ALL_ON_POSTGRES=1 the same tests use TEST_POSTGRES_URL with row-level
+    security on, which proves that it doesn't get in the way of any endpoint.
+    """
+    if os.environ.get("TEST_ALL_ON_POSTGRES") == "1":
+        engine = create_engine(os.environ["TEST_POSTGRES_URL"])
+        Base.metadata.drop_all(bind=engine)
+        Base.metadata.create_all(bind=engine)
+        assert enable_row_security(engine)
+        yield engine
+        _protected.discard(engine.url)
+        Base.metadata.drop_all(bind=engine)
+        engine.dispose()
+        return
     db_file = tmp_path / "neuradesk_test.db"
     engine = create_engine(
         f"sqlite:///{db_file}",

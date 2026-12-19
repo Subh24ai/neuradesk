@@ -143,10 +143,12 @@ def knowledge_node(state: TicketState) -> TicketState:
     log.info("knowledge_node.start", ticket_id=state.get("ticket_id"), category=category)
 
     org_kb_docs: list[dict] = state.get("org_kb_docs") or []
-    retriever = get_retriever()
-    chunks: list[RetrievedChunk] = retriever.search(
-        query, top_k=3, org_chunks=org_kb_docs or None
-    )
+    chunks: list[RetrievedChunk] = []
+    # Every document of the organisation is hidden from this person: the bundled
+    # sample policies must not answer in their place.
+    all_hidden = bool(state.get("org_has_kb")) and not org_kb_docs and not _cfg.kb_sample_fallback
+    if not all_hidden:
+        chunks = get_retriever().search(query, top_k=3, org_chunks=org_kb_docs or None)
 
     # No results → the KB has no answer for this ticket.
     if not chunks:

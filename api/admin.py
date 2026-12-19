@@ -22,6 +22,7 @@ from fastapi import (
     status,
 )
 from fastapi.responses import StreamingResponse
+from pydantic import ValidationError
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
@@ -42,9 +43,11 @@ from api.models import (
     InviteListResponse,
     InviteModel,
     InviteResponse,
+    KnowledgeAudience,
     KnowledgeDocCreate,
     KnowledgeDocListResponse,
     KnowledgeDocResponse,
+    KnowledgeDocUpdate,
     OrgKnowledgeDocModel,
     TicketCommentModel,
     TicketListResponse,
@@ -54,6 +57,7 @@ from api.models import (
     UserModel,
     get_db,
 )
+from api.row_security import limit_to_org
 from api.usage import usage_summary
 from core.security import scan_document
 
@@ -80,6 +84,7 @@ def _publish_sse(org_id: str, event_data: dict) -> None:
     from api.models import AdminEventModel, SessionLocal
 
     db = SessionLocal()
+    limit_to_org(db, org_id)
     try:
         db.add(AdminEventModel(org_id=org_id, payload=json.dumps(event_data)))
         # Opportunistic prune of old, already-delivered events.
@@ -399,6 +404,8 @@ def create_kb_doc(
         content=req.content,
         source_type="manual",
         security_warning=scan_document(f"{req.title}\n{req.content}"),
+        audience=req.audience,
+        audience_teams=json.dumps(req.teams) if req.teams else None,
     )
     db.add(doc)
     db.commit()
@@ -510,6 +517,8 @@ def _extract_text(filename: str, raw: bytes) -> str:
 async def upload_kb_doc(
     file: UploadFile = File(..., description="PDF, TXT, MD, or DOCX file — max 10 MB"),
     title: str | None = Form(None, max_length=255),
+    audience: str = Form("everyone", description="everyone, admins or teams"),
+    teams: str = Form("", max_length=1100, description="Team names separated by commas, when audience is teams"),
     current_user: UserModel = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> KnowledgeDocResponse:
@@ -517,6 +526,17 @@ async def upload_kb_doc(
     _require_admin(current_user)
     if not current_user.org_id:
         raise HTTPException(status_code=404, detail={"code": "NO_ORG"})
+
+    try:
+        who = KnowledgeAudience.model_validate(
+            {"audience": audience, "teams": [t for t in teams.split(",") if t.strip()]}
+        )
+    except ValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={"error": "Choose who can use this document: everyone, admins, or at least one team.",
+                    "code": "AUDIENCE_INVALID"},
+        ) from exc
 
     filename = (file.filename or "upload").replace("\x00", "")
     title = title.replace("\x00", "") if title else title
@@ -552,6 +572,8 @@ async def upload_kb_doc(
         source_type="upload",
         file_name=filename,
         security_warning=scan_document(f"{doc_title}\n{content}"),
+        audience=who.audience,
+        audience_teams=json.dumps(who.teams) if who.teams else None,
     )
     db.add(doc)
     db.commit()
@@ -583,6 +605,33 @@ def list_kb_docs(
     )
     docs = [KnowledgeDocResponse.model_validate(d) for d in rows]
     return KnowledgeDocListResponse(docs=docs, total=len(docs))
+
+
+@admin_router.patch(
+    "/kb/{doc_id}",
+    response_model=KnowledgeDocResponse,
+    summary="Change who may get answers from a knowledge base document",
+)
+def update_kb_doc(
+    doc_id: str,
+    req: KnowledgeDocUpdate,
+    current_user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> KnowledgeDocResponse:
+    """Set the audience: everyone, admins, or certain teams. Applies to new tickets at once."""
+    _require_admin(current_user)
+    doc = db.get(OrgKnowledgeDocModel, doc_id)
+    if not doc or doc.org_id != current_user.org_id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"error": "Document not found", "code": "KB_DOC_NOT_FOUND"},
+        )
+    doc.audience = req.audience
+    doc.audience_teams = json.dumps(req.teams) if req.teams else None
+    db.commit()
+    db.refresh(doc)
+    log.info("admin.kb_audience_changed", doc_id=doc_id, audience=doc.audience, org_id=current_user.org_id)
+    return KnowledgeDocResponse.model_validate(doc)
 
 
 @admin_router.delete(
@@ -721,6 +770,7 @@ async def _sse_event_stream(org_id: str, start_after_id: int) -> AsyncGenerator[
     idle = 0.0
     while True:
         db = SessionLocal()
+        limit_to_org(db, org_id)
         try:
             rows = (
                 db.query(AdminEventModel)

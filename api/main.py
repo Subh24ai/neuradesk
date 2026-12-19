@@ -37,6 +37,7 @@ from api.a2a import router as a2a_router
 from api.admin import _publish_sse, admin_router
 from api.auth import _decode_token, _revoke_other_sessions, auth_router, get_current_user
 from api.email import send_ticket_notification
+from api.kb_access import readable_docs
 from api.models import (
     MAX_OFFSET,
     Base,
@@ -44,7 +45,6 @@ from api.models import (
     CommentResponse,
     OrganizationModel,
     OrgConfigModel,
-    OrgKnowledgeDocModel,
     SessionLocal,
     TicketCommentModel,
     TicketCreateRequest,
@@ -57,6 +57,7 @@ from api.models import (
     get_db,
 )
 from api.org import escalation_email, has_other_active_admin, org_router
+from api.row_security import enable_row_security, is_active, limit_to_org
 from api.usage import LIMIT_REACHED_MESSAGE, limit_reached, record_usage
 from core.config import get_settings
 from core.dspy_config import configure_dspy
@@ -235,6 +236,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     """
     global langgraph_graph
     Base.metadata.create_all(bind=engine)
+    enable_row_security(engine)
     configure_dspy()
 
     checkpointer_cm = get_checkpointer()
@@ -398,7 +400,7 @@ def health_deep() -> dict:
     all_ok = all(v == "ok" for v in checks.values())
     if not all_ok:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=checks)
-    return {"status": "ok", "checks": checks}
+    return {"status": "ok", "checks": checks, "row_security": "on" if is_active(engine) else "off"}
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -752,6 +754,7 @@ def _load_org_context(db: Session, ticket: TicketModel) -> dict:
     ctx: dict = {
         "org_name": "",
         "org_kb_docs": [],
+        "org_has_kb": False,
         "org_api_url": None,
         "org_api_secret": None,
         # Only for tickets without an organisation; see escalation_email().
@@ -759,12 +762,10 @@ def _load_org_context(db: Session, ticket: TicketModel) -> dict:
         "slack_webhook_url": None,
     }
     if ticket.org_id:
-        kb_rows = (
-            db.query(OrgKnowledgeDocModel)
-            .filter(OrgKnowledgeDocModel.org_id == ticket.org_id)
-            .all()
+        # Only what the employee may read: the AI can't repeat what it never sees.
+        ctx["org_kb_docs"], ctx["org_has_kb"] = readable_docs(
+            db, ticket.org_id, db.get(UserModel, ticket.user_id)
         )
-        ctx["org_kb_docs"] = [{"title": r.title, "content": r.content} for r in kb_rows]
         org_cfg = db.get(OrgConfigModel, ticket.org_id)
         if org_cfg:
             ctx["org_api_url"] = org_cfg.itsm_url or None
@@ -870,6 +871,7 @@ async def _process_ticket(
         ticket = db.get(TicketModel, ticket_id)
         if ticket is None:
             return {"status": "failed"}
+        limit_to_org(db, ticket.org_id)
         owner = db.get(UserModel, ticket.user_id)
         user_email = owner.email if owner else ""
         ctx = _load_org_context(db, ticket)

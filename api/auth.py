@@ -47,6 +47,7 @@ from api.models import (
     check_new_password,
     get_db,
 )
+from api.row_security import limit_to_org
 from core.config import get_settings
 from core.ratelimit import make_limiter
 
@@ -243,6 +244,8 @@ def _active_payload(credentials: HTTPAuthorizationCredentials, db: Session) -> d
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail={"error": "Token has been revoked", "code": "TOKEN_REVOKED"},
         )
+    if user is not None:
+        limit_to_org(db, user.org_id)
     return payload
 
 
@@ -430,6 +433,8 @@ def get_current_user(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail={"error": "Token has been revoked", "code": "TOKEN_REVOKED"},
         )
+    # The rest of this request can only reach the caller's own organisation.
+    limit_to_org(db, user.org_id)
     return user
 
 
