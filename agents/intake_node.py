@@ -132,12 +132,17 @@ def _extract_entities(text: str) -> dict[str, str]:
     if email:
         entities["username"] = email.group()
 
-    span = _find_date_span(text, today)
-    if span:
-        raw, start, end = span
+    found = _find_leave_periods(text, today)
+    if found:
+        raw, periods = found
+        start, end = periods[0]
         entities["date"] = raw
         entities["start_date"] = start.isoformat()
         entities["end_date"] = end.isoformat()
+        if len(periods) > 1:  # e.g. "22 and 29 December": can't be recorded as one leave
+            entities["separate_dates"] = ", ".join(
+                a.isoformat() if a == b else f"{a.isoformat()} to {b.isoformat()}" for a, b in periods
+            )
     entities["leave_type"] = _leave_type(text)
     res = _RESOURCE_RE.search(text)
     if res:
@@ -414,18 +419,136 @@ def _find_date_span(text: str, today: date) -> tuple[str, date, date] | None:
     return raw, start, end
 
 
+# ── Several dates: "29 December and 30 December", "29, 30 and 31 December" ────
+
+_LIST_SEP = r"\s*(?:,\s*(?:and\s+|&\s*|plus\s+)?|\band\s+|&\s*|\bplus\s+)(?:also\s+|then\s+)?(?:on\s+)?"
+_LIST_SEP_RE: re.Pattern[str] = re.compile(_LIST_SEP, re.I)
+_THE_DAY = rf"(?:the\s+)?{_DAY_RE}\b"
+_OPT_YEAR = r"(?:,?\s+20\d{2}\b)?"
+# What may follow a bare day number, so "December 29 and 2 colleagues" isn't read as two dates.
+_DAY_ENDS = r"(?=\s*(?:$|[.,;!?)&–-]|(?:and|plus|to|until|for|off|as|please|because|since|due|if|so|20\d\d)\b))"
+_ANY_DAY = (
+    rf"{_WEEKDAY_PREFIX}(?:{_THE_DAY}\s+(?:of\s+)?{_MONTH_RE}\b{_OPT_YEAR}|{_MONTH_RE}\s+{_DAY_RE}\b{_OPT_YEAR}"
+    rf"|\d{{4}}-\d{{2}}-\d{{2}}|{_THE_DAY}|today|tomorrow"
+    r"|(?:(?:this|next|coming)\s+)?(?:mon|tues|wednes|thurs|fri|satur|sun)day)"
+)
+# "between X and Y" is a range, not a list.
+_BETWEEN_RE: re.Pattern[str] = re.compile(rf"\bbetween\s+({_ANY_DAY})\s+and\s+(?={_ANY_DAY})", re.I)
+# "December 29 and 30", "December 29, 30 and 31, 2026"
+_MONTH_THEN_DAYS_RE: re.Pattern[str] = re.compile(
+    rf"\b(?P<m>{_MONTH_RE})\s+(?P<days>{_DAY_RE}\b(?:{_LIST_SEP}{_THE_DAY}{_DAY_ENDS})+)(?P<y>{_OPT_YEAR})", re.I)
+# "29 and 30 December", "the 29th, 30th and 31st of December 2026"
+_DAYS_THEN_MONTH_RE: re.Pattern[str] = re.compile(
+    rf"\b(?P<days>{_DAY_RE}\b(?:{_LIST_SEP}{_THE_DAY})+)\s+(?:of\s+)?(?P<m>{_MONTH_RE})\b(?P<y>{_OPT_YEAR})", re.I)
+# "29 December and the 30th", "22 December to the 24th"
+_LATER_DAY_RE: re.Pattern[str] = re.compile(
+    rf"\b(?P<first>{_DAY_RE}\s+(?:of\s+)?(?P<m>{_MONTH_RE})\b(?P<y>{_OPT_YEAR})(?:{_LIST_SEP}|{_RANGE_SEP}))"
+    rf"(?:the\s+)?(?P<d>\d{{1,2}}(?:st|nd|rd|th))\b{_DAY_ENDS}", re.I)
+_ENDS_WITH_MONTH_RE: re.Pattern[str] = re.compile(rf"\b{_MONTH_RE}\s+$", re.I)
+
+
+def _spell_out_dates(text: str) -> str:
+    """Give every day in a list its own month: "29 and 30 December" → "29 December and 30 December"."""
+    text = _BETWEEN_RE.sub(r"\1 to ", text)
+    text = re.sub(r"\b(tomorrow\s+and\s+the\s+day\s+after)\b(?!\s+tomorrow)", r"\1 tomorrow", text, flags=re.I)
+
+    def month_first(m: re.Match[str]) -> str:
+        return re.sub(_THE_DAY, lambda d: f"{m['m']} {_day_digits(d.group())}{m['y']}", m["days"], flags=re.I)
+
+    def month_last(m: re.Match[str]) -> str:
+        if _ENDS_WITH_MONTH_RE.search(text[: m.start()]):
+            return m.group()  # "December 29 and 2 January": the 29 belongs to December
+        return re.sub(_THE_DAY, lambda d: f"{_day_digits(d.group())} {m['m']}{m['y']}", m["days"], flags=re.I)
+
+    text = _MONTH_THEN_DAYS_RE.sub(month_first, text)
+    text = _DAYS_THEN_MONTH_RE.sub(month_last, text)
+    while (longer := _LATER_DAY_RE.sub(r"\g<first>\g<d> \g<m>\g<y>", text)) != text:
+        text = longer
+    return text
+
+
+def _day_digits(token: str) -> str:
+    """'the 29th' → '29'."""
+    return re.search(r"\d+", token).group()  # type: ignore[union-attr]
+
+
+def _period_at(text: str, pos: int, previous: date, today: date) -> tuple[int, date, date] | None:
+    """Read a date or range starting exactly at ``pos``: (position after it, start, end)."""
+    for pattern in _DATE_PATTERNS:
+        if m := pattern.match(text, pos):
+            span = _find_date_span(m.group(), previous)
+            return (m.end(), span[1], span[2]) if span else None
+    relative = _RELATIVE_RE.match(text, pos)
+    # "next Monday and next Tuesday": both count from today, not from the date before.
+    from_today = relative and (relative["rel"] or (relative["mod"] or "").lower() in ("this", "next"))
+    first = _date_at(text, pos, today if from_today else previous)
+    if first is None:
+        return None
+    end, after = first[1], first[0].end()
+    if (sep := _SEP_RE.match(text, after)) and (second := _date_at(text, sep.end(), first[1])):
+        end, after = second[1], second[0].end()
+    return after, first[1], end
+
+
+def _is_next_to(end: date, start: date) -> bool:
+    """True when no working day lies between the two dates (Friday and Monday are in a row)."""
+    day = end + timedelta(days=1)
+    while day < start:
+        if day.weekday() < 5:
+            return False
+        day += timedelta(days=1)
+    return True
+
+
+def _find_leave_periods(text: str, today: date) -> tuple[str, list[tuple[date, date]]] | None:
+    """Find the leave dates in text: (matched text, continuous periods in the order written).
+
+    Dates joined by "and", "&" or commas are all read. Days in a row become one period;
+    a working day in between starts another, so no date is ever silently dropped.
+    """
+    text = _spell_out_dates(text)
+    head = _find_date_span(text, today)
+    if head is None:
+        return None
+    raw, start, end = head
+    begin = text.index(raw)
+    after = begin + len(raw)
+    # "29 December and 4-6 January": the range is found first, but the list starts earlier.
+    earliest = _first_date(text, today)
+    if earliest and earliest[0].start() < begin:
+        sep = _LIST_SEP_RE.match(text, earliest[0].end())
+        if sep and _period_at(text, sep.end(), earliest[1], today):
+            begin, after, start, end = earliest[0].start(), earliest[0].end(), earliest[1], earliest[1]
+
+    periods = [(start, end)]
+    while (sep := _LIST_SEP_RE.match(text, after)) and (
+        found := _period_at(text, sep.end(), periods[-1][0], today)
+    ):
+        after, next_start, next_end = found
+        last_start, last_end = periods[-1]
+        if last_start <= next_start <= next_end and last_start <= last_end and _is_next_to(last_end, next_start):
+            periods[-1] = (last_start, max(last_end, next_end))
+        else:
+            periods.append((next_start, next_end))
+    return text[begin:after], periods
+
+
 def parse_leave_dates(text: str, today: date | None = None) -> tuple[str, str] | None:
-    """Return (start, end) ISO dates for the first date or range in text, or None.
+    """Return (start, end) ISO dates of the one continuous leave period in text, or None.
 
     Args:
         text: Ticket text, e.g. "leave from 22 December to 24 December".
         today: Reference date for dates without a year (defaults to today, UTC).
 
     Returns:
-        Tuple of ISO date strings, or None when the text names no date.
+        Tuple of ISO date strings, or None when the text names no date or several
+        separate periods.
     """
-    span = _find_date_span(text, today or datetime.now(UTC).date())
-    return (span[1].isoformat(), span[2].isoformat()) if span else None
+    found = _find_leave_periods(text, today or datetime.now(UTC).date())
+    if found is None or len(found[1]) != 1:
+        return None
+    start, end = found[1][0]
+    return start.isoformat(), end.isoformat()
 
 
 # ── Priority assignment ───────────────────────────────────────────────────────

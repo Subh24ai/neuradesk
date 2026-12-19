@@ -277,6 +277,18 @@ def _leave_gate(state: TicketState, entities: dict[str, str]) -> TicketState | N
             ),
             "status": "escalated",
         }
+    if separate := entities.get("separate_dates"):
+        dates = ", ".join(" to ".join(_fmt_day(d) for d in part.split(" to ")) for part in separate.split(", "))
+        return {
+            **state,
+            "escalated": True,
+            "escalation_reason": (
+                f"You asked for separate leave dates ({dates}), which can't be recorded together "
+                "automatically. Nothing has been recorded yet; a support agent will follow up. "
+                "You can also send one request for each date."
+            ),
+            "status": "escalated",
+        }
     problem = _leave_date_problem(start, end or start)
     if problem:
         return {
