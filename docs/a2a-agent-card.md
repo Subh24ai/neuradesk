@@ -21,10 +21,8 @@ natural-language IT/HR queries to receive grounded, knowledge-base-backed answer
     "stateTransitionHistory": false
   },
   "authentication": {
-    "schemes": ["none"]
+    "schemes": ["bearer"]
   },
-  // authentication: none — internal network only.
-  // Production: add mTLS or API key per A2A spec section 8.
   "defaultInputModes": ["text/plain"],
   "defaultOutputModes": ["text/plain"],
   "skills": [
@@ -56,10 +54,28 @@ natural-language IT/HR queries to receive grounded, knowledge-base-backed answer
 | `version` | string | Semantic version of this agent implementation |
 | `capabilities.streaming` | bool | `true` — `/tasks/sendSubscribe` is supported |
 | `capabilities.pushNotifications` | bool | `false` — push callbacks are not implemented |
-| `authentication.schemes` | array | `["none"]` — no auth required (internal network agent) |
+| `authentication.schemes` | array | `["bearer"]` — the task endpoints need the API key; the card itself is public |
 | `skills[0].id` | string | Stable skill identifier for orchestrators to reference |
 
 ---
+
+## Authentication
+
+Both task endpoints need the header `Authorization: Bearer <A2A_API_KEY>`. Set `A2A_API_KEY` in the server's environment.
+
+| Response | Meaning |
+|---|---|
+| `401` | Wrong key |
+| `403` | No key sent |
+| `503` `A2A_NOT_CONFIGURED` | The server has no `A2A_API_KEY`, so the feature is off |
+| `400` `INVALID_JSON` | The body isn't a JSON object |
+
+## What it can answer
+
+- Answers come from the bundled sample policies only. A company's own documents are never used, because the caller isn't signed in to a company.
+- If nothing matches, the task is `completed` with the text "No answer found in the knowledge base."
+- A question that looks like a prompt-injection attempt is `completed` with "This question can't be answered automatically.", without asking the AI.
+- The agent only answers. It can't run actions such as a password reset.
 
 ## Endpoints
 
@@ -118,9 +134,9 @@ Submit a query and block until the answer is ready.
   "metadata": {
     "chunks_retrieved": 3,
     "sources": [
-      "kb/password-reset-runbook.md",
-      "kb/it-self-service-portal.md",
-      "kb/active-directory-policy.md"
+      "password-reset-runbook.md",
+      "password-reset-runbook.md",
+      "access-provisioning-runbook.md"
     ]
   }
 }
@@ -154,7 +170,9 @@ data: {"id": "...", "status": {"state": "completed", "timestamp": "..."}, "final
 2. **`artifact`** — Carries the resolution text and source metadata.
 3. **`completed`** — Final event; `"final": true` signals end of stream.
 
-On empty query or retrieval error the sequence is:
+At most 10 streams run at once (`A2A_MAX_CONCURRENT_SUBSCRIPTIONS`); more get `503` `SUBSCRIBE_OVERLOADED`.
+
+On an empty query, an error or no answer within 30 seconds (`A2A_QUERY_TIMEOUT_SECONDS`) the sequence is:
 
 ```
 data: {"id": "...", "status": {"state": "working", ...}}
@@ -177,9 +195,10 @@ data: {"id": "...", "status": {"state": "failed", ...}, "final": true}
 ## Integration example (Python)
 
 ```python
-import httpx, json
+import httpx, json, os
 
 BASE = "http://localhost:8000"
+HEADERS = {"Authorization": f"Bearer {os.environ['A2A_API_KEY']}"}
 
 # 1. Discover the agent
 card = httpx.get(f"{BASE}/.well-known/agent.json").json()
@@ -192,11 +211,11 @@ task = {
         "parts": [{"type": "text", "text": "How do I apply for annual leave?"}],
     }
 }
-result = httpx.post(f"{BASE}/tasks/send", json=task).json()
+result = httpx.post(f"{BASE}/tasks/send", json=task, headers=HEADERS, timeout=60).json()
 print(result["artifacts"][0]["parts"][0]["text"])
 
 # 3. Streaming query
-with httpx.stream("POST", f"{BASE}/tasks/sendSubscribe", json=task) as resp:
+with httpx.stream("POST", f"{BASE}/tasks/sendSubscribe", json=task, headers=HEADERS, timeout=60) as resp:
     for line in resp.iter_lines():
         if line.startswith("data:"):
             event = json.loads(line[5:].strip())

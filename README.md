@@ -24,12 +24,13 @@ NeuraDesk routes every incoming ticket through four specialized LangGraph agents
 ```mermaid
 graph TD
     EMP([Employee]) -->|text or screenshot| API[Web app + FastAPI<br/>JWT sign-in · saves the ticket as pending]
-    API <--> DB[(PostgreSQL<br/>all data kept per company)]
+    API <--> DB[(PostgreSQL<br/>row-level security per company<br/>activity log)]
     API -->|WebSocket or background worker<br/>claims the ticket once| B
+    API -->|daily AI limit reached| F
 
     subgraph GRAPH["LangGraph workflow: shared TicketState, every node traced in LangSmith"]
         B[1 · Intake Agent<br/>screenshot reading · DSPy triage into 9 categories<br/>priority · dates and entities · injection guard]
-        C[2 · Knowledge Agent<br/>searches the org's policies · cross-encoder reranking<br/>LLM answer, or 'not covered']
+        C[2 · Knowledge Agent<br/>searches the policies this person may use · reranking<br/>LLM answer, checked, or 'not covered']
         D[3 · Action Agent]
         S{Safety checks}
         GATE{Destructive?<br/>revoke access · lock · delete account}
@@ -42,6 +43,8 @@ graph TD
         S -->|not covered · low confidence · about someone else<br/>privileged access · leave dates missing, past or too long| F
     end
 
+    LLM[AI model<br/>a backup takes over if it fails] -.- B
+    LLM -.- C
     B -.->|several requests in one ticket:<br/>the others become new tickets| API
     S -->|policy question answered<br/>no API call| E
     GATE -->|no| ENT[The company's own IT/HR system<br/>or the shared default]
@@ -260,11 +263,12 @@ neuradesk/
 │   ├── knowledge_node.py# FAISS + BM25 retrieval + cross-encoder reranking
 │   ├── action_node.py   # Enterprise API dispatch + destructive-action gate
 │   └── escalation_node.py # Human handoff with full state
-├── api/                 # FastAPI app — auth, ticket routes, WebSocket stream, admin SSE
-├── core/                # settings, LLM factory, DSPy config, injection guard, secret encryption, outbound address checks
+├── api/                 # FastAPI app — auth, tickets, live streams, document access, row-level security, activity log
+├── core/                # settings, LLM and backup models, error alerts, DSPy config, injection guard, secret encryption, outbound address checks
 ├── notifications/       # Slack incoming-webhook alerts
 ├── storage/             # GCS image upload utility
-├── services/            # Mock ITSM/HR endpoints + async JSON-lines audit log
+├── services/            # Mock ITSM/HR endpoints, repeat protection, async JSON-lines audit log
+├── scripts/             # Database migration, usage limits, test alert
 ├── rag/                 # Retriever (FAISS + BM25 + cross-encoder)
 ├── dspy_modules/        # DSPy signatures and compiled classifiers
 ├── tracing/             # LangSmith @traceable helpers, trace URL utilities
