@@ -120,10 +120,15 @@ def build_initial_state(
     support_email: str | None = None,
     user_email: str | None = None,
     slack_webhook_url: str | None = None,
+    ticket_id: str | None = None,
 ) -> TicketState:
-    """Construct a blank TicketState ready to be fed into the graph."""
+    """Construct a blank TicketState ready to be fed into the graph.
+
+    Pass the stored ticket's ID: the IDs of its actions are built from it, so they
+    must be the same each time the ticket is run.
+    """
     return {  # type: ignore[return-value]
-        "ticket_id": str(uuid.uuid4()),
+        "ticket_id": ticket_id or str(uuid.uuid4()),
         "user_id": user_id,
         "created_at": datetime.now(UTC),
         "trace_id": str(uuid.uuid4()),

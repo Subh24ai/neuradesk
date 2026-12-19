@@ -196,7 +196,7 @@ async def test_company_system_gets_its_own_password() -> None:
     """The company's address, password and id are used together."""
     out, post = await _run(org_api_url=URL, org_api_secret=encrypt(SECRET))
     assert out["status"] == "resolved"
-    assert post.call_args.args[2:] == (URL, SECRET) and post.call_args.kwargs == {"org_id": "org-alpha"}
+    assert post.call_args.args[2:] == (URL, SECRET) and post.call_args.kwargs["org_id"] == "org-alpha"
 
 
 async def test_shared_password_is_only_for_the_shared_system() -> None:

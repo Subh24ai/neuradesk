@@ -882,6 +882,7 @@ async def _process_ticket(
             org_id=ticket.org_id,
             raw_image_b64=ticket.raw_image_b64,
             user_email=user_email,
+            ticket_id=ticket_id,
             **ctx,
         )
         if resume_confirmed:

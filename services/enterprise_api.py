@@ -24,6 +24,7 @@ from pydantic import BaseModel
 
 from services.audit_log import log_audit
 from services.iam_api import router as iam_router
+from services.idempotency import idempotency_middleware
 
 load_dotenv()
 
@@ -45,6 +46,9 @@ app = FastAPI(
 # Mount the destructive IAM endpoints (/iam/*) on the same app/base URL so the
 # action node reaches them via the existing ENTERPRISE_API_BASE_URL.
 app.include_router(iam_router)
+
+# A repeated call (same Idempotency-Key) returns the first answer instead of acting again.
+app.middleware("http")(idempotency_middleware)
 
 
 # ── Auth dependency ───────────────────────────────────────────────────────────
