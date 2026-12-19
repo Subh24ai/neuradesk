@@ -40,6 +40,7 @@ _RULES: dict[str, tuple[str | None, str]] = {
     "org_knowledge_docs": (f"org_id = {_ORG}", "SELECT, INSERT, UPDATE, DELETE"),
     "invites": (f"org_id = {_ORG}", "SELECT, INSERT, UPDATE, DELETE"),
     "admin_events": (f"org_id = {_ORG}", "SELECT, INSERT, DELETE"),
+    "audit_events": (f"org_id = {_ORG}", "SELECT, INSERT"),  # entries can't be changed or removed
     # No org_id of their own: they follow the ticket or user they belong to.
     "ticket_comments": ("ticket_id IN (SELECT id FROM tickets)", "SELECT, INSERT, UPDATE, DELETE"),
     "user_sessions": ("user_id IN (SELECT id FROM users)", "SELECT, INSERT, UPDATE, DELETE"),

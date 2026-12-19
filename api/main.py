@@ -33,6 +33,7 @@ from sqlalchemy.orm import Session
 from agents.escalation_node import escalation_node
 from agents.graph import build_graph, build_initial_state, get_checkpointer
 from agents.graph import graph as langgraph_graph
+from api import audit
 from api.a2a import router as a2a_router
 from api.admin import _publish_sse, admin_router
 from api.auth import _decode_token, _revoke_other_sessions, auth_router, get_current_user
@@ -59,6 +60,7 @@ from api.models import (
 from api.org import escalation_email, has_other_active_admin, org_router
 from api.row_security import enable_row_security, is_active, limit_to_org
 from api.usage import LIMIT_REACHED_MESSAGE, limit_reached, record_usage
+from core.alerts import install_alerts
 from core.config import get_settings
 from core.dspy_config import configure_dspy
 from core.llm import has_key
@@ -144,7 +146,7 @@ def _recover_stale_tickets() -> None:
         for ticket in stale:
             ticket.status = "failed"
             ticket.escalation_reason = _FAILED_MESSAGE
-            log.warning("stale_ticket_recovery.recovered", ticket_id=ticket.id)
+            log.error("stale_ticket_recovery.recovered", ticket_id=ticket.id)
         if stale:
             db.commit()
     except Exception:
@@ -162,6 +164,11 @@ async def _stale_ticket_recovery_loop() -> None:
             _recover_stale_tickets()
         except Exception:
             log.exception("stale_ticket_recovery.loop_error")
+        try:
+            with SessionLocal() as db:
+                audit.delete_old_entries(db, _cfg.audit_retention_days)
+        except Exception:
+            log.exception("audit.cleanup_error")
 
 
 async def _faiss_reload_loop() -> None:
@@ -235,6 +242,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     Shutdown: cancel recovery loop, release checkpointer connection.
     """
     global langgraph_graph
+    install_alerts()
     Base.metadata.create_all(bind=engine)
     enable_row_security(engine)
     configure_dspy()
@@ -339,6 +347,19 @@ async def _security_headers(request: Request, call_next: Callable[[Request], Awa
     if request.headers.get("x-forwarded-proto", request.url.scheme) == "https":
         response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
     return response
+
+
+@app.exception_handler(Exception)
+async def _unexpected_error(request: Request, exc: Exception) -> JSONResponse:
+    """Log (and so alert about) any error no endpoint handled; show the user no detail."""
+    # The route's pattern, not the address: addresses can hold IDs and tokens.
+    route = getattr(request.scope.get("route"), "path", "unknown")
+    log.error("http.unexpected_error", route=route, exc_type=type(exc).__name__)
+    return JSONResponse(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        content={"detail": {"error": "Something went wrong on our side. Please try again in a minute.",
+                            "code": "INTERNAL_ERROR"}},
+    )
 
 
 app.state.limiter = limiter
@@ -654,7 +675,9 @@ async def confirm_action(
             detail={"error": "Ticket is not awaiting confirmation", "code": "INVALID_TICKET_STATUS"},
         )
 
-    db.commit()  # release this request's connection while the action runs
+    audit.record(db, "action.confirmed", org_id=ticket.org_id, actor=current_user,
+                 ticket_id=ticket_id, intent=ticket.intent or ticket.category)
+    db.commit()  # also releases this request's connection while the action runs
     await _process_ticket(ticket_id, resume_confirmed=True)
 
     db.expire_all()  # _process_ticket committed through its own session
@@ -695,6 +718,8 @@ def cancel_action(
     ticket.status = "cancelled"
     ticket.escalation_reason = None
     ticket.resolution = "You cancelled this request. Nothing was changed."
+    audit.record(db, "action.cancelled", org_id=ticket.org_id, actor=current_user,
+                 ticket_id=ticket_id, intent=ticket.intent or ticket.category)
     db.commit()
     db.refresh(ticket)
 
@@ -958,6 +983,10 @@ async def _process_ticket(
         ticket.assignee_group = final_state.get("assignee_group")
         ticket.priority = final_state.get("priority")
         ticket.trace_url = trace_url
+        if str(final_state.get("action_taken") or "").endswith("_executed"):
+            # Recorded even if a later step failed: the IT/HR system was already changed.
+            audit.record(db, "action.done", org_id=ticket.org_id, target=user_email or None,
+                         ticket_id=ticket_id, intent=final_state.get("intent"))
         if resume_confirmed and not failed_reason and owner is not None:
             note = _end_sign_in(db, owner, final_state)
             if note:

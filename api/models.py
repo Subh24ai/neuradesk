@@ -329,6 +329,25 @@ class AdminEventModel(Base):
     )
 
 
+class AuditEventModel(Base):
+    """One entry of an organisation's audit log (see api/audit.py)."""
+
+    __tablename__ = "audit_events"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    org_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
+    # The email is copied so the entry still names the person if the account changes.
+    actor_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    actor_email: Mapped[str] = mapped_column(String(255), nullable=False)
+    action: Mapped[str] = mapped_column(String(50), nullable=False)
+    target: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    detail: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, index=True,
+        default=lambda: datetime.now(UTC),
+    )
+
+
 # ── DB session dependency ─────────────────────────────────────────────────────
 
 def get_db() -> Generator[Session, None, None]:
@@ -707,6 +726,34 @@ class KnowledgeDocListResponse(BaseModel):
     """List of org KB documents."""
 
     docs: list[KnowledgeDocResponse]
+    total: int
+
+
+# ── Audit log schemas ─────────────────────────────────────────────────────────
+
+class AuditEventResponse(UTCResponse):
+    """One audit log entry."""
+
+    id: int
+    actor_email: str
+    action: str
+    target: str | None = None
+    detail: dict[str, Any] = Field(default_factory=dict)
+    created_at: datetime
+
+    model_config = {"from_attributes": True}
+
+    @field_validator("detail", mode="before")
+    @classmethod
+    def _detail_from_json(cls, value: Any) -> Any:
+        """The database keeps it as JSON text."""
+        return json.loads(value) if isinstance(value, str) else value or {}
+
+
+class AuditListResponse(BaseModel):
+    """One page of the audit log, newest first."""
+
+    events: list[AuditEventResponse]
     total: int
 
 

@@ -109,6 +109,15 @@ class Settings(BaseSettings):
     # without it) or off. See api/row_security.py.
     db_row_security: Literal["auto", "required", "off"] = "auto"
 
+    # ── Audit log and error alerts ────────────────────────────────────────
+    # Days to keep audit log entries (0 → forever).
+    audit_retention_days: int = 365
+    # Where errors are reported to whoever runs NeuraDesk (empty → nowhere).
+    alert_email: str = ""
+    alert_slack_webhook_url: str = ""
+    # The same error is reported at most once in this many minutes.
+    alert_repeat_minutes: int = 15
+
     # ── Admin SSE ─────────────────────────────────────────────────────────
     admin_sse_queue_size: int = 64
 

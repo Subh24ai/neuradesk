@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from api import audit
 from api.auth import _revoke_other_sessions, get_current_user
 from api.models import (
     MemberResponse,
@@ -150,6 +151,7 @@ def update_org_settings(
         cfg.slack_webhook_url = encrypt(req.slack_webhook_url) if req.slack_webhook_url else None
     if "support_email" in sent:
         cfg.support_email = req.support_email
+    audit.record(db, "settings.changed", org_id=org_id, actor=current_user, fields=sorted(sent))
     db.commit()
     log.info("org.settings_updated", org_id=org_id, fields=sorted(sent), by=current_user.id)
     return _settings_response(db, org_id)
@@ -204,6 +206,7 @@ def regenerate_invite(
             detail={"error": "Organisation not found", "code": "ORG_NOT_FOUND"},
         )
     org.invite_code = secrets.token_urlsafe(12)
+    audit.record(db, "invite_code.regenerated", org_id=org.id, actor=current_user)
     db.commit()
     log.info("org.invite_regenerated", org_id=org.id)
     return OrgResponse(
@@ -288,9 +291,18 @@ def update_member(
             detail={"error": "Your organisation needs at least one active admin", "code": "LAST_ADMIN"},
         )
 
-    member.role = new_role
-    if "team" in req.model_fields_set:
-        member.team = req.team
+    new_team = req.team if "team" in req.model_fields_set else member.team
+    changes = {
+        "member.role": (member.role, new_role),
+        "member.team": (member.team, new_team),
+        "member.access": ("active" if member.is_active else "deactivated",
+                          "active" if new_active else "deactivated"),
+    }
+    for action, (before, after) in changes.items():
+        if before != after:
+            audit.record(db, action, org_id=current_user.org_id, actor=current_user, target=member.email,
+                         before=before, after=after)
+    member.role, member.team = new_role, new_team
     deactivating = member.is_active and not new_active
     member.is_active = new_active
     revoked = _revoke_other_sessions(db, member.id, keep_jti=None) if deactivating else 0

@@ -26,6 +26,7 @@ from pydantic import ValidationError
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
+from api import audit
 from api.auth import (
     STREAM_SCOPE,
     STREAM_TOKEN_TTL_SECONDS,
@@ -36,6 +37,9 @@ from api.auth import (
 from api.email import send_admin_reply
 from api.models import (
     MAX_OFFSET,
+    AuditEventModel,
+    AuditEventResponse,
+    AuditListResponse,
     CommentCreate,
     CommentListResponse,
     CommentResponse,
@@ -290,6 +294,10 @@ def resolve_ticket(
             ticket.resolution = req.admin_note
     ticket.resolved_by = current_user.id
     ticket.updated_at = datetime.now(UTC)
+    owner = db.get(UserModel, ticket.user_id)
+    audit.record(db, "ticket.updated", org_id=ticket.org_id, actor=current_user,
+                 target=owner.email if owner else None, ticket_id=ticket.id, status=req.status,
+                 replied=new_reply or None)
     db.commit()
     db.refresh(ticket)
 
@@ -331,6 +339,9 @@ def add_comment(
         is_admin_note=True,
     )
     db.add(comment)
+    owner = db.get(UserModel, ticket.user_id)
+    audit.record(db, "ticket.comment", org_id=ticket.org_id, actor=current_user,
+                 target=owner.email if owner else None, ticket_id=ticket_id)
     db.commit()
     db.refresh(comment)
     _email_owner(tasks, db, ticket, current_user, comment.content, resolved=False)
@@ -380,7 +391,40 @@ def list_comments(
     return CommentListResponse(comments=comments, total=len(comments))
 
 
+# ── Audit log ─────────────────────────────────────────────────────────────────
+
+@admin_router.get("/audit", response_model=AuditListResponse, summary="Who did what in the organisation (admin only)")
+def list_audit_events(
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0, le=MAX_OFFSET),
+    action: str | None = Query(None, max_length=50, description="Only actions starting with this, e.g. 'kb.'"),
+    search: str | None = Query(None, alias="q", max_length=200, description="Part of a person's email or of the target"),
+    current_user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> AuditListResponse:
+    """Return audit log entries, newest first. There is no way to change or delete them here."""
+    _require_admin(current_user)
+    if not current_user.org_id:
+        raise HTTPException(status_code=404, detail={"code": "NO_ORG"})
+    query = db.query(AuditEventModel).filter(AuditEventModel.org_id == current_user.org_id)
+    if action:
+        query = query.filter(AuditEventModel.action.startswith(action, autoescape=True))
+    if search and search.strip():
+        term = search.strip()
+        query = query.filter(or_(AuditEventModel.actor_email.icontains(term, autoescape=True),
+                                 AuditEventModel.target.icontains(term, autoescape=True)))
+    rows = query.order_by(AuditEventModel.id.desc()).offset(offset).limit(limit).all()
+    return AuditListResponse(events=[AuditEventResponse.model_validate(r) for r in rows], total=query.count())
+
+
 # ── Per-org knowledge base ────────────────────────────────────────────────────
+
+def _record_kb(db: Session, action: str, doc: OrgKnowledgeDocModel, admin: UserModel) -> None:
+    """Audit entry for a new document or a change of who can use it."""
+    teams = json.loads(doc.audience_teams) if doc.audience_teams else None
+    audit.record(db, action, org_id=doc.org_id, actor=admin, target=doc.title,
+                 audience=doc.audience, teams=teams, warning=bool(doc.security_warning) or None)
+
 
 @admin_router.post(
     "/kb",
@@ -408,6 +452,7 @@ def create_kb_doc(
         audience_teams=json.dumps(req.teams) if req.teams else None,
     )
     db.add(doc)
+    _record_kb(db, "kb.added", doc, current_user)
     db.commit()
     db.refresh(doc)
     log.info("admin.kb_doc_created", doc_id=doc.id, org_id=current_user.org_id)
@@ -576,6 +621,7 @@ async def upload_kb_doc(
         audience_teams=json.dumps(who.teams) if who.teams else None,
     )
     db.add(doc)
+    _record_kb(db, "kb.added", doc, current_user)
     db.commit()
     db.refresh(doc)
     log.info("admin.kb_doc_uploaded", doc_id=doc.id, filename=filename, org_id=current_user.org_id)
@@ -628,6 +674,7 @@ def update_kb_doc(
         )
     doc.audience = req.audience
     doc.audience_teams = json.dumps(req.teams) if req.teams else None
+    _record_kb(db, "kb.audience", doc, current_user)
     db.commit()
     db.refresh(doc)
     log.info("admin.kb_audience_changed", doc_id=doc_id, audience=doc.audience, org_id=current_user.org_id)
@@ -654,6 +701,7 @@ def delete_kb_doc(
             detail={"error": "Document not found", "code": "KB_DOC_NOT_FOUND"},
         )
     db.delete(doc)
+    audit.record(db, "kb.deleted", org_id=doc.org_id, actor=current_user, target=doc.title)
     db.commit()
     log.info("admin.kb_doc_deleted", doc_id=doc_id, org_id=current_user.org_id)
 
@@ -684,6 +732,8 @@ def create_invite(
         expires_at=datetime.now(UTC) + timedelta(days=req.expires_days),
     )
     db.add(invite)
+    audit.record(db, "invite.created", org_id=current_user.org_id, actor=current_user, target=invite.note,
+                 expires_days=req.expires_days)
     db.commit()
     db.refresh(invite)
     log.info("admin.invite_created", invite_id=invite.id, org_id=current_user.org_id)
@@ -750,6 +800,7 @@ def revoke_invite(
             detail={"error": "Cannot revoke a used invite", "code": "INVITE_ALREADY_USED"},
         )
     db.delete(invite)
+    audit.record(db, "invite.revoked", org_id=invite.org_id, actor=current_user, target=invite.note)
     db.commit()
     log.info("admin.invite_revoked", invite_id=invite_id, org_id=current_user.org_id)
 

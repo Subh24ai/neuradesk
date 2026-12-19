@@ -41,6 +41,11 @@ def _is_production() -> bool:
     return os.getenv("APP_ENV", "development") == "production"
 
 
+def _smtp_ready() -> bool:
+    """True when real emails can be sent."""
+    return bool(_SMTP_HOST() and _SMTP_USER() and _SMTP_PASS())
+
+
 def _send(to: str, subject: str, text_body: str, html_body: str, *, required: bool = False) -> None:
     """Send a MIME email via SMTP STARTTLS.
 
