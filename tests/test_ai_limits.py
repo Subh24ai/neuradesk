@@ -1,0 +1,258 @@
+"""Backup AI models, usage counting and the daily limit per organisation."""
+
+from datetime import timedelta
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+import api.main as main_mod
+from api.models import (
+    Base,
+    OrganizationModel,
+    OrgConfigModel,
+    OrgUsageModel,
+    TicketModel,
+    UserModel,
+)
+from api.usage import LIMIT_REACHED_MESSAGE, _today, limit_reached, record_usage, usage_summary
+from core import llm
+from core.llm import Model, models, with_fallback
+from core.usage import Meter, add_tokens, metered
+
+A, B, C = Model("groq", "a"), Model("groq", "b"), Model("openai", "c")
+
+
+class ApiError(Exception):
+    def __init__(self, status_code: int, message: str = "") -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+@pytest.fixture(autouse=True)
+def _fresh(monkeypatch):
+    llm._paused_until.clear()
+    waits: list[float] = []
+    monkeypatch.setattr("core.llm_retry.time.sleep", waits.append)
+    return waits
+
+
+def _run(behaviour: dict, candidates=(A, B, C)):
+    """Call with_fallback; behaviour maps a model to a value or an error. Returns (answer, asked)."""
+    asked = []
+
+    def call(model):
+        asked.append(model)
+        result = behaviour[model]
+        if isinstance(result, list):
+            result = result.pop(0) if len(result) > 1 else result[0]
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    return with_fallback(call, list(candidates)), asked
+
+
+@pytest.mark.parametrize("error", [
+    ApiError(500), ApiError(503), ApiError(401), ApiError(404), ApiError(413), TimeoutError.__new__(TimeoutError),
+    ApiError(400, "The model `x` has been decommissioned"),
+    ApiError(429, "Please try again in 7m12s"),
+])
+def test_moves_to_the_next_model(error):
+    if isinstance(error, TimeoutError):
+        error = type("APITimeoutError", (Exception,), {})()
+    assert _run({A: error, B: "answer"}) == ("answer", [A, B])
+
+
+def test_our_own_mistake_is_not_hidden():
+    with pytest.raises(ApiError):
+        _run({A: ApiError(400, "bad request"), B: "answer"})
+
+
+def test_short_wait_stays_on_the_main_model(_fresh):
+    answer, asked = _run({A: [ApiError(429, "try again in 1s"), "ok"], B: "other"})
+    assert answer == "ok" and asked == [A, A]
+    assert sum(_fresh) < 4
+
+
+def test_failed_model_is_skipped_for_a_while(monkeypatch):
+    _run({A: ApiError(503), B: "x"})
+    assert _run({A: "back", B: "x"}) == ("x", [B])
+    llm._paused_until[A] = 0.0  # the pause is over
+    assert _run({A: "back", B: "x"}) == ("back", [A])
+
+
+def test_all_limited_waits_for_the_one_free_soonest(_fresh):
+    answer, asked = _run({
+        A: ApiError(429, "try again in 12m"),
+        B: [ApiError(429, "try again in 9s"), ApiError(429, "try again in 9s"), "ok"],
+    }, (A, B))
+    assert answer == "ok" and asked[-1] == B
+    assert 9 <= sum(_fresh) <= 25
+
+
+def test_everything_down_raises_the_error():
+    with pytest.raises(ApiError):
+        _run({A: ApiError(500), B: ApiError(500), C: ApiError(500)})
+    assert _run({A: "ok"}, (A, B, C))[0] == "ok"  # all paused: still tries
+
+
+def test_backup_list(monkeypatch):
+    monkeypatch.setenv("LLM_PROVIDER", "groq")
+    monkeypatch.setenv("GROQ_MODEL", "openai/gpt-oss-20b")
+    monkeypatch.setenv("GROQ_API_KEY", "k")
+    monkeypatch.setattr(llm._cfg, "llm_fallback_models", None)
+    assert [str(m) for m in models()] == ["groq:openai/gpt-oss-20b", "groq:openai/gpt-oss-120b"]
+    monkeypatch.setattr(llm._cfg, "llm_fallback_models", "")
+    assert len(models()) == 1
+    # no OpenAI key, unknown provider and a repeat of the main model are left out
+    monkeypatch.setattr(llm._cfg, "llm_fallback_models", "openai, nope:x, groq, groq:other")
+    assert [str(m) for m in models()] == ["groq:openai/gpt-oss-20b", "groq:other"]
+    monkeypatch.setenv("OPENAI_API_KEY", "k")
+    assert "openai:gpt-4o-mini" in [str(m) for m in models()]
+
+
+def test_triage_uses_the_backup_model(monkeypatch):
+    """The classifier runs on the second model when the first one fails."""
+    import dspy
+
+    from dspy_modules import triage
+
+    monkeypatch.setattr(llm, "models", lambda: [A, B])
+    monkeypatch.setattr(triage, "primary_model", lambda: A)
+    backup = object()
+    monkeypatch.setattr(triage, "lm_for", lambda m: backup)
+
+    def classifier(ticket_text):
+        if dspy.settings.lm is not backup:
+            raise ApiError(503)
+        return dspy.Prediction(category="password_reset", confidence=0.9, reasoning="")
+
+    monkeypatch.setattr(triage, "_get_classifier", lambda: classifier)
+    assert triage.classify("reset my password") == ("password_reset", 0.9)
+    assert dspy.settings.lm is not backup
+
+
+def test_meter_counts_only_inside_the_block():
+    add_tokens(5)
+    with metered() as m:
+        add_tokens(10)
+        add_tokens(MagicMock())
+        add_tokens(None)
+    add_tokens(5)
+    assert (m.tokens, m.calls) == (10, 1)
+
+
+def test_dspy_calls_are_counted():
+    from core.dspy_config import _History
+
+    history = _History()
+    with metered() as m:
+        for _ in range(30):
+            history.append({"usage": {"total_tokens": 7}})
+    assert m.tokens == 210 and len(history) == 20
+
+
+# ── Limit per organisation ────────────────────────────────────────────────────
+
+
+@pytest.fixture
+def db_factory(tmp_path, monkeypatch):
+    engine = create_engine(f"sqlite:///{tmp_path}/u.db", connect_args={"check_same_thread": False})
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine)
+    monkeypatch.setattr(main_mod, "SessionLocal", factory)
+    monkeypatch.setattr("api.models.SessionLocal", factory)
+    with factory() as db:
+        for org in ("org-a", "org-b"):
+            db.add(OrganizationModel(id=org, name=org, slug=org, invite_code=org))
+            db.add(UserModel(id=f"u-{org}", email=f"u@{org}.com", hashed_password="x", org_id=org,
+                             is_verified=True))
+            db.add(TicketModel(id=f"t-{org}", user_id=f"u-{org}", org_id=org, raw_text="hi", status="processing"))
+        db.commit()
+    return factory
+
+
+def test_usage_adds_up_per_day_and_resets(db_factory):
+    with db_factory() as db:
+        db.add(OrgConfigModel(org_id="org-a", daily_token_limit=100))
+        db.add(OrgUsageModel(org_id="org-a", day=_today() - timedelta(days=1), tokens=999, ai_calls=1))
+        db.commit()
+        assert not limit_reached(db, "org-a")  # yesterday doesn't count
+        record_usage(db, "org-a", Meter(tokens=60, calls=2))
+        assert not limit_reached(db, "org-a")
+        record_usage(db, "org-a", Meter(tokens=60, calls=1))
+        assert limit_reached(db, "org-a") and not limit_reached(db, "org-b")
+        assert usage_summary(db, "org-a")["tokens_today"] == 120
+        db.get(OrgConfigModel, "org-a").daily_token_limit = 0  # no limit
+        assert not limit_reached(db, "org-a")
+
+
+def _graph(tokens: int):
+    """A stand-in graph whose node (on a worker thread, like the real ones) uses tokens."""
+    import asyncio
+
+    async def astream(state, **_):
+        await asyncio.to_thread(add_tokens, tokens)
+        yield {"action_node": {**state, "status": "resolved", "resolution": "done"}}
+
+    return MagicMock(astream=astream)
+
+
+async def test_a_ticket_is_charged_to_its_organisation(db_factory, monkeypatch):
+    monkeypatch.setattr(main_mod, "langgraph_graph", _graph(1234))
+    await main_mod._process_ticket("t-org-a")
+    with db_factory() as db:
+        assert usage_summary(db, "org-a")["tokens_today"] == 1234
+        assert usage_summary(db, "org-b")["tokens_today"] == 0
+
+
+async def test_over_the_limit_goes_to_a_person_without_ai(db_factory, monkeypatch):
+    with db_factory() as db:
+        db.add(OrgConfigModel(org_id="org-a", daily_token_limit=10))
+        record_usage(db, "org-a", Meter(tokens=10, calls=1))
+    monkeypatch.setattr(main_mod, "langgraph_graph", _graph(50))
+    seen = AsyncMock()
+    result = await main_mod._process_ticket("t-org-a", on_node=seen)
+    assert result["status"] == "escalated"
+    assert result["escalation_reason"] == LIMIT_REACHED_MESSAGE
+    assert seen.await_args.args[0] == "escalation_node"
+    assert (await main_mod._process_ticket("t-org-b"))["status"] == "resolved"  # others unaffected
+    with db_factory() as db:
+        assert usage_summary(db, "org-a")["tokens_today"] == 10  # no AI was used
+
+
+async def test_confirmed_action_still_runs_over_the_limit(db_factory, monkeypatch):
+    with db_factory() as db:
+        db.add(OrgConfigModel(org_id="org-a", daily_token_limit=1))
+        record_usage(db, "org-a", Meter(tokens=10, calls=1))
+    monkeypatch.setattr(main_mod, "langgraph_graph", _graph(0))
+    assert (await main_mod._process_ticket("t-org-a", resume_confirmed=True))["status"] == "resolved"
+
+
+def test_usage_endpoint_is_admin_only(auth_client, db_engine):
+    body = auth_client.get("/admin/usage").json()
+    assert body["daily_limit"] == 100_000 and body["tokens_today"] == 0 and body["resets_at"]
+    with sessionmaker(bind=db_engine)() as db:
+        db.query(UserModel).update({"role": "member"})
+        db.commit()
+    assert auth_client.get("/admin/usage").status_code == 403
+
+
+def test_set_limit_script(db_factory, monkeypatch, capsys):
+    from scripts import set_usage_limit as script
+
+    monkeypatch.setattr(script, "SessionLocal", db_factory)
+    assert script.set_limit("org-b", "500") == 0
+    assert script.set_limit("nope", "500") == 1
+    assert script.set_limit("org-b", "-5") == 2
+    with db_factory() as db:
+        assert db.get(OrgConfigModel, "org-b").daily_token_limit == 500
+
+
+def test_knowledge_answer_counts_tokens(monkeypatch):
+    reply = MagicMock(content="hi", usage_metadata={"total_tokens": 42})
+    with patch("core.llm.get_llm", return_value=MagicMock(invoke=lambda m: reply)), metered() as m:
+        assert llm.ask(A, []) == "hi"
+    assert m.tokens == 42

@@ -13,7 +13,7 @@ from sqlalchemy.orm import sessionmaker
 
 from agents.knowledge_node import _drop_invented_balances, knowledge_node
 from api.models import InviteModel, LoginAttemptModel, TicketModel, UserModel
-from core.llm_retry import _suggested_wait, retry_on_rate_limit
+from core.llm_retry import retry_on_rate_limit, suggested_wait
 
 PW = "password123"
 
@@ -128,7 +128,7 @@ def _ask(llm, text: str = "How many leave days do I have left?") -> dict:
     retriever = MagicMock()
     retriever.search.return_value = [chunk]
     with (patch("agents.knowledge_node.get_retriever", return_value=retriever),
-          patch("agents.knowledge_node.get_llm", return_value=llm)):
+          patch("core.llm.get_llm", return_value=llm)):
         return knowledge_node({"category": "unknown", "raw_text": text})  # type: ignore[typeddict-item]
 
 
@@ -155,8 +155,8 @@ def naps():
     ("Please try again in 1.005s. Need more", 1.005), ("try again in 350ms.", 0.35),
     ("Please try again in 7m12.5s", 432.5), ("try again in 2h3m", 7380), ("slow down", None),
 ])
-def test_suggested_wait(text: str, seconds: float | None) -> None:
-    got = _suggested_wait(RateLimitError(text))
+def testsuggested_wait(text: str, seconds: float | None) -> None:
+    got = suggested_wait(RateLimitError(text))
     assert got == (None if seconds is None else pytest.approx(seconds))
 
 

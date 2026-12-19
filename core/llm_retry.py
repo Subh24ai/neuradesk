@@ -29,7 +29,7 @@ def is_rate_limit(exc: BaseException) -> bool:
     return getattr(exc, "status_code", None) == 429 or type(exc).__name__ == "RateLimitError"
 
 
-def _suggested_wait(exc: BaseException) -> float | None:
+def suggested_wait(exc: BaseException) -> float | None:
     """Seconds the provider asked us to wait, or None when it didn't say."""
     m = _TRY_AGAIN.search(str(exc))
     if not m or not any(m.groups()):
@@ -39,14 +39,15 @@ def _suggested_wait(exc: BaseException) -> float | None:
     return int(hours or 0) * 3600 + int(minutes or 0) * 60 + seconds
 
 
-def retry_on_rate_limit(call: Callable[[], T]) -> T:
+def retry_on_rate_limit(call: Callable[[], T], budget: float | None = None) -> T:
     """Run ``call``, waiting and retrying while the provider is rate limiting us.
 
-    Gives up (re-raising the error) once the waits would exceed
-    ``llm_rate_limit_max_wait`` seconds, e.g. when a daily limit is used up.
+    Gives up (re-raising the error) once the waits would exceed ``budget`` seconds
+    (default ``llm_rate_limit_max_wait``), e.g. when a daily limit is used up.
     Other errors are raised immediately. Blocks, so call it from a worker thread.
     """
-    budget = get_settings().llm_rate_limit_max_wait
+    if budget is None:
+        budget = get_settings().llm_rate_limit_max_wait
     waited = 0.0
     attempt = 0
     while True:
@@ -56,7 +57,7 @@ def retry_on_rate_limit(call: Callable[[], T]) -> T:
             if not is_rate_limit(exc):
                 raise
             # Jitter keeps tickets that were limited together from retrying together.
-            wait = max(_suggested_wait(exc) or 0.0, 2.0**attempt) + random.uniform(0, 1)
+            wait = max(suggested_wait(exc) or 0.0, 2.0**attempt) + random.uniform(0, 1)
             if waited + wait > budget:
                 log.warning("llm.rate_limit_gave_up", waited=round(waited, 1), next_wait=round(wait, 1))
                 raise

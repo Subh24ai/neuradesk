@@ -10,8 +10,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 
 from agents.state import RetrievedChunk, TicketState
 from core.config import get_settings
-from core.llm import get_llm
-from core.llm_retry import retry_on_rate_limit
+from core.llm import ask, with_fallback
 from rag.retriever import get_retriever
 from tracing.langsmith import traceable
 
@@ -181,7 +180,6 @@ def knowledge_node(state: TicketState) -> TicketState:
             "status": "acting",
         }  # type: ignore[return-value]
     try:
-        llm = get_llm()
         # Ground the resolution on the top-ranked chunks (not just the single
         # best) so multi-step answers aren't truncated to one paragraph.
         context: str = "\n\n".join(c["content"] for c in chunks[:_GROUNDING_CHUNKS])
@@ -206,8 +204,7 @@ def knowledge_node(state: TicketState) -> TicketState:
                 content=f"Employee's request:\n{ticket_text}\n\nKnowledge base excerpts:\n{context}{situation}"
             ),
         ]
-        response = retry_on_rate_limit(lambda: llm.invoke(messages))
-        raw_reply: str = str(response.content).strip()
+        raw_reply: str = with_fallback(lambda model: ask(model, messages)).strip()
         resolution: str = _drop_invented_balances(raw_reply)
         if resolution != raw_reply:
             log.warning("knowledge_node.invented_balance_removed", ticket_id=state.get("ticket_id"))

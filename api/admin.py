@@ -54,6 +54,7 @@ from api.models import (
     UserModel,
     get_db,
 )
+from api.usage import usage_summary
 
 log = structlog.get_logger(__name__)
 
@@ -211,6 +212,18 @@ def org_stats(
         "awaiting_confirmation": _count("awaiting_confirmation"),
         "cancelled": _count("cancelled"),
     }
+
+
+@admin_router.get("/usage", summary="AI usage of the organisation and its daily limit (admin only)")
+def org_ai_usage(
+    current_user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Tokens used today and this month, and the daily limit (0 = no limit)."""
+    _require_admin(current_user)
+    if not current_user.org_id:
+        raise HTTPException(status_code=404, detail={"code": "NO_ORG"})
+    return usage_summary(db, current_user.org_id)
 
 
 # ── Telling the employee ──────────────────────────────────────────────────────

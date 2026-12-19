@@ -6,12 +6,23 @@ import os
 import re
 import uuid
 from collections.abc import Generator
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from typing import Annotated, Any
 
 from dotenv import load_dotenv
 from pydantic import BaseModel, EmailStr, Field, StringConstraints, field_validator
-from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, String, Text, create_engine
+from sqlalchemy import (
+    BigInteger,
+    Boolean,
+    Date,
+    DateTime,
+    Float,
+    ForeignKey,
+    Integer,
+    String,
+    Text,
+    create_engine,
+)
 from sqlalchemy import true as sa_true
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 
@@ -80,6 +91,21 @@ class OrgConfigModel(Base):
     slack_webhook_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
     itsm_secret_enc: Mapped[str | None] = mapped_column(Text, nullable=True)
     support_email: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    # Tokens per day; null → ORG_DAILY_TOKEN_LIMIT, 0 → no limit. Set by the host, not by admins.
+    daily_token_limit: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
+
+class OrgUsageModel(Base):
+    """AI tokens one organisation used on one day (UTC)."""
+
+    __tablename__ = "org_usage"
+
+    org_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organizations.id"), primary_key=True
+    )
+    day: Mapped[date] = mapped_column(Date, primary_key=True)
+    tokens: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0, server_default="0")
+    ai_calls: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
 
 
 class UserModel(Base):

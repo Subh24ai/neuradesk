@@ -30,6 +30,7 @@ from sqlalchemy import func, or_
 from sqlalchemy import text as sa_text
 from sqlalchemy.orm import Session
 
+from agents.escalation_node import escalation_node
 from agents.graph import build_graph, build_initial_state, get_checkpointer
 from agents.graph import graph as langgraph_graph
 from api.a2a import router as a2a_router
@@ -56,9 +57,13 @@ from api.models import (
     get_db,
 )
 from api.org import escalation_email, has_other_active_admin, org_router
+from api.usage import LIMIT_REACHED_MESSAGE, limit_reached, record_usage
 from core.config import get_settings
 from core.dspy_config import configure_dspy
+from core.llm import has_key
+from core.llm import models as llm_models
 from core.ratelimit import make_limiter
+from core.usage import metered
 from storage.gcs import upload_image_b64
 from tracing.langsmith import get_trace_url
 
@@ -385,15 +390,9 @@ def health_deep() -> dict:
 
     # LLM provider config check — cheap (verifies a key is present, no round-trip),
     # so the UI "agents online" badge reflects real reachability, not just liveness.
-    provider = os.getenv("LLM_PROVIDER", "groq").lower()
-    _key_var = {
-        "groq": "GROQ_API_KEY",
-        "anthropic": "ANTHROPIC_API_KEY",
-        "openai": "OPENAI_API_KEY",
-    }.get(provider)
-    if _key_var and os.getenv(_key_var):
-        checks["llm"] = "ok"
-    else:
+    try:
+        checks["llm"] = "ok" if any(has_key(m) for m in llm_models()) else "error: not configured"
+    except ValueError:  # unknown LLM_PROVIDER
         checks["llm"] = "error: not configured"
 
     all_ok = all(v == "ok" for v in checks.values())
@@ -891,6 +890,8 @@ async def _process_ticket(
             initial_state["priority"] = ticket.priority
             initial_state["confidence"] = ticket.confidence
             initial_state["action_confirmed"] = True
+        # A confirmed action was already paid for: it needs no AI to run.
+        over_limit = not resume_confirmed and limit_reached(db, ticket.org_id)
         final_state: dict = {}
         # Return the connection to the pool while the agents work (up to minutes when
         # the LLM is busy). Holding one per ticket let a handful of simultaneous
@@ -898,6 +899,15 @@ async def _process_ticket(
         db.commit()
 
         async def _run() -> None:
+            if over_limit:
+                log.warning("ticket.usage_limit_reached", ticket_id=ticket_id, org_id=initial_state["org_id"])
+                handed_over = await asyncio.to_thread(
+                    escalation_node, {**initial_state, "escalation_reason": LIMIT_REACHED_MESSAGE}
+                )
+                final_state.update(handed_over)
+                if on_node is not None:
+                    await on_node("escalation_node", dict(handed_over))
+                return
             async for chunk in langgraph_graph.astream(
                 initial_state,
                 config={"configurable": {"thread_id": ticket_id}},
@@ -909,7 +919,11 @@ async def _process_ticket(
                         await on_node(node_name, node_output)
 
         try:
-            await asyncio.wait_for(_run(), timeout=_GRAPH_EXECUTION_TIMEOUT)
+            with metered() as meter:
+                try:
+                    await asyncio.wait_for(_run(), timeout=_GRAPH_EXECUTION_TIMEOUT)
+                finally:
+                    record_usage(db, ticket.org_id, meter)
         except TimeoutError:
             log.error("ticket.process_timeout", ticket_id=ticket_id)
             ticket.status = "failed"

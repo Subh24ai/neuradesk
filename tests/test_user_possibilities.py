@@ -70,7 +70,7 @@ def _run_knowledge(score: float, llm_reply: str, text: str = "I'm sick today, wh
     llm.invoke.return_value = MagicMock(content=llm_reply)
     retriever = MagicMock()
     retriever.search.return_value = [{"source": "leave", "content": "Sick leave: tell your manager before 10:00.", "score": score}]
-    with patch("agents.knowledge_node.get_llm", return_value=llm), \
+    with patch("core.llm.get_llm", return_value=llm), \
          patch("agents.knowledge_node.get_retriever", return_value=retriever):
         return knowledge_node(_state(raw_text=text)), llm  # type: ignore[arg-type]
 
@@ -330,7 +330,7 @@ def test_guidance_prompt_states_exactly_what_was_done() -> None:
     retriever.search.return_value = [{"source": "leave", "content": "Bereavement: 5 paid days.", "score": 5.0}]
     st = _state(raw_text="Funeral on Monday, I need the day off", category="leave_approval", intent="leave_approval",
                 entities={"start_date": "2026-12-07", "end_date": "2026-12-07", "leave_type": "bereavement"})
-    with patch("agents.knowledge_node.get_llm", return_value=llm), \
+    with patch("core.llm.get_llm", return_value=llm), \
          patch("agents.knowledge_node.get_retriever", return_value=retriever):
         knowledge_node(st)  # type: ignore[arg-type]
     prompt = str(llm.invoke.call_args[0][0][1].content)

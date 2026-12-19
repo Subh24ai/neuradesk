@@ -723,7 +723,7 @@ class TestConfirmCancel:
         retr.search.return_value = [{"source": "org-kb:Offboarding", "content": "Account deletion steps.", "score": 3.0}]
         iam_ok = {"success": True, "action": "delete-account", "result": {"deleted": True}}
 
-        with patch("agents.knowledge_node.get_llm", return_value=llm), \
+        with patch("core.llm.get_llm", return_value=llm), \
              patch("agents.knowledge_node.get_retriever", return_value=retr), \
              patch("agents.intake_node.classify") as classify, \
              patch("agents.action_node._post_enterprise", new_callable=AsyncMock, return_value=iam_ok) as post:

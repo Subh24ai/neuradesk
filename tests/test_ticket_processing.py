@@ -84,7 +84,7 @@ async def test_process_ticket_resolves_without_websocket(processing_db) -> None:
     assert _claim_ticket("tkt-proc-001") is True
     with patch("agents.intake_node.classify", return_value=("password_reset", 0.95)), \
          patch("agents.knowledge_node.get_retriever", return_value=fake_retriever), \
-         patch("agents.knowledge_node.get_llm", return_value=fake_llm), \
+         patch("core.llm.get_llm", return_value=fake_llm), \
          patch("agents.action_node._post_enterprise", new_callable=AsyncMock, return_value=enterprise_ok):
         result = await _process_ticket("tkt-proc-001")
 

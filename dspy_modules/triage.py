@@ -17,8 +17,8 @@ import dspy
 import structlog
 from dotenv import load_dotenv
 
-from core.dspy_config import configure_dspy
-from core.llm_retry import retry_on_rate_limit
+from core.dspy_config import configure_dspy, lm_for
+from core.llm import Model, primary_model, with_fallback
 from dspy_modules.training_data import TRAINING_EXAMPLES
 
 # Auto-configure the DSPy LM when this module is imported outside FastAPI.
@@ -167,8 +167,15 @@ def classify(text: str) -> tuple[str, float]:
         and confidence is clamped to [0.0, 1.0].
     """
     classifier = _get_classifier()
+
+    def _ask(model: Model) -> dspy.Prediction:
+        if model == primary_model():
+            return classifier(ticket_text=text)
+        with dspy.settings.context(lm=lm_for(model)):
+            return classifier(ticket_text=text)
+
     try:
-        prediction = retry_on_rate_limit(lambda: classifier(ticket_text=text))
+        prediction = with_fallback(_ask)
     except Exception as exc:
         # DSPy's adapter raises if it cannot parse a typed output field (e.g.
         # confidence: float when the LM returns a non-numeric string), and the

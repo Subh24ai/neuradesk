@@ -23,9 +23,22 @@ class Settings(BaseSettings):
     dspy_model: str = "anthropic/claude-sonnet-4-20250514"
     # Used for both triage (DSPy) and replies when LLM_PROVIDER=openai.
     openai_model: str = "gpt-4o-mini"
+    # Backup models, tried in order when the main one fails: "provider:model" separated
+    # by commas, e.g. "groq:openai/gpt-oss-120b,openai:gpt-4o-mini". Unset → a second
+    # Groq model when LLM_PROVIDER=groq. Empty → no backup. Entries without an API key
+    # are ignored.
+    llm_fallback_models: str | None = None
+
+    # ── AI usage per organisation ─────────────────────────────────────────
+    # Tokens one organisation may use per day (UTC); after that its tickets go to a
+    # person. 0 → no limit. One ticket uses roughly 2,000 to 4,000 tokens. Change it
+    # for a single organisation with scripts/set_usage_limit.py.
+    org_daily_token_limit: int = 100_000
 
     # ── Timeouts (seconds) ────────────────────────────────────────────────
     enterprise_api_timeout: float = 10.0
+    # One AI call. A model that doesn't answer in time counts as failed.
+    llm_timeout: float = 30.0
     email_smtp_timeout: int = 15
     slack_webhook_timeout: float = 5.0
     # Preserve the historical env var name the code read directly before the
@@ -44,6 +57,8 @@ class Settings(BaseSettings):
     # Longest total wait (seconds) per LLM call while the provider answers "too many
     # requests". A ticket makes a few calls, so keep it well below the graph timeout.
     llm_rate_limit_max_wait: float = 25.0
+    # The same, while a backup model is available.
+    llm_fallback_after: float = 4.0
 
     # ── RAG ───────────────────────────────────────────────────────────────
     # Minimum cross-encoder score for "the KB has a real answer". Note: the
