@@ -818,6 +818,9 @@ async def _sse_event_stream(org_id: str, start_after_id: int) -> AsyncGenerator[
     from api.models import AdminEventModel, SessionLocal
 
     last_id = start_after_id
+    # Send something at once: proxies pass on the response only with its first bytes,
+    # and until then the browser shows "Connecting".
+    yield ": connected\n\n"
     idle = 0.0
     while True:
         db = SessionLocal()

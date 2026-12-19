@@ -49,8 +49,8 @@ function describe(e: AuditEvent): string {
     case 'member.role': return `made ${who} ${d.after === 'admin' ? 'an admin' : 'a member'}`
     case 'member.team': return d.after ? `put ${who} in team ${d.after}` : `removed ${who} from team ${d.before}`
     case 'member.access': return d.after === 'active' ? `reactivated ${who}` : `deactivated ${who}`
-    case 'kb.added': return `added the document “${who}” for ${audienceLabel(asAudience(d)).toLowerCase()}`
-    case 'kb.audience': return `changed who can use “${who}” to ${audienceLabel(asAudience(d)).toLowerCase()}`
+    case 'kb.added': return `added the document “${who}” for ${audienceText(d)}`
+    case 'kb.audience': return `changed who can use “${who}” to ${audienceText(d)}`
     case 'kb.deleted': return `deleted the document “${who}”`
     case 'ticket.updated': return `set a ticket from ${who} to ${statusMeta(String(d.status)).label.toLowerCase()}${d.replied ? ' and replied' : ''}`
     case 'ticket.comment': return `wrote a note on a ticket from ${who}`
@@ -63,6 +63,12 @@ function describe(e: AuditEvent): string {
 
 function asAudience(d: Record<string, unknown>): Audience {
   return { audience: (d.audience as Audience['audience']) ?? 'everyone', teams: (d.teams as string[]) ?? [] }
+}
+
+/** "Only HR" → "only HR": team names keep their capitals. */
+function audienceText(d: Record<string, unknown>): string {
+  const label = audienceLabel(asAudience(d))
+  return label[0].toLowerCase() + label.slice(1)
 }
 
 /** Who did what in the organisation, newest first. Read-only by design. */
