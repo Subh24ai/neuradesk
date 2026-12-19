@@ -114,16 +114,22 @@ def build_initial_state(
     org_id: str | None = None,
     org_name: str | None = None,
     org_kb_docs: list[dict] | None = None,
+    org_has_kb: bool = False,
     org_api_url: str | None = None,
     org_api_secret: str | None = None,
     raw_image_b64: str | None = None,
     support_email: str | None = None,
     user_email: str | None = None,
     slack_webhook_url: str | None = None,
+    ticket_id: str | None = None,
 ) -> TicketState:
-    """Construct a blank TicketState ready to be fed into the graph."""
+    """Construct a blank TicketState ready to be fed into the graph.
+
+    Pass the stored ticket's ID: the IDs of its actions are built from it, so they
+    must be the same each time the ticket is run.
+    """
     return {  # type: ignore[return-value]
-        "ticket_id": str(uuid.uuid4()),
+        "ticket_id": ticket_id or str(uuid.uuid4()),
         "user_id": user_id,
         "created_at": datetime.now(UTC),
         "trace_id": str(uuid.uuid4()),
@@ -150,6 +156,7 @@ def build_initial_state(
         "org_id": org_id,
         "org_name": org_name,
         "org_kb_docs": org_kb_docs or [],
+        "org_has_kb": org_has_kb,
         "org_api_url": org_api_url,
         "org_api_secret": org_api_secret,
         "support_email": support_email,

@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { apiError } from '../lib/errors'
+import AudiencePicker, { audienceLabel, EVERYONE, isComplete, type Audience } from './AudiencePicker'
+import AuditLog from './AuditLog'
 import OrgSettings from './OrgSettings'
 import { CATEGORY_LABEL, statusMeta } from '../lib/tickets'
 
@@ -26,6 +28,7 @@ interface Member {
   role: string
   first_name?: string
   last_name?: string
+  team?: string | null
   is_active?: boolean
   created_at: string
 }
@@ -72,6 +75,10 @@ interface KbDoc {
   content: string
   source_type?: string | null
   file_name?: string | null
+  /** Set when the text seems to give instructions to the AI. */
+  security_warning?: string | null
+  audience: Audience['audience']
+  teams: string[]
   created_at: string
 }
 
@@ -494,8 +501,9 @@ function fileExt(name: string): string {
   return name.includes('.') ? name.split('.').pop()!.toLowerCase() : ''
 }
 
-function KnowledgeBasePanel({ token, onToast, onCountChange }: {
+function KnowledgeBasePanel({ token, knownTeams, onToast, onCountChange }: {
   token: string
+  knownTeams: string[]
   onToast?: (msg: string, v?: 'success' | 'error' | 'info') => void
   /** Reports the document count so the setup checklist can tick itself off. */
   onCountChange?: (count: number) => void
@@ -511,6 +519,12 @@ function KnowledgeBasePanel({ token, onToast, onCountChange }: {
   const [content, setContent] = useState('')
   const [saving, setSaving] = useState(false)
   const [writeError, setWriteError] = useState<string | null>(null)
+
+  // who can use the documents being added (both modes)
+  const [who, setWho] = useState<Audience>(EVERYONE)
+  // the document whose audience is being changed
+  const [editing, setEditing] = useState<{ id: string; who: Audience } | null>(null)
+  const [savingWho, setSavingWho] = useState(false)
 
   // upload mode — a queue so several files can be added and uploaded together
   const [queue, setQueue] = useState<QueueItem[]>([])
@@ -535,13 +549,14 @@ function KnowledgeBasePanel({ token, onToast, onCountChange }: {
       const r = await fetch('/admin/kb', {
         method: 'POST',
         headers: { ...authHeaders, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ title: title.trim(), content: content.trim() }),
+        body: JSON.stringify({ title: title.trim(), content: content.trim(), ...who }),
       })
       if (!r.ok) throw new Error(apiError(await r.json(), `HTTP ${r.status}`))
       const doc: KbDoc = await r.json()
       setDocs(prev => [doc, ...prev])
       setTitle(''); setContent('')
-      onToast?.('Document added to knowledge base', 'success')
+      if (doc.security_warning) onToast?.('Document added, with a warning. See the list below.', 'info')
+      else onToast?.('Document added to knowledge base', 'success')
     } catch (e) {
       setWriteError(e instanceof Error ? e.message : 'Failed to add document')
     } finally {
@@ -589,6 +604,7 @@ function KnowledgeBasePanel({ token, onToast, onCountChange }: {
     if (!pending.length) return
     setUploading(true)
     let added = 0
+    let warned = 0
     // One at a time: keeps the server load predictable and the progress readable.
     for (const item of pending) {
       updateItem(item.id, { status: 'uploading', error: undefined })
@@ -596,6 +612,8 @@ function KnowledgeBasePanel({ token, onToast, onCountChange }: {
         const form = new FormData()
         form.append('file', item.file)
         if (item.title.trim()) form.append('title', item.title.trim())
+        form.append('audience', who.audience)
+        form.append('teams', who.teams.join(','))
         const r = await fetch('/admin/kb/upload', { method: 'POST', headers: authHeaders, body: form })
         if (!r.ok) {
           const body = await r.json().catch(() => ({}))
@@ -605,6 +623,7 @@ function KnowledgeBasePanel({ token, onToast, onCountChange }: {
         setDocs(prev => [doc, ...prev])
         updateItem(item.id, { status: 'done' })
         added++
+        if (doc.security_warning) warned++
       } catch (e) {
         updateItem(item.id, { status: 'error', error: e instanceof Error ? e.message : 'Upload failed' })
       }
@@ -613,8 +632,32 @@ function KnowledgeBasePanel({ token, onToast, onCountChange }: {
     const failed = pending.length - added
     // Clear the ones that made it; keep failures on screen with their reason.
     setTimeout(() => setQueue(prev => prev.filter(q => q.status !== 'done')), 1200)
-    if (failed === 0) onToast?.(`${added} document${added === 1 ? '' : 's'} added to the knowledge base`, 'success')
+    if (failed === 0 && warned) onToast?.(`${added} added, ${warned} with a warning. See the list below.`, 'info')
+    else if (failed === 0) onToast?.(`${added} document${added === 1 ? '' : 's'} added to the knowledge base`, 'success')
     else onToast?.(`${added} added, ${failed} failed — see the list for details`, added ? 'info' : 'error')
+  }
+
+  // ── Who can use it ─────────────────────────────────────────────────────────
+
+  async function saveAudience() {
+    if (!editing) return
+    setSavingWho(true)
+    try {
+      const r = await fetch(`/admin/kb/${editing.id}`, {
+        method: 'PATCH',
+        headers: { ...authHeaders, 'Content-Type': 'application/json' },
+        body: JSON.stringify(editing.who),
+      })
+      const body = await r.json().catch(() => null)
+      if (!r.ok) { onToast?.(apiError(body, 'Could not save. Please try again.'), 'error'); return }
+      setDocs(prev => prev.map(d => d.id === editing.id ? body as KbDoc : d))
+      setEditing(null)
+      onToast?.('Saved. It applies to new tickets.', 'success')
+    } catch {
+      onToast?.('Can’t reach NeuraDesk — check your connection and try again.', 'error')
+    } finally {
+      setSavingWho(false)
+    }
   }
 
   // ── Delete ─────────────────────────────────────────────────────────────────
@@ -673,10 +716,11 @@ function KnowledgeBasePanel({ token, onToast, onCountChange }: {
               placeholder="Paste your company policy, IT runbook, HR procedure, or any other knowledge here…"
               className="w-full text-sm border border-slate-200 rounded-xl px-3.5 py-2.5 focus:outline-none focus:ring-2 focus:ring-indigo-500 hover:border-slate-300 transition-shadow resize-none bg-slate-50/50 focus:bg-white"
             />
+            <AudiencePicker id="kb-who-write" value={who} onChange={setWho} knownTeams={knownTeams} disabled={saving} />
             {writeError && <p className="text-xs text-red-600 font-medium">{writeError}</p>}
             <button
               onClick={handleAdd}
-              disabled={saving || !title.trim() || !content.trim()}
+              disabled={saving || !title.trim() || !content.trim() || !isComplete(who)}
               className="flex items-center gap-2 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold rounded-xl px-4 py-2.5 transition-colors disabled:opacity-40 shadow-sm"
             >
               {saving ? (
@@ -783,10 +827,12 @@ function KnowledgeBasePanel({ token, onToast, onCountChange }: {
               </ul>
             )}
 
+            <AudiencePicker id="kb-who-upload" value={who} onChange={setWho} knownTeams={knownTeams} disabled={uploading} />
+
             <div className="flex items-center gap-3 flex-wrap">
               <button
                 onClick={handleUploadAll}
-                disabled={uploading || queue.filter(q => q.status === 'ready').length === 0}
+                disabled={uploading || !isComplete(who) || queue.filter(q => q.status === 'ready').length === 0}
                 className="flex items-center gap-2 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold rounded-xl px-4 py-2.5 transition-colors disabled:opacity-40 shadow-sm"
               >
                 {uploading ? (
@@ -848,6 +894,15 @@ function KnowledgeBasePanel({ token, onToast, onCountChange }: {
                           FILE
                         </span>
                       )}
+                      <button
+                        type="button"
+                        onClick={() => setEditing(editing?.id === doc.id ? null : { id: doc.id, who: { audience: doc.audience, teams: doc.teams } })}
+                        aria-expanded={editing?.id === doc.id}
+                        title="Change who can get answers from this document"
+                        className={`rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${doc.audience === 'everyone' ? 'border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100' : 'border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100'}`}
+                      >
+                        {audienceLabel(doc)}
+                      </button>
                     </div>
                     {doc.file_name && (
                       <p className="text-[11px] text-slate-400 font-mono mb-0.5 truncate">{doc.file_name}</p>
@@ -856,6 +911,24 @@ function KnowledgeBasePanel({ token, onToast, onCountChange }: {
                       {doc.content.slice(0, 140)}{doc.content.length > 140 ? '…' : ''}
                     </p>
                     <p className="text-[10px] text-slate-300 mt-1.5 font-medium">{relativeTime(doc.created_at)}</p>
+                    {doc.security_warning && (
+                      <p className="mt-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs leading-relaxed text-amber-900">
+                        {doc.security_warning}
+                      </p>
+                    )}
+                    {editing?.id === doc.id && (
+                      <div className="mt-3 space-y-3 rounded-xl border border-slate-200 bg-white p-3">
+                        <AudiencePicker id={`who-${doc.id}`} value={editing.who} knownTeams={knownTeams} disabled={savingWho}
+                          onChange={w => setEditing({ id: doc.id, who: w })} />
+                        <div className="flex gap-2">
+                          <button type="button" onClick={saveAudience} disabled={savingWho || !isComplete(editing.who)}
+                            className="rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-40">
+                            {savingWho ? 'Saving…' : 'Save'}
+                          </button>
+                          <button type="button" onClick={() => setEditing(null)} className="px-2 text-xs font-semibold text-slate-500 hover:text-slate-700">Cancel</button>
+                        </div>
+                      </div>
+                    )}
                   </div>
                   <button
                     onClick={() => handleDelete(doc.id)}
@@ -1186,11 +1259,18 @@ function MemberRow({ m, isSelf, token, onToast, onChanged }: {
 }) {
   const [busy, setBusy] = useState(false)
   const [confirming, setConfirming] = useState(false)
+  const [teamDraft, setTeamDraft] = useState<string | null>(null)
   const active = m.is_active !== false
   const name = m.first_name ? `${m.first_name} ${m.last_name ?? ''}`.trim() : null
   const initials = (m.first_name?.[0] ?? m.email[0]).toUpperCase() + (m.last_name?.[0] ?? '').toUpperCase()
 
-  async function update(body: { role?: string; is_active?: boolean }, done: string) {
+  async function saveTeam() {
+    const team = (teamDraft ?? '').trim() || null
+    if (team !== (m.team ?? null)) await update({ team }, team ? `${name ?? m.email} is now in team ${team}.` : `${name ?? m.email} is no longer in a team.`)
+    setTeamDraft(null)
+  }
+
+  async function update(body: { role?: string; is_active?: boolean; team?: string | null }, done: string) {
     setBusy(true)
     try {
       const r = await fetch(`/orgs/members/${m.id}`, {
@@ -1219,6 +1299,20 @@ function MemberRow({ m, isSelf, token, onToast, onChanged }: {
         </div>
       </div>
       <div className="flex flex-shrink-0 items-center gap-2">
+        {active && (teamDraft === null ? (
+          <button onClick={() => setTeamDraft(m.team ?? '')} title="The team decides which restricted documents this person can use"
+            className={`rounded-full border px-2.5 py-1 text-[11px] font-semibold ${m.team ? 'border-slate-200 bg-white text-slate-700' : 'border-dashed border-slate-300 bg-white text-slate-500'} hover:bg-slate-50`}>
+            {m.team ?? '+ Team'}
+          </button>
+        ) : (
+          <form onSubmit={(e) => { e.preventDefault(); saveTeam() }} className="flex items-center gap-1.5">
+            <input autoFocus value={teamDraft} onChange={(e) => setTeamDraft(e.target.value.replace(/,/g, ''))} maxLength={50} list="known-teams"
+              aria-label={`Team of ${name ?? m.email}`} placeholder="e.g. HR (empty: none)" disabled={busy}
+              onKeyDown={(e) => { if (e.key === 'Escape') setTeamDraft(null) }}
+              className="w-36 rounded-lg border border-slate-200 px-2 py-1 text-xs placeholder-slate-500 focus:border-indigo-400 focus:outline-none focus:ring-2 focus:ring-indigo-100" />
+            <button type="submit" disabled={busy} className="rounded-lg bg-indigo-600 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50">Save</button>
+          </form>
+        ))}
         {!active && <span className="rounded-full bg-slate-200 px-2.5 py-1 text-[11px] font-bold text-slate-600">Deactivated</span>}
         <span className={`rounded-full px-2.5 py-1 text-[11px] font-bold capitalize ${m.role === 'admin' ? 'bg-indigo-100 text-indigo-700' : 'bg-slate-100 text-slate-600'}`}>{m.role}</span>
         {!isSelf && active && !confirming && (
@@ -1259,7 +1353,7 @@ function MemberRow({ m, isSelf, token, onToast, onChanged }: {
 
 // ── Main component ───────────────────────────────────────────────────────────
 
-type AdminTab = 'review' | 'tickets' | 'kb' | 'people' | 'settings'
+type AdminTab = 'review' | 'tickets' | 'kb' | 'people' | 'activity' | 'settings'
 
 function dismissKey(orgId: string) { return `nd_setup_dismissed_${orgId}` }
 
@@ -1376,6 +1470,7 @@ export default function AdminDashboard({ token, currentUserId, onNewTicket, onTo
   }
 
   const s = stats
+  const knownTeams = [...new Map(members.filter((m) => m.team).map((m) => [m.team!.toLowerCase(), m.team!])).values()].sort()
   const autoRate = s && s.total > 0 ? `${Math.round((s.auto_resolved / s.total) * 100)}%` : '—'
   const steps = [
     { label: 'Upload your policies', hint: 'Answers come from your own documents — PDF, Word, Markdown or text.', done: (kbCount ?? 0) > 0, action: 'Upload a policy', onClick: () => setTab('kb') },
@@ -1389,6 +1484,7 @@ export default function AdminDashboard({ token, currentUserId, onNewTicket, onTo
     { key: 'tickets', label: 'All tickets', count: s?.total },
     { key: 'kb', label: 'Knowledge base', count: kbCount ?? undefined },
     { key: 'people', label: 'People', count: members.length },
+    { key: 'activity', label: 'Activity' },
     { key: 'settings', label: 'Settings' },
   ]
 
@@ -1467,10 +1563,12 @@ export default function AdminDashboard({ token, currentUserId, onNewTicket, onTo
 
         {tab === 'review' && <ReviewQueue tickets={queue} loading={queueLoading} token={token} onToast={onToast} onChanged={refreshAll} />}
         {tab === 'tickets' && <AllTickets token={token} stats={stats} version={ticketsVersion} onToast={onToast} onChanged={refreshAll} />}
-        {tab === 'kb' && <KnowledgeBasePanel token={token} onToast={onToast} onCountChange={setKbCount} />}
+        {tab === 'kb' && <KnowledgeBasePanel token={token} knownTeams={knownTeams} onToast={onToast} onCountChange={setKbCount} />}
+        {tab === 'activity' && <AuditLog token={token} />}
         {tab === 'settings' && <OrgSettings token={token} onToast={onToast} />}
         {tab === 'people' && (
           <div className="space-y-5">
+            <datalist id="known-teams">{knownTeams.map((t) => <option key={t} value={t} />)}</datalist>
             <section className="overflow-hidden rounded-2xl border border-slate-200 bg-white" aria-labelledby="members-h">
               <div className="border-b border-slate-100 px-5 py-3.5">
                 <h3 id="members-h" className="text-sm font-bold text-slate-900">Members <span className="font-normal text-slate-400">({members.length})</span></h3>

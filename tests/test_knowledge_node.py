@@ -85,7 +85,7 @@ class TestKnowledgeNode:
 
         with (
             patch("agents.knowledge_node.get_retriever", return_value=_mock_retriever(chunks)),
-            patch("agents.knowledge_node.get_llm", return_value=_mock_llm("Reset via IT Portal for {username}.")),
+            patch("core.llm.get_llm", return_value=_mock_llm("Reset via IT Portal for {username}.")),
         ):
             result = knowledge_node(state)
 
@@ -101,7 +101,7 @@ class TestKnowledgeNode:
 
         with (
             patch("agents.knowledge_node.get_retriever", return_value=_mock_retriever(chunks)),
-            patch("agents.knowledge_node.get_llm", return_value=_mock_llm(llm_text)),
+            patch("core.llm.get_llm", return_value=_mock_llm(llm_text)),
         ):
             result = knowledge_node(state)
 
@@ -137,7 +137,7 @@ class TestKnowledgeNode:
 
         with (
             patch("agents.knowledge_node.get_retriever", return_value=mock_ret),
-            patch("agents.knowledge_node.get_llm", return_value=_mock_llm("Reset for {username}.")),
+            patch("core.llm.get_llm", return_value=_mock_llm("Reset for {username}.")),
         ):
             knowledge_node(state)
 
@@ -153,7 +153,7 @@ class TestKnowledgeNode:
 
         with (
             patch("agents.knowledge_node.get_retriever", return_value=_mock_retriever(chunks)),
-            patch("agents.knowledge_node.get_llm", return_value=_mock_llm(llm_text)),
+            patch("core.llm.get_llm", return_value=_mock_llm(llm_text)),
         ):
             result = knowledge_node(state)
 
@@ -170,7 +170,7 @@ class TestKnowledgeNode:
 
         with (
             patch("agents.knowledge_node.get_retriever", return_value=_mock_retriever(chunks)),
-            patch("agents.knowledge_node.get_llm", return_value=mock_lm),
+            patch("core.llm.get_llm", return_value=mock_lm),
         ):
             result = knowledge_node(state)
 
@@ -215,7 +215,7 @@ class TestKnowledgeNode:
 
         with (
             patch("agents.knowledge_node.get_retriever", return_value=mock_ret),
-            patch("agents.knowledge_node.get_llm", return_value=_mock_llm("Reset for {username}.")),
+            patch("core.llm.get_llm", return_value=_mock_llm("Reset for {username}.")),
         ):
             knowledge_node(state)
 
@@ -232,7 +232,7 @@ def test_llm_receives_the_employee_question() -> None:
 
     with (
         patch("agents.knowledge_node.get_retriever", return_value=_mock_retriever(chunks)),
-        patch("agents.knowledge_node.get_llm", return_value=llm),
+        patch("core.llm.get_llm", return_value=llm),
     ):
         knowledge_node(state)
 
@@ -247,7 +247,7 @@ def test_actionable_request_prompt_forbids_telling_user_to_file_a_ticket() -> No
     state = _base_state(raw_text="I forgot my password", category="password_reset")
     with (
         patch("agents.knowledge_node.get_retriever", return_value=_mock_retriever(_make_chunks(2))),
-        patch("agents.knowledge_node.get_llm", return_value=llm),
+        patch("core.llm.get_llm", return_value=llm),
     ):
         knowledge_node(state)
     sent = llm.invoke.call_args[0][0][1].content
@@ -260,7 +260,7 @@ def test_policy_question_prompt_has_no_action_framing() -> None:
     state = _base_state(raw_text="How many leave days do I get?", category="unknown")
     with (
         patch("agents.knowledge_node.get_retriever", return_value=_mock_retriever(_make_chunks(2))),
-        patch("agents.knowledge_node.get_llm", return_value=llm),
+        patch("core.llm.get_llm", return_value=llm),
     ):
         knowledge_node(state)
     assert "already carrying out" not in llm.invoke.call_args[0][0][1].content
@@ -271,7 +271,7 @@ def test_no_followup_guidance_falls_back_to_standard_reply() -> None:
     state = _base_state(raw_text="Please install Figma", category="software_install")
     with (
         patch("agents.knowledge_node.get_retriever", return_value=_mock_retriever(_make_chunks(2))),
-        patch("agents.knowledge_node.get_llm", return_value=_mock_llm("NONE")),
+        patch("core.llm.get_llm", return_value=_mock_llm("NONE")),
     ):
         result = knowledge_node(state)
     assert result["kb_grounded"] is False

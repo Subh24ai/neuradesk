@@ -29,7 +29,10 @@ dependencies = [
     "numpy>=1.24.0",
 
     # DSPy
-    "dspy==2.5.17",
+    # Both are pinned: PyPI no longer has the litellm versions older DSPy needs, and pip
+    # then installed one from 2023 that can't talk to Groq. Newer litellm needs a newer pydantic.
+    "dspy==2.6.27",
+    "litellm==1.75.8",
 
     # Database
     "sqlalchemy==2.0.36",

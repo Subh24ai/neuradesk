@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { apiError } from '../lib/errors'
+import UsageCard from './UsageCard'
 
 interface Settings {
   api_url: string | null
@@ -118,6 +119,8 @@ export default function OrgSettings({ token, onToast }: Props) {
 
   return (
     <div className="space-y-5">
+      <UsageCard token={token} />
+
       <Card title="IT/HR system" on={Boolean(saved.api_url)} status={saved.api_url ? 'Connected to your system' : 'Using the default system'}
         description="Where NeuraDesk sends password resets, access, leave and account requests for your organisation."
         error={errorFor('api')} saving={busy === 'api'}

@@ -29,6 +29,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from agents.knowledge_node import knowledge_node
 from agents.state import TicketState
 from core.config import get_settings
+from core.security import input_guard
 
 log = structlog.get_logger(__name__)
 _cfg = get_settings()
@@ -125,6 +126,8 @@ def _run_knowledge_query(query: str) -> tuple[str, list[dict[str, Any]]]:
     Returns:
         Tuple of (resolution text, list of RetrievedChunk dicts).
     """
+    if input_guard(query):
+        return "This question can't be answered automatically.", []
     state: TicketState = {  # type: ignore[assignment]
         "ticket_id": str(uuid.uuid4()),
         "user_id": "a2a-caller",

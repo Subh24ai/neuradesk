@@ -22,9 +22,11 @@ from fastapi import (
     status,
 )
 from fastapi.responses import StreamingResponse
+from pydantic import ValidationError
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
+from api import audit
 from api.auth import (
     STREAM_SCOPE,
     STREAM_TOKEN_TTL_SECONDS,
@@ -35,6 +37,9 @@ from api.auth import (
 from api.email import send_admin_reply
 from api.models import (
     MAX_OFFSET,
+    AuditEventModel,
+    AuditEventResponse,
+    AuditListResponse,
     CommentCreate,
     CommentListResponse,
     CommentResponse,
@@ -42,9 +47,11 @@ from api.models import (
     InviteListResponse,
     InviteModel,
     InviteResponse,
+    KnowledgeAudience,
     KnowledgeDocCreate,
     KnowledgeDocListResponse,
     KnowledgeDocResponse,
+    KnowledgeDocUpdate,
     OrgKnowledgeDocModel,
     TicketCommentModel,
     TicketListResponse,
@@ -54,6 +61,9 @@ from api.models import (
     UserModel,
     get_db,
 )
+from api.row_security import limit_to_org
+from api.usage import usage_summary
+from core.security import scan_document
 
 log = structlog.get_logger(__name__)
 
@@ -78,6 +88,7 @@ def _publish_sse(org_id: str, event_data: dict) -> None:
     from api.models import AdminEventModel, SessionLocal
 
     db = SessionLocal()
+    limit_to_org(db, org_id)
     try:
         db.add(AdminEventModel(org_id=org_id, payload=json.dumps(event_data)))
         # Opportunistic prune of old, already-delivered events.
@@ -213,6 +224,18 @@ def org_stats(
     }
 
 
+@admin_router.get("/usage", summary="AI usage of the organisation and its daily limit (admin only)")
+def org_ai_usage(
+    current_user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Tokens used today and this month, and the daily limit (0 = no limit)."""
+    _require_admin(current_user)
+    if not current_user.org_id:
+        raise HTTPException(status_code=404, detail={"code": "NO_ORG"})
+    return usage_summary(db, current_user.org_id)
+
+
 # ── Telling the employee ──────────────────────────────────────────────────────
 
 
@@ -271,6 +294,10 @@ def resolve_ticket(
             ticket.resolution = req.admin_note
     ticket.resolved_by = current_user.id
     ticket.updated_at = datetime.now(UTC)
+    owner = db.get(UserModel, ticket.user_id)
+    audit.record(db, "ticket.updated", org_id=ticket.org_id, actor=current_user,
+                 target=owner.email if owner else None, ticket_id=ticket.id, status=req.status,
+                 replied=new_reply or None)
     db.commit()
     db.refresh(ticket)
 
@@ -312,6 +339,9 @@ def add_comment(
         is_admin_note=True,
     )
     db.add(comment)
+    owner = db.get(UserModel, ticket.user_id)
+    audit.record(db, "ticket.comment", org_id=ticket.org_id, actor=current_user,
+                 target=owner.email if owner else None, ticket_id=ticket_id)
     db.commit()
     db.refresh(comment)
     _email_owner(tasks, db, ticket, current_user, comment.content, resolved=False)
@@ -361,7 +391,40 @@ def list_comments(
     return CommentListResponse(comments=comments, total=len(comments))
 
 
+# ── Audit log ─────────────────────────────────────────────────────────────────
+
+@admin_router.get("/audit", response_model=AuditListResponse, summary="Who did what in the organisation (admin only)")
+def list_audit_events(
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0, le=MAX_OFFSET),
+    action: str | None = Query(None, max_length=50, description="Only actions starting with this, e.g. 'kb.'"),
+    search: str | None = Query(None, alias="q", max_length=200, description="Part of a person's email or of the target"),
+    current_user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> AuditListResponse:
+    """Return audit log entries, newest first. There is no way to change or delete them here."""
+    _require_admin(current_user)
+    if not current_user.org_id:
+        raise HTTPException(status_code=404, detail={"code": "NO_ORG"})
+    query = db.query(AuditEventModel).filter(AuditEventModel.org_id == current_user.org_id)
+    if action:
+        query = query.filter(AuditEventModel.action.startswith(action, autoescape=True))
+    if search and search.strip():
+        term = search.strip()
+        query = query.filter(or_(AuditEventModel.actor_email.icontains(term, autoescape=True),
+                                 AuditEventModel.target.icontains(term, autoescape=True)))
+    rows = query.order_by(AuditEventModel.id.desc()).offset(offset).limit(limit).all()
+    return AuditListResponse(events=[AuditEventResponse.model_validate(r) for r in rows], total=query.count())
+
+
 # ── Per-org knowledge base ────────────────────────────────────────────────────
+
+def _record_kb(db: Session, action: str, doc: OrgKnowledgeDocModel, admin: UserModel) -> None:
+    """Audit entry for a new document or a change of who can use it."""
+    teams = json.loads(doc.audience_teams) if doc.audience_teams else None
+    audit.record(db, action, org_id=doc.org_id, actor=admin, target=doc.title,
+                 audience=doc.audience, teams=teams, warning=bool(doc.security_warning) or None)
+
 
 @admin_router.post(
     "/kb",
@@ -384,8 +447,12 @@ def create_kb_doc(
         title=req.title,
         content=req.content,
         source_type="manual",
+        security_warning=scan_document(f"{req.title}\n{req.content}"),
+        audience=req.audience,
+        audience_teams=json.dumps(req.teams) if req.teams else None,
     )
     db.add(doc)
+    _record_kb(db, "kb.added", doc, current_user)
     db.commit()
     db.refresh(doc)
     log.info("admin.kb_doc_created", doc_id=doc.id, org_id=current_user.org_id)
@@ -495,6 +562,8 @@ def _extract_text(filename: str, raw: bytes) -> str:
 async def upload_kb_doc(
     file: UploadFile = File(..., description="PDF, TXT, MD, or DOCX file — max 10 MB"),
     title: str | None = Form(None, max_length=255),
+    audience: str = Form("everyone", description="everyone, admins or teams"),
+    teams: str = Form("", max_length=1100, description="Team names separated by commas, when audience is teams"),
     current_user: UserModel = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> KnowledgeDocResponse:
@@ -502,6 +571,17 @@ async def upload_kb_doc(
     _require_admin(current_user)
     if not current_user.org_id:
         raise HTTPException(status_code=404, detail={"code": "NO_ORG"})
+
+    try:
+        who = KnowledgeAudience.model_validate(
+            {"audience": audience, "teams": [t for t in teams.split(",") if t.strip()]}
+        )
+    except ValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={"error": "Choose who can use this document: everyone, admins, or at least one team.",
+                    "code": "AUDIENCE_INVALID"},
+        ) from exc
 
     filename = (file.filename or "upload").replace("\x00", "")
     title = title.replace("\x00", "") if title else title
@@ -536,8 +616,12 @@ async def upload_kb_doc(
         content=content,
         source_type="upload",
         file_name=filename,
+        security_warning=scan_document(f"{doc_title}\n{content}"),
+        audience=who.audience,
+        audience_teams=json.dumps(who.teams) if who.teams else None,
     )
     db.add(doc)
+    _record_kb(db, "kb.added", doc, current_user)
     db.commit()
     db.refresh(doc)
     log.info("admin.kb_doc_uploaded", doc_id=doc.id, filename=filename, org_id=current_user.org_id)
@@ -569,6 +653,34 @@ def list_kb_docs(
     return KnowledgeDocListResponse(docs=docs, total=len(docs))
 
 
+@admin_router.patch(
+    "/kb/{doc_id}",
+    response_model=KnowledgeDocResponse,
+    summary="Change who may get answers from a knowledge base document",
+)
+def update_kb_doc(
+    doc_id: str,
+    req: KnowledgeDocUpdate,
+    current_user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> KnowledgeDocResponse:
+    """Set the audience: everyone, admins, or certain teams. Applies to new tickets at once."""
+    _require_admin(current_user)
+    doc = db.get(OrgKnowledgeDocModel, doc_id)
+    if not doc or doc.org_id != current_user.org_id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"error": "Document not found", "code": "KB_DOC_NOT_FOUND"},
+        )
+    doc.audience = req.audience
+    doc.audience_teams = json.dumps(req.teams) if req.teams else None
+    _record_kb(db, "kb.audience", doc, current_user)
+    db.commit()
+    db.refresh(doc)
+    log.info("admin.kb_audience_changed", doc_id=doc_id, audience=doc.audience, org_id=current_user.org_id)
+    return KnowledgeDocResponse.model_validate(doc)
+
+
 @admin_router.delete(
     "/kb/{doc_id}",
     status_code=status.HTTP_204_NO_CONTENT,
@@ -589,6 +701,7 @@ def delete_kb_doc(
             detail={"error": "Document not found", "code": "KB_DOC_NOT_FOUND"},
         )
     db.delete(doc)
+    audit.record(db, "kb.deleted", org_id=doc.org_id, actor=current_user, target=doc.title)
     db.commit()
     log.info("admin.kb_doc_deleted", doc_id=doc_id, org_id=current_user.org_id)
 
@@ -619,6 +732,8 @@ def create_invite(
         expires_at=datetime.now(UTC) + timedelta(days=req.expires_days),
     )
     db.add(invite)
+    audit.record(db, "invite.created", org_id=current_user.org_id, actor=current_user, target=invite.note,
+                 expires_days=req.expires_days)
     db.commit()
     db.refresh(invite)
     log.info("admin.invite_created", invite_id=invite.id, org_id=current_user.org_id)
@@ -685,6 +800,7 @@ def revoke_invite(
             detail={"error": "Cannot revoke a used invite", "code": "INVITE_ALREADY_USED"},
         )
     db.delete(invite)
+    audit.record(db, "invite.revoked", org_id=invite.org_id, actor=current_user, target=invite.note)
     db.commit()
     log.info("admin.invite_revoked", invite_id=invite_id, org_id=current_user.org_id)
 
@@ -702,9 +818,13 @@ async def _sse_event_stream(org_id: str, start_after_id: int) -> AsyncGenerator[
     from api.models import AdminEventModel, SessionLocal
 
     last_id = start_after_id
+    # Send something at once: proxies pass on the response only with its first bytes,
+    # and until then the browser shows "Connecting".
+    yield ": connected\n\n"
     idle = 0.0
     while True:
         db = SessionLocal()
+        limit_to_org(db, org_id)
         try:
             rows = (
                 db.query(AdminEventModel)

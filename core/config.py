@@ -7,6 +7,7 @@ Settings are validated on first access and cached for the process lifetime.
 from __future__ import annotations
 
 from functools import lru_cache
+from typing import Literal
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -23,9 +24,25 @@ class Settings(BaseSettings):
     dspy_model: str = "anthropic/claude-sonnet-4-20250514"
     # Used for both triage (DSPy) and replies when LLM_PROVIDER=openai.
     openai_model: str = "gpt-4o-mini"
+    # Backup models, tried in order when the main one fails: "provider:model" separated
+    # by commas, e.g. "groq:openai/gpt-oss-120b,openai:gpt-4o-mini". Unset → a second
+    # Groq model when LLM_PROVIDER=groq. Empty → no backup. Entries without an API key
+    # are ignored.
+    llm_fallback_models: str | None = None
+
+    # ── AI usage per organisation ─────────────────────────────────────────
+    # Tokens one organisation may use per day (UTC); after that its tickets go to a
+    # person. 0 → no limit. One ticket uses roughly 2,000 to 4,000 tokens. Change it
+    # for a single organisation with scripts/set_usage_limit.py.
+    org_daily_token_limit: int = 100_000
+    # The same for AI requests (a ticket makes about 2). 0 → no limit. Worth setting when the
+    # provider limits requests: Groq's free plan allows about 100 per day and model.
+    org_daily_request_limit: int = 0
 
     # ── Timeouts (seconds) ────────────────────────────────────────────────
     enterprise_api_timeout: float = 10.0
+    # One AI call. A model that doesn't answer in time counts as failed.
+    llm_timeout: float = 30.0
     email_smtp_timeout: int = 15
     slack_webhook_timeout: float = 5.0
     # Preserve the historical env var name the code read directly before the
@@ -44,6 +61,8 @@ class Settings(BaseSettings):
     # Longest total wait (seconds) per LLM call while the provider answers "too many
     # requests". A ticket makes a few calls, so keep it well below the graph timeout.
     llm_rate_limit_max_wait: float = 25.0
+    # The same, while a backup model is available.
+    llm_fallback_after: float = 4.0
 
     # ── RAG ───────────────────────────────────────────────────────────────
     # Minimum cross-encoder score for "the KB has a real answer". Note: the
@@ -87,6 +106,20 @@ class Settings(BaseSettings):
     # May an organisation's own API address be http:// or on a private network?
     # None → allowed in development, refused when APP_ENV=production.
     allow_private_org_urls: bool | None = None
+
+    # ── Database ──────────────────────────────────────────────────────────
+    # PostgreSQL row-level security: auto (on when possible), required (refuse to start
+    # without it) or off. See api/row_security.py.
+    db_row_security: Literal["auto", "required", "off"] = "auto"
+
+    # ── Audit log and error alerts ────────────────────────────────────────
+    # Days to keep audit log entries (0 → forever).
+    audit_retention_days: int = 365
+    # Where errors are reported to whoever runs NeuraDesk (empty → nowhere).
+    alert_email: str = ""
+    alert_slack_webhook_url: str = ""
+    # The same error is reported at most once in this many minutes.
+    alert_repeat_minutes: int = 15
 
     # ── Admin SSE ─────────────────────────────────────────────────────────
     admin_sse_queue_size: int = 64

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import os
 import re
 from datetime import UTC, date, datetime, timedelta
@@ -99,17 +100,22 @@ async def _post_enterprise(
     base_url: str,
     secret: str,
     org_id: str | None = None,
+    idempotency_key: str | None = None,
 ) -> dict[str, Any]:
     """POST payload to the enterprise API with exponential-backoff retry.
 
     Makes up to 4 attempts (1 initial + 3 retries) on transient
     network/timeout errors.
     4xx client errors are not retried. ``org_id`` tells the receiving system
-    which organisation the request belongs to.
+    which organisation the request belongs to. ``idempotency_key`` is the same on
+    every attempt: a call that timed out may still have worked, and the key lets the
+    receiving system ignore the repeat.
     """
     headers = {"Authorization": f"Bearer {secret}"}
     if org_id:
         headers["X-NeuraDesk-Org-Id"] = org_id
+    if idempotency_key:
+        headers["Idempotency-Key"] = idempotency_key
     last_exc: Exception | None = None
     for attempt, delay in enumerate([(0.0)] + _RETRY_DELAYS, start=1):
         if delay:
@@ -132,6 +138,17 @@ async def _post_enterprise(
             last_exc = exc
             log.warning("action_node.retry", attempt=attempt, error=str(exc), endpoint=endpoint)
     raise last_exc  # type: ignore[misc]
+
+
+def _action_id(state: TicketState, intent: str, target: str = "") -> str:
+    """A stable, unique ID for one action of one ticket.
+
+    The same ticket always gives the same ID, so a retry, a re-run after a crash or a
+    reopened ticket can't record leave twice. ``target`` separates the calls of a
+    ticket that asks for several systems.
+    """
+    raw = "|".join((str(state.get("ticket_id")), intent, target.strip().lower()))
+    return f"nd-{hashlib.sha256(raw.encode()).hexdigest()[:40]}"
 
 
 # Access requests for elevated or sweeping privileges are never auto-provisioned:
@@ -651,12 +668,14 @@ async def action_node(state: TicketState) -> TicketState:
             if intent == "access_request":
                 # One provisioning call per named system.
                 results = [
-                    await _post_enterprise(endpoint, {**payload, "resource": res}, base_url, secret, org_id=org_id)
+                    await _post_enterprise(endpoint, {**payload, "resource": res}, base_url, secret,
+                                           org_id=org_id, idempotency_key=_action_id(state, intent, res))
                     for res in _requested_resources(entities)
                 ]
                 action_result = results[0] if len(results) == 1 else {"results": results}
             else:
-                action_result = await _post_enterprise(endpoint, payload, base_url, secret, org_id=org_id)
+                action_result = await _post_enterprise(endpoint, payload, base_url, secret,
+                                                       org_id=org_id, idempotency_key=_action_id(state, intent))
 
         updates: dict = {
             "action_taken": f"{intent}_executed",

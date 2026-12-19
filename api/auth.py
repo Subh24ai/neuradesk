@@ -20,11 +20,13 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.exc import StaleDataError
 
+from api import audit
 from api.email import (
     EmailNotConfiguredError,
     send_otp_email,  # noqa: F401 — re-exported for callers that mock it
 )
 from api.models import (
+    AuditEventModel,
     ForgotPasswordRequest,
     InviteModel,
     LoginAttemptModel,
@@ -47,6 +49,7 @@ from api.models import (
     check_new_password,
     get_db,
 )
+from api.row_security import limit_to_org
 from core.config import get_settings
 from core.ratelimit import make_limiter
 
@@ -243,6 +246,8 @@ def _active_payload(credentials: HTTPAuthorizationCredentials, db: Session) -> d
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail={"error": "Token has been revoked", "code": "TOKEN_REVOKED"},
         )
+    if user is not None:
+        limit_to_org(db, user.org_id)
     return payload
 
 
@@ -310,6 +315,16 @@ def _count_login_attempt(db: Session, email: str) -> None:
             allowed = True
         except IntegrityError:
             allowed = _increment()  # another attempt created the row a moment ago
+    if not allowed:
+        # One entry per lock, not one per attempt while locked.
+        locked = row.first()
+        user = db.query(UserModel).filter(func.lower(UserModel.email) == email).first()
+        if user and locked and locked.attempts == cfg.login_max_attempts and not (
+            db.query(AuditEventModel.id).filter(
+                AuditEventModel.actor_id == user.id, AuditEventModel.action == "sign_in.locked",
+                AuditEventModel.created_at >= locked.last_attempt_at).first()
+        ):
+            audit.record(db, "sign_in.locked", org_id=user.org_id, actor=user)
     db.commit()
     if not allowed:
         log.warning("auth.login.locked")
@@ -430,6 +445,8 @@ def get_current_user(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail={"error": "Token has been revoked", "code": "TOKEN_REVOKED"},
         )
+    # The rest of this request can only reach the caller's own organisation.
+    limit_to_org(db, user.org_id)
     return user
 
 
@@ -679,6 +696,7 @@ def verify_otp(request: Request, req: OtpVerifyRequest, db: Session = Depends(ge
     user.otp = None
     user.otp_expires_at = None
     user.otp_attempts = 0
+    audit.record(db, "account.created", org_id=user.org_id, actor=user, role=user.role)
     try:
         db.commit()
     except StaleDataError as exc:  # the invite was just used again with another email
@@ -809,6 +827,7 @@ def reset_password(request: Request, req: ResetPasswordRequest, db: Session = De
     _clear_login_attempts(db, req.email)
     # Account recovery: whoever else was signed in (e.g. with a stolen session) loses access.
     _revoke_other_sessions(db, user.id, keep_jti=None)
+    audit.record(db, "password.reset", org_id=user.org_id, actor=user, ip=_client_ip(request))
     db.commit()
 
     org = db.get(OrganizationModel, user.org_id) if user.org_id else None
@@ -927,6 +946,7 @@ def change_password(
         user.first_name or "", user.last_name or "",
     )
     _record_session(token_str, db, request)
+    audit.record(db, "password.changed", org_id=user.org_id, actor=user)
     db.commit()
     return PasswordChangedResponse(access_token=token_str, other_sessions_signed_out=others)
 
@@ -1118,6 +1138,7 @@ def login(request: Request, req: LoginRequest, db: Session = Depends(get_db)) ->
             user.id, user.email, user.org_id or "", org.name if org else "", user.role
         )
         _record_session(token_str, db, request)
+        audit.record(db, "sign_in", org_id=user.org_id, actor=user, ip=_client_ip(request))
         db.commit()
         return TokenResponse(access_token=token_str)
     except HTTPException:

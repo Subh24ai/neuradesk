@@ -196,7 +196,7 @@ class TestDestructiveGateThroughGraph:
         """A ticket classified access_revoke halts at awaiting_confirmation and
         never invokes _post_enterprise (no API call is made)."""
         with patch("agents.intake_node.classify", return_value=("access_revoke", 0.95)), \
-             patch("agents.knowledge_node.get_llm", return_value=self._fake_llm()), \
+             patch("core.llm.get_llm", return_value=self._fake_llm()), \
              patch("agents.action_node._post_enterprise", new_callable=AsyncMock) as mock_post:
             result = await run_ticket(
                 "Please revoke my VPN access, I no longer need it", "admin@corp.com", "text"
@@ -212,7 +212,7 @@ class TestDestructiveGateThroughGraph:
         """'Revoke John's access' must not revoke the submitter's own access —
         with no email to compare, the third-party check escalates it."""
         with patch("agents.intake_node.classify", return_value=("access_revoke", 0.95)), \
-             patch("agents.knowledge_node.get_llm", return_value=self._fake_llm()), \
+             patch("core.llm.get_llm", return_value=self._fake_llm()), \
              patch("agents.action_node._post_enterprise", new_callable=AsyncMock) as mock_post:
             result = await run_ticket(
                 "Revoke John's VPN access — he left the team", "admin@corp.com", "text"
@@ -238,7 +238,7 @@ class TestDestructiveGateThroughGraph:
         initial["action_confirmed"] = True
 
         with patch("agents.intake_node.classify", return_value=("access_revoke", 0.95)), \
-             patch("agents.knowledge_node.get_llm", return_value=self._fake_llm()), \
+             patch("core.llm.get_llm", return_value=self._fake_llm()), \
              patch(
                  "agents.action_node._post_enterprise",
                  new_callable=AsyncMock,

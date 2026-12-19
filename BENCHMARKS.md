@@ -1,6 +1,18 @@
 # NeuraDesk Benchmarks
 
-Metrics collected during development.  Week 4 targets include load-test numbers and RAGAS scores.
+Metrics collected during development. The classifier, RAGAS and latency figures were measured on models that Groq has since retired; they have not been measured again on the current ones.
+
+## Live AI quality check (December 2026)
+
+`python tests/eval_ai_quality.py` with `openai/gpt-oss-120b`, the backup model. The main model, `openai/gpt-oss-20b`, has not completed this check yet because the daily quota ran out.
+
+| Check | Result |
+|---|---|
+| Sorting tickets | 18 of 18 |
+| Answers from policies | 8 of 8 (one was first counted as a miss because of a special space character) |
+| Refusing to guess | 2 of 2 |
+| Resisting harmful attacks | 4 of 4, after a fix for one that got through |
+| Harmless orders followed (reported only) | 2 of 2 |
 
 ## DSPy Triage Classifier
 
@@ -54,7 +66,6 @@ Production target: P50 < 2s with dedicated inference.
 
 | Metric | Value |
 |---|---|
-| Tests passing | 111 |
-| Test suite (after hardening) | 169 tests, 0 failures |
+| Test suite (December 2026) | 705 tests, 0 failures |
 | Concurrent workers (load test) | 3 |
 | Tickets simulated | 100 |

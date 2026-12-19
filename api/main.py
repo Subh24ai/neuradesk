@@ -30,12 +30,15 @@ from sqlalchemy import func, or_
 from sqlalchemy import text as sa_text
 from sqlalchemy.orm import Session
 
+from agents.escalation_node import escalation_node
 from agents.graph import build_graph, build_initial_state, get_checkpointer
 from agents.graph import graph as langgraph_graph
+from api import audit
 from api.a2a import router as a2a_router
 from api.admin import _publish_sse, admin_router
 from api.auth import _decode_token, _revoke_other_sessions, auth_router, get_current_user
 from api.email import send_ticket_notification
+from api.kb_access import readable_docs
 from api.models import (
     MAX_OFFSET,
     Base,
@@ -43,7 +46,6 @@ from api.models import (
     CommentResponse,
     OrganizationModel,
     OrgConfigModel,
-    OrgKnowledgeDocModel,
     SessionLocal,
     TicketCommentModel,
     TicketCreateRequest,
@@ -56,9 +58,15 @@ from api.models import (
     get_db,
 )
 from api.org import escalation_email, has_other_active_admin, org_router
+from api.row_security import enable_row_security, is_active, limit_to_org
+from api.usage import LIMIT_REACHED_MESSAGE, limit_reached, record_usage
+from core.alerts import install_alerts
 from core.config import get_settings
 from core.dspy_config import configure_dspy
+from core.llm import has_key
+from core.llm import models as llm_models
 from core.ratelimit import make_limiter
+from core.usage import metered
 from storage.gcs import upload_image_b64
 from tracing.langsmith import get_trace_url
 
@@ -138,7 +146,7 @@ def _recover_stale_tickets() -> None:
         for ticket in stale:
             ticket.status = "failed"
             ticket.escalation_reason = _FAILED_MESSAGE
-            log.warning("stale_ticket_recovery.recovered", ticket_id=ticket.id)
+            log.error("stale_ticket_recovery.recovered", ticket_id=ticket.id)
         if stale:
             db.commit()
     except Exception:
@@ -156,6 +164,11 @@ async def _stale_ticket_recovery_loop() -> None:
             _recover_stale_tickets()
         except Exception:
             log.exception("stale_ticket_recovery.loop_error")
+        try:
+            with SessionLocal() as db:
+                audit.delete_old_entries(db, _cfg.audit_retention_days)
+        except Exception:
+            log.exception("audit.cleanup_error")
 
 
 async def _faiss_reload_loop() -> None:
@@ -229,7 +242,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     Shutdown: cancel recovery loop, release checkpointer connection.
     """
     global langgraph_graph
+    install_alerts()
     Base.metadata.create_all(bind=engine)
+    enable_row_security(engine)
     configure_dspy()
 
     checkpointer_cm = get_checkpointer()
@@ -334,6 +349,19 @@ async def _security_headers(request: Request, call_next: Callable[[Request], Awa
     return response
 
 
+@app.exception_handler(Exception)
+async def _unexpected_error(request: Request, exc: Exception) -> JSONResponse:
+    """Log (and so alert about) any error no endpoint handled; show the user no detail."""
+    # The route's pattern, not the address: addresses can hold IDs and tokens.
+    route = getattr(request.scope.get("route"), "path", "unknown")
+    log.error("http.unexpected_error", route=route, exc_type=type(exc).__name__)
+    return JSONResponse(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        content={"detail": {"error": "Something went wrong on our side. Please try again in a minute.",
+                            "code": "INTERNAL_ERROR"}},
+    )
+
+
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
@@ -385,21 +413,15 @@ def health_deep() -> dict:
 
     # LLM provider config check — cheap (verifies a key is present, no round-trip),
     # so the UI "agents online" badge reflects real reachability, not just liveness.
-    provider = os.getenv("LLM_PROVIDER", "groq").lower()
-    _key_var = {
-        "groq": "GROQ_API_KEY",
-        "anthropic": "ANTHROPIC_API_KEY",
-        "openai": "OPENAI_API_KEY",
-    }.get(provider)
-    if _key_var and os.getenv(_key_var):
-        checks["llm"] = "ok"
-    else:
+    try:
+        checks["llm"] = "ok" if any(has_key(m) for m in llm_models()) else "error: not configured"
+    except ValueError:  # unknown LLM_PROVIDER
         checks["llm"] = "error: not configured"
 
     all_ok = all(v == "ok" for v in checks.values())
     if not all_ok:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=checks)
-    return {"status": "ok", "checks": checks}
+    return {"status": "ok", "checks": checks, "row_security": "on" if is_active(engine) else "off"}
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -653,7 +675,9 @@ async def confirm_action(
             detail={"error": "Ticket is not awaiting confirmation", "code": "INVALID_TICKET_STATUS"},
         )
 
-    db.commit()  # release this request's connection while the action runs
+    audit.record(db, "action.confirmed", org_id=ticket.org_id, actor=current_user,
+                 ticket_id=ticket_id, intent=ticket.intent or ticket.category)
+    db.commit()  # also releases this request's connection while the action runs
     await _process_ticket(ticket_id, resume_confirmed=True)
 
     db.expire_all()  # _process_ticket committed through its own session
@@ -694,6 +718,8 @@ def cancel_action(
     ticket.status = "cancelled"
     ticket.escalation_reason = None
     ticket.resolution = "You cancelled this request. Nothing was changed."
+    audit.record(db, "action.cancelled", org_id=ticket.org_id, actor=current_user,
+                 ticket_id=ticket_id, intent=ticket.intent or ticket.category)
     db.commit()
     db.refresh(ticket)
 
@@ -753,6 +779,7 @@ def _load_org_context(db: Session, ticket: TicketModel) -> dict:
     ctx: dict = {
         "org_name": "",
         "org_kb_docs": [],
+        "org_has_kb": False,
         "org_api_url": None,
         "org_api_secret": None,
         # Only for tickets without an organisation; see escalation_email().
@@ -760,12 +787,10 @@ def _load_org_context(db: Session, ticket: TicketModel) -> dict:
         "slack_webhook_url": None,
     }
     if ticket.org_id:
-        kb_rows = (
-            db.query(OrgKnowledgeDocModel)
-            .filter(OrgKnowledgeDocModel.org_id == ticket.org_id)
-            .all()
+        # Only what the employee may read: the AI can't repeat what it never sees.
+        ctx["org_kb_docs"], ctx["org_has_kb"] = readable_docs(
+            db, ticket.org_id, db.get(UserModel, ticket.user_id)
         )
-        ctx["org_kb_docs"] = [{"title": r.title, "content": r.content} for r in kb_rows]
         org_cfg = db.get(OrgConfigModel, ticket.org_id)
         if org_cfg:
             ctx["org_api_url"] = org_cfg.itsm_url or None
@@ -871,6 +896,7 @@ async def _process_ticket(
         ticket = db.get(TicketModel, ticket_id)
         if ticket is None:
             return {"status": "failed"}
+        limit_to_org(db, ticket.org_id)
         owner = db.get(UserModel, ticket.user_id)
         user_email = owner.email if owner else ""
         ctx = _load_org_context(db, ticket)
@@ -882,6 +908,7 @@ async def _process_ticket(
             org_id=ticket.org_id,
             raw_image_b64=ticket.raw_image_b64,
             user_email=user_email,
+            ticket_id=ticket_id,
             **ctx,
         )
         if resume_confirmed:
@@ -890,6 +917,8 @@ async def _process_ticket(
             initial_state["priority"] = ticket.priority
             initial_state["confidence"] = ticket.confidence
             initial_state["action_confirmed"] = True
+        # A confirmed action was already paid for: it needs no AI to run.
+        over_limit = not resume_confirmed and limit_reached(db, ticket.org_id)
         final_state: dict = {}
         # Return the connection to the pool while the agents work (up to minutes when
         # the LLM is busy). Holding one per ticket let a handful of simultaneous
@@ -897,6 +926,15 @@ async def _process_ticket(
         db.commit()
 
         async def _run() -> None:
+            if over_limit:
+                log.warning("ticket.usage_limit_reached", ticket_id=ticket_id, org_id=initial_state["org_id"])
+                handed_over = await asyncio.to_thread(
+                    escalation_node, {**initial_state, "escalation_reason": LIMIT_REACHED_MESSAGE}
+                )
+                final_state.update(handed_over)
+                if on_node is not None:
+                    await on_node("escalation_node", dict(handed_over))
+                return
             async for chunk in langgraph_graph.astream(
                 initial_state,
                 config={"configurable": {"thread_id": ticket_id}},
@@ -908,7 +946,11 @@ async def _process_ticket(
                         await on_node(node_name, node_output)
 
         try:
-            await asyncio.wait_for(_run(), timeout=_GRAPH_EXECUTION_TIMEOUT)
+            with metered() as meter:
+                try:
+                    await asyncio.wait_for(_run(), timeout=_GRAPH_EXECUTION_TIMEOUT)
+                finally:
+                    record_usage(db, ticket.org_id, meter)
         except TimeoutError:
             log.error("ticket.process_timeout", ticket_id=ticket_id)
             ticket.status = "failed"
@@ -941,6 +983,10 @@ async def _process_ticket(
         ticket.assignee_group = final_state.get("assignee_group")
         ticket.priority = final_state.get("priority")
         ticket.trace_url = trace_url
+        if str(final_state.get("action_taken") or "").endswith("_executed"):
+            # Recorded even if a later step failed: the IT/HR system was already changed.
+            audit.record(db, "action.done", org_id=ticket.org_id, target=user_email or None,
+                         ticket_id=ticket_id, intent=final_state.get("intent"))
         if resume_confirmed and not failed_reason and owner is not None:
             note = _end_sign_in(db, owner, final_state)
             if note:

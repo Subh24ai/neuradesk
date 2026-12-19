@@ -166,7 +166,7 @@ def test_dateless_leave_gets_a_question_answering_prompt() -> None:
     retriever = MagicMock()
     retriever.search.return_value = [{"source": "leave.md", "content": "Sick leave: tell your manager.", "score": 5.0}]
     state = _leave_state("I'm sick today, what do I need to do?", {})
-    with patch("agents.knowledge_node.get_llm", return_value=llm), \
+    with patch("core.llm.get_llm", return_value=llm), \
          patch("agents.knowledge_node.get_retriever", return_value=retriever):
         out = knowledge_node(state)  # type: ignore[arg-type]
     prompt = str(llm.invoke.call_args[0][0][1].content)

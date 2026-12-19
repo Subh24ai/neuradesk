@@ -16,8 +16,20 @@ jobs:
       ENTERPRISE_API_SECRET: "test-enterprise-secret"
       API_SECRET_KEY: "test-api-secret-key-32chars!!"
       ENTERPRISE_API_BASE_URL: "http://localhost:8001"
-      # GROQ vars used only for the RAGAS eval step (gated below).
-      GROQ_MODEL: "openai/gpt-oss-20b"
+      # Enables the tests for simultaneous requests and row-level security.
+      TEST_POSTGRES_URL: "postgresql://neuradesk:neuradesk@localhost:5432/neuradesk_test"
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: neuradesk
+          POSTGRES_PASSWORD: neuradesk
+          POSTGRES_DB: neuradesk_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U neuradesk" --health-interval 5s
+          --health-timeout 5s --health-retries 10
 
     steps:
       - uses: actions/checkout@v4
@@ -34,15 +46,15 @@ jobs:
       - name: pytest
         run: pytest tests/ -v --tb=short --ignore=tests/eval_rag.py
 
-      # ── RAGAS eval (requires GROQ_API_KEY secret) ─────────────────────────
-      # Add GROQ_API_KEY under repo Settings → Secrets → Actions to enable.
-      # The step is skipped (not failed) when the secret is absent so PRs from
-      # forks without access to secrets still pass CI.
-      - name: RAGAS faithfulness eval (≥ 0.8 threshold)
-        if: ${{ env.GROQ_API_KEY != '' }}
+      # ── The API on Postgres, with the database separating organisations ────
+      # The AI's answers are checked in ai-quality.yml.
+      - name: pytest on Postgres with row-level security
         env:
-          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
-        run: python tests/eval_rag.py
+          TEST_ALL_ON_POSTGRES: "1"
+        run: >
+          pytest --tb=short tests/test_api.py tests/test_org_settings.py
+          tests/test_document_access.py tests/test_audit_and_alerts.py
+          tests/test_security_hardening.py tests/test_verification_findings.py
 
       # ── Lint ──────────────────────────────────────────────────────────────
       - name: ruff

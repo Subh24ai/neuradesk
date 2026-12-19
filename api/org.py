@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from api import audit
 from api.auth import _revoke_other_sessions, get_current_user
 from api.models import (
     MemberResponse,
@@ -150,6 +151,7 @@ def update_org_settings(
         cfg.slack_webhook_url = encrypt(req.slack_webhook_url) if req.slack_webhook_url else None
     if "support_email" in sent:
         cfg.support_email = req.support_email
+    audit.record(db, "settings.changed", org_id=org_id, actor=current_user, fields=sorted(sent))
     db.commit()
     log.info("org.settings_updated", org_id=org_id, fields=sorted(sent), by=current_user.id)
     return _settings_response(db, org_id)
@@ -204,6 +206,7 @@ def regenerate_invite(
             detail={"error": "Organisation not found", "code": "ORG_NOT_FOUND"},
         )
     org.invite_code = secrets.token_urlsafe(12)
+    audit.record(db, "invite_code.regenerated", org_id=org.id, actor=current_user)
     db.commit()
     log.info("org.invite_regenerated", org_id=org.id)
     return OrgResponse(
@@ -241,7 +244,7 @@ def list_members(
         members=[
             MemberResponse(
                 id=m.id, email=m.email, first_name=m.first_name, last_name=m.last_name,
-                role=m.role, is_active=m.is_active, created_at=m.created_at,
+                role=m.role, team=m.team, is_active=m.is_active, created_at=m.created_at,
             )
             for m in members
         ],
@@ -252,7 +255,7 @@ def list_members(
 @org_router.patch(
     "/members/{user_id}",
     response_model=MemberResponse,
-    summary="Change a member's role or deactivate/reactivate them (admin only)",
+    summary="Change a member's role or team, or deactivate/reactivate them (admin only)",
 )
 def update_member(
     user_id: str,
@@ -273,7 +276,7 @@ def update_member(
             status_code=status.HTTP_404_NOT_FOUND,
             detail={"error": "Member not found", "code": "MEMBER_NOT_FOUND"},
         )
-    if member.id == current_user.id:
+    if member.id == current_user.id and (req.role is not None or req.is_active is not None):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail={"error": "You can't change your own role or access", "code": "CANNOT_MODIFY_SELF"},
@@ -288,7 +291,18 @@ def update_member(
             detail={"error": "Your organisation needs at least one active admin", "code": "LAST_ADMIN"},
         )
 
-    member.role = new_role
+    new_team = req.team if "team" in req.model_fields_set else member.team
+    changes = {
+        "member.role": (member.role, new_role),
+        "member.team": (member.team, new_team),
+        "member.access": ("active" if member.is_active else "deactivated",
+                          "active" if new_active else "deactivated"),
+    }
+    for action, (before, after) in changes.items():
+        if before != after:
+            audit.record(db, action, org_id=current_user.org_id, actor=current_user, target=member.email,
+                         before=before, after=after)
+    member.role, member.team = new_role, new_team
     deactivating = member.is_active and not new_active
     member.is_active = new_active
     revoked = _revoke_other_sessions(db, member.id, keep_jti=None) if deactivating else 0
@@ -297,5 +311,5 @@ def update_member(
              role=member.role, is_active=member.is_active, sessions_revoked=revoked, by=current_user.id)
     return MemberResponse(
         id=member.id, email=member.email, first_name=member.first_name, last_name=member.last_name,
-        role=member.role, is_active=member.is_active, created_at=member.created_at,
+        role=member.role, team=member.team, is_active=member.is_active, created_at=member.created_at,
     )

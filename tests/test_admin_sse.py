@@ -55,6 +55,7 @@ async def test_stream_delivers_published_event(sse_session) -> None:
     """A published event is delivered to a polling SSE stream (proves cross-worker path)."""
     _publish_sse("org-x", {"ticket_id": "tx", "status": "escalated"})
     gen = _sse_event_stream("org-x", start_after_id=0)
+    assert (await gen.__anext__()).startswith(":")  # sent at once, so the browser knows it is connected
     frame = await gen.__anext__()  # first poll returns the backlog immediately
     await gen.aclose()
     assert frame.startswith("data: ")

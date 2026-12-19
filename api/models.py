@@ -2,16 +2,36 @@
 
 import base64
 import binascii
+import json
 import os
 import re
 import uuid
 from collections.abc import Generator
-from datetime import UTC, datetime
-from typing import Annotated, Any
+from datetime import UTC, date, datetime
+from typing import Annotated, Any, Literal
 
 from dotenv import load_dotenv
-from pydantic import BaseModel, EmailStr, Field, StringConstraints, field_validator
-from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, String, Text, create_engine
+from pydantic import (
+    AliasChoices,
+    BaseModel,
+    EmailStr,
+    Field,
+    StringConstraints,
+    field_validator,
+    model_validator,
+)
+from sqlalchemy import (
+    BigInteger,
+    Boolean,
+    Date,
+    DateTime,
+    Float,
+    ForeignKey,
+    Integer,
+    String,
+    Text,
+    create_engine,
+)
 from sqlalchemy import true as sa_true
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 
@@ -80,6 +100,21 @@ class OrgConfigModel(Base):
     slack_webhook_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
     itsm_secret_enc: Mapped[str | None] = mapped_column(Text, nullable=True)
     support_email: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    # Tokens per day; null → ORG_DAILY_TOKEN_LIMIT, 0 → no limit. Set by the host, not by admins.
+    daily_token_limit: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
+
+class OrgUsageModel(Base):
+    """AI tokens one organisation used on one day (UTC)."""
+
+    __tablename__ = "org_usage"
+
+    org_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organizations.id"), primary_key=True
+    )
+    day: Mapped[date] = mapped_column(Date, primary_key=True)
+    tokens: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0, server_default="0")
+    ai_calls: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
 
 
 class UserModel(Base):
@@ -98,6 +133,8 @@ class UserModel(Base):
         String(36), ForeignKey("organizations.id"), nullable=True, index=True
     )
     role: Mapped[str] = mapped_column(String(20), nullable=False, default="member")
+    # Set by an admin, e.g. "HR". Decides which restricted documents answer this person.
+    team: Mapped[str | None] = mapped_column(String(50), nullable=True)
     is_verified: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     # False once an admin deactivates the account (offboarding). Kept instead of
     # deleting so the user's ticket history and audit trail stay intact.
@@ -171,6 +208,11 @@ class OrgKnowledgeDocModel(Base):
     content: Mapped[str] = mapped_column(Text, nullable=False)
     source_type: Mapped[str | None] = mapped_column(String(20), nullable=True, default="manual")
     file_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    # Shown to the admin when the text seems to give instructions to the AI.
+    security_warning: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Who may get answers from it: everyone, admins, or the teams in audience_teams (JSON list).
+    audience: Mapped[str] = mapped_column(String(20), nullable=False, default="everyone", server_default="everyone")
+    audience_teams: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)
     )
@@ -287,6 +329,25 @@ class AdminEventModel(Base):
     )
 
 
+class AuditEventModel(Base):
+    """One entry of an organisation's audit log (see api/audit.py)."""
+
+    __tablename__ = "audit_events"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    org_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
+    # The email is copied so the entry still names the person if the account changes.
+    actor_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    actor_email: Mapped[str] = mapped_column(String(255), nullable=False)
+    action: Mapped[str] = mapped_column(String(50), nullable=False)
+    target: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    detail: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, index=True,
+        default=lambda: datetime.now(UTC),
+    )
+
+
 # ── DB session dependency ─────────────────────────────────────────────────────
 
 def get_db() -> Generator[Session, None, None]:
@@ -320,6 +381,9 @@ class UTCResponse(BaseModel):
 # Text people type: surrounding whitespace is dropped before length checks, so a
 # field of only spaces counts as empty.
 TrimmedStr = Annotated[str, StringConstraints(strip_whitespace=True)]
+
+# A comma separates teams in the upload form, so a name can't contain one.
+TeamName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=50, pattern=r"^[^,\n]+$")]
 
 # Largest page offset accepted. Beyond 64 bits Postgres raises instead of
 # returning an empty page.
@@ -505,6 +569,7 @@ class MemberResponse(UTCResponse):
     first_name: str | None = None
     last_name: str | None = None
     role: str
+    team: str | None = None
     is_active: bool = True
     created_at: datetime
 
@@ -512,8 +577,9 @@ class MemberResponse(UTCResponse):
 
 
 class MemberUpdateRequest(RequestBody):
-    """PATCH /orgs/members/{user_id} body — change role and/or access."""
+    """PATCH /orgs/members/{user_id} body — change role, access and/or team (null: no team)."""
 
+    team: TeamName | None = None
     role: str | None = Field(None, pattern="^(admin|member)$")
     is_active: bool | None = None
 
@@ -603,11 +669,35 @@ class TicketResolveRequest(RequestBody):
 
 # ── Knowledge base schemas ────────────────────────────────────────────────────
 
-class KnowledgeDocCreate(RequestBody):
+class KnowledgeAudience(RequestBody):
+    """Who may get answers from a document."""
+
+    audience: Literal["everyone", "admins", "teams"] = "everyone"
+    teams: list[TeamName] = Field(default_factory=list, max_length=20)
+
+    @model_validator(mode="after")
+    def _teams_fit_audience(self) -> "KnowledgeAudience":
+        """A document for teams names at least one; other documents name none."""
+        if self.audience != "teams":
+            self.teams = []
+        elif not self.teams:
+            raise ValueError("Choose at least one team")
+        else:
+            self.teams = list({t.casefold(): t for t in reversed(self.teams)}.values())[::-1]
+        return self
+
+
+class KnowledgeDocCreate(KnowledgeAudience):
     """POST /admin/kb body."""
 
     title: TrimmedStr = Field(..., min_length=1, max_length=255)
     content: TrimmedStr = Field(..., min_length=10)
+
+
+class KnowledgeDocUpdate(KnowledgeAudience):
+    """PATCH /admin/kb/{doc_id} body — change who may get answers from it."""
+
+    audience: Literal["everyone", "admins", "teams"]
 
 
 class KnowledgeDocResponse(UTCResponse):
@@ -618,7 +708,16 @@ class KnowledgeDocResponse(UTCResponse):
     content: str
     source_type: str | None = "manual"
     file_name: str | None = None
+    security_warning: str | None = None
+    audience: str = "everyone"
+    teams: list[str] = Field(default_factory=list, validation_alias=AliasChoices("audience_teams", "teams"))
     created_at: datetime
+
+    @field_validator("teams", mode="before")
+    @classmethod
+    def _teams_from_json(cls, value: Any) -> Any:
+        """The database keeps the list as JSON text."""
+        return json.loads(value) if isinstance(value, str) else value or []
 
     model_config = {"from_attributes": True}
 
@@ -627,6 +726,34 @@ class KnowledgeDocListResponse(BaseModel):
     """List of org KB documents."""
 
     docs: list[KnowledgeDocResponse]
+    total: int
+
+
+# ── Audit log schemas ─────────────────────────────────────────────────────────
+
+class AuditEventResponse(UTCResponse):
+    """One audit log entry."""
+
+    id: int
+    actor_email: str
+    action: str
+    target: str | None = None
+    detail: dict[str, Any] = Field(default_factory=dict)
+    created_at: datetime
+
+    model_config = {"from_attributes": True}
+
+    @field_validator("detail", mode="before")
+    @classmethod
+    def _detail_from_json(cls, value: Any) -> Any:
+        """The database keeps it as JSON text."""
+        return json.loads(value) if isinstance(value, str) else value or {}
+
+
+class AuditListResponse(BaseModel):
+    """One page of the audit log, newest first."""
+
+    events: list[AuditEventResponse]
     total: int
 
 
