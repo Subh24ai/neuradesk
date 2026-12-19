@@ -55,7 +55,7 @@ from api.models import (
     engine,
     get_db,
 )
-from api.org import has_other_active_admin, org_router
+from api.org import escalation_email, has_other_active_admin, org_router
 from core.config import get_settings
 from core.dspy_config import configure_dspy
 from core.ratelimit import make_limiter
@@ -753,6 +753,8 @@ def _load_org_context(db: Session, ticket: TicketModel) -> dict:
         "org_name": "",
         "org_kb_docs": [],
         "org_api_url": None,
+        "org_api_secret": None,
+        # Only for tickets without an organisation; see escalation_email().
         "support_email": os.getenv("SUPPORT_EMAIL", ""),
         "slack_webhook_url": None,
     }
@@ -766,7 +768,9 @@ def _load_org_context(db: Session, ticket: TicketModel) -> dict:
         org_cfg = db.get(OrgConfigModel, ticket.org_id)
         if org_cfg:
             ctx["org_api_url"] = org_cfg.itsm_url or None
+            ctx["org_api_secret"] = org_cfg.itsm_secret_enc or None
             ctx["slack_webhook_url"] = org_cfg.slack_webhook_url or None
+        ctx["support_email"] = escalation_email(db, ticket.org_id) or ""
         org_obj = db.get(OrganizationModel, ticket.org_id)
         ctx["org_name"] = org_obj.name if org_obj else ""
     return ctx

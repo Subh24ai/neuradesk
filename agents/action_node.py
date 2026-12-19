@@ -13,6 +13,8 @@ import structlog
 
 from agents.state import TicketState
 from core.config import get_settings
+from core.outbound import check_outbound_url
+from core.secretbox import decrypt
 from tracing.langsmith import traceable
 
 _cfg = get_settings()
@@ -84,19 +86,30 @@ _RETRY_DELAYS: list[float] = _cfg.action_retry_delays
 _CONFIDENCE_THRESHOLD: float = _cfg.escalation_confidence_threshold
 
 
-@traceable(name="_post_enterprise", run_type="tool", metadata={"layer": "enterprise_api"})
+def _without_secret(inputs: dict[str, Any]) -> dict[str, Any]:
+    """Trace inputs minus the API password, which must never reach LangSmith."""
+    return {k: v for k, v in inputs.items() if k != "secret"}
+
+
+@traceable(name="_post_enterprise", run_type="tool", metadata={"layer": "enterprise_api"},
+           process_inputs=_without_secret)
 async def _post_enterprise(
     endpoint: str,
     payload: dict[str, Any],
     base_url: str,
     secret: str,
+    org_id: str | None = None,
 ) -> dict[str, Any]:
     """POST payload to the enterprise API with exponential-backoff retry.
 
     Makes up to 4 attempts (1 initial + 3 retries) on transient
     network/timeout errors.
-    4xx client errors are not retried.
+    4xx client errors are not retried. ``org_id`` tells the receiving system
+    which organisation the request belongs to.
     """
+    headers = {"Authorization": f"Bearer {secret}"}
+    if org_id:
+        headers["X-NeuraDesk-Org-Id"] = org_id
     last_exc: Exception | None = None
     for attempt, delay in enumerate([(0.0)] + _RETRY_DELAYS, start=1):
         if delay:
@@ -106,7 +119,7 @@ async def _post_enterprise(
                 resp = await client.post(
                     f"{base_url}{endpoint}",
                     json=payload,
-                    headers={"Authorization": f"Bearer {secret}"},
+                    headers=headers,
                 )
                 resp.raise_for_status()
                 return resp.json()
@@ -304,6 +317,23 @@ def _leave_date_problem(start_iso: str, end_iso: str) -> str | None:
     if start < _today():
         return f"The leave starts on {_fmt_day(start_iso)}, which is in the past."
     return None
+
+
+async def _enterprise_target(state: TicketState) -> tuple[str, str]:
+    """Return (base URL, password) of the IT/HR system for this ticket's organisation.
+
+    An organisation with its own system always uses its own password. The shared
+    password is never sent to an address an organisation entered.
+    """
+    org_url = state.get("org_api_url")
+    if not org_url:
+        return (os.getenv("ENTERPRISE_API_BASE_URL", "http://localhost:8001"),
+                os.getenv("ENTERPRISE_API_SECRET", ""))
+    stored = state.get("org_api_secret")
+    if not stored:
+        raise RuntimeError("The organisation's IT/HR system has no password set")
+    # Checked again here: the name may resolve to another address than when saved.
+    return await asyncio.to_thread(check_outbound_url, org_url), decrypt(stored)
 
 
 def _requested_resources(entities: dict[str, str]) -> list[str]:
@@ -603,18 +633,18 @@ async def action_node(state: TicketState) -> TicketState:
 
     try:
         if endpoint:
-            base_url = state.get("org_api_url") or os.getenv("ENTERPRISE_API_BASE_URL", "http://localhost:8001")
-            secret = os.getenv("ENTERPRISE_API_SECRET", "")
+            base_url, secret = await _enterprise_target(state)
+            org_id = state.get("org_id")
             payload = _build_payload(intent, state)
             if intent == "access_request":
                 # One provisioning call per named system.
                 results = [
-                    await _post_enterprise(endpoint, {**payload, "resource": res}, base_url, secret)
+                    await _post_enterprise(endpoint, {**payload, "resource": res}, base_url, secret, org_id=org_id)
                     for res in _requested_resources(entities)
                 ]
                 action_result = results[0] if len(results) == 1 else {"results": results}
             else:
-                action_result = await _post_enterprise(endpoint, payload, base_url, secret)
+                action_result = await _post_enterprise(endpoint, payload, base_url, secret, org_id=org_id)
 
         updates: dict = {
             "action_taken": f"{intent}_executed",

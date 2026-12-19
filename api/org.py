@@ -4,6 +4,7 @@ import secrets
 
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from api.auth import _revoke_other_sessions, get_current_user
@@ -12,10 +13,15 @@ from api.models import (
     MembersListResponse,
     MemberUpdateRequest,
     OrganizationModel,
+    OrgConfigModel,
     OrgResponse,
+    OrgSettingsResponse,
+    OrgSettingsUpdateRequest,
     UserModel,
     get_db,
 )
+from core.outbound import UnsafeUrlError, check_outbound_url
+from core.secretbox import encrypt
 
 log = structlog.get_logger(__name__)
 
@@ -39,6 +45,114 @@ def has_other_active_admin(db: Session, user: UserModel) -> bool:
                 UserModel.is_active == True, UserModel.id != user.id)  # noqa: E712
         .count()
     ) > 0
+
+
+def escalation_email(db: Session, org_id: str) -> str | None:
+    """Where an organisation's escalation alerts go.
+
+    Its own support address, else its longest-standing active admin. Never the
+    platform-wide SUPPORT_EMAIL: one company's tickets must not reach another's inbox.
+    """
+    cfg = db.get(OrgConfigModel, org_id)
+    if cfg and cfg.support_email:
+        return cfg.support_email
+    admin = (
+        db.query(UserModel)
+        .filter(UserModel.org_id == org_id, UserModel.role == "admin",
+                UserModel.is_active == True, UserModel.is_verified == True)  # noqa: E712
+        .order_by(UserModel.created_at)
+        .first()
+    )
+    return admin.email if admin else None
+
+
+def _settings_response(db: Session, org_id: str) -> OrgSettingsResponse:
+    """Describe the saved settings without revealing any secret."""
+    cfg = db.get(OrgConfigModel, org_id)
+    return OrgSettingsResponse(
+        api_url=cfg.itsm_url if cfg else None,
+        api_secret_set=bool(cfg and cfg.itsm_secret_enc),
+        slack_connected=bool(cfg and cfg.slack_webhook_url),
+        support_email=cfg.support_email if cfg else None,
+        escalations_go_to=escalation_email(db, org_id),
+    )
+
+
+def _settings_org(user: UserModel) -> str:
+    """The organisation whose settings this user may manage (403/404 otherwise)."""
+    _require_admin(user)
+    if not user.org_id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"error": "User has no organisation", "code": "NO_ORG"},
+        )
+    return user.org_id
+
+
+@org_router.get("/settings", response_model=OrgSettingsResponse,
+                summary="Get the organisation's IT/HR system, Slack and support email (admin only)")
+def get_org_settings(
+    current_user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> OrgSettingsResponse:
+    """Return the caller's organisation settings. Passwords are never included."""
+    return _settings_response(db, _settings_org(current_user))
+
+
+@org_router.patch("/settings", response_model=OrgSettingsResponse,
+                  summary="Change the organisation's IT/HR system, Slack or support email (admin only)")
+def update_org_settings(
+    req: OrgSettingsUpdateRequest,
+    current_user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> OrgSettingsResponse:
+    """Save the given fields. Omitted fields are unchanged; null clears one."""
+    org_id = _settings_org(current_user)
+    sent = req.model_fields_set
+
+    cfg = db.get(OrgConfigModel, org_id)
+    if cfg is None:
+        try:
+            with db.begin_nested():
+                db.add(OrgConfigModel(org_id=org_id))
+        except IntegrityError:
+            pass  # another admin created the row a moment ago
+        cfg = db.get(OrgConfigModel, org_id)
+
+    if "api_url" in sent and req.api_url is None:
+        cfg.itsm_url = cfg.itsm_secret_enc = None
+    elif sent & {"api_url", "api_secret"}:
+        url = cfg.itsm_url
+        if req.api_url is not None:
+            try:
+                url = check_outbound_url(req.api_url)
+            except UnsafeUrlError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail={"error": str(exc), "code": "API_URL_INVALID"},
+                ) from exc
+        if not url:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail={"error": "Enter the address of your IT/HR system too", "code": "API_URL_REQUIRED"},
+            )
+        # A stored password belongs to the address it was entered for. Sending it
+        # to a new one would let any admin read it by changing the address.
+        if req.api_secret is None and (url != cfg.itsm_url or not cfg.itsm_secret_enc or "api_secret" in sent):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail={"error": "Enter the password for this IT/HR system", "code": "API_SECRET_REQUIRED"},
+            )
+        cfg.itsm_url = url
+        if req.api_secret is not None:
+            cfg.itsm_secret_enc = encrypt(req.api_secret)
+    if "slack_webhook_url" in sent:
+        cfg.slack_webhook_url = encrypt(req.slack_webhook_url) if req.slack_webhook_url else None
+    if "support_email" in sent:
+        cfg.support_email = req.support_email
+    db.commit()
+    log.info("org.settings_updated", org_id=org_id, fields=sorted(sent), by=current_user.id)
+    return _settings_response(db, org_id)
 
 
 @org_router.get("/me", response_model=OrgResponse, summary="Get the caller's organisation")

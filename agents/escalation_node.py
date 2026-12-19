@@ -4,6 +4,7 @@ import structlog
 
 from agents.state import TicketState
 from api.email import send_escalation_alert, send_ticket_notification
+from core.secretbox import decrypt
 from notifications.slack import send_slack_escalation
 from tracing.langsmith import traceable
 
@@ -97,7 +98,7 @@ def _send_escalation_notifications(
             log.warning(
                 "escalation_node.no_support_email",
                 ticket_id=ticket_id,
-                hint="Set SUPPORT_EMAIL env var or configure org SMTP to receive escalation alerts",
+                hint="Set a support email in Admin → Settings to receive escalation alerts",
             )
     except Exception as exc:
         log.warning("escalation_node.support_email_failed", ticket_id=ticket_id, error=str(exc))
@@ -126,7 +127,7 @@ def _send_escalation_notifications(
     try:
         if slack_webhook_url:
             send_slack_escalation(
-                webhook_url=slack_webhook_url,
+                webhook_url=decrypt(slack_webhook_url),
                 ticket_id=ticket_id,
                 reason=reason,
                 assignee_group=assignee,

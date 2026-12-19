@@ -4,7 +4,7 @@
 
 [![Python 3.11](https://img.shields.io/badge/python-3.11-blue)](https://python.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
-[![Tests](https://img.shields.io/badge/tests-442%20passing-brightgreen)](tests/)
+[![Tests](https://img.shields.io/badge/tests-470%20passing-brightgreen)](tests/)
 
 ## Live Demo
 - **App**: https://neuradesk-112430812621.us-central1.run.app
@@ -94,6 +94,7 @@ graph TD
 - ✅ Multimodal input — plain text and base-64 encoded screenshots (PNG, JPEG, GIF or WebP, up to 1 MB)
 - ✅ A2A protocol endpoint on the Knowledge Agent (agent-to-agent interop)
 - ✅ Production safety — destructive actions gated behind explicit confirmation; **every** enterprise action targets only the authenticated submitter (identity comes from the JWT, never from free-text in the ticket), and cross-user requests escalate to a human
+- ✅ Multi-tenant — each company's tickets, policies, members and settings are separate; admins connect their own IT/HR system, Slack and support email in **Admin → Settings** (passwords stored encrypted)
 - ✅ Pre-action safety gate — low-confidence, injected, or off-topic tickets escalate **before** any enterprise API call, never after
 - ✅ Auto-escalation with complete agent state forwarded to the human queue
 - ✅ LangSmith tracing on every node — no silent agent execution
@@ -225,7 +226,7 @@ curl http://localhost:8001/docs          # mock enterprise API is running
 
 **Tests and code quality**
 ```bash
-pytest tests/ -v                      # 443 backend tests (offline; no API key needed)
+pytest tests/ -v                      # 471 backend tests (offline; no API key needed)
 ruff check .                          # Python lint (same as CI)
 (cd frontend && npx tsc --noEmit)     # TypeScript type check
 (cd frontend && npm run build)        # production frontend build
@@ -286,6 +287,8 @@ neuradesk/
 | `POST` | `/tickets/{id}/cancel` | JWT | Cancel a destructive action — closes the ticket as `cancelled`, nothing is changed |
 | `GET` | `/auth/sessions` | JWT | List active sessions for the current user |
 | `DELETE` | `/auth/sessions/{jti}` | JWT | Revoke a session by JTI (remote sign-out) |
+| `GET` | `/orgs/settings` | JWT (admin) | The organisation's IT/HR system, Slack and support email — secrets only as set / not set |
+| `PATCH` | `/orgs/settings` | JWT (admin) | Change them; omitted fields stay, `null` clears one |
 | `POST` | `/admin/stream-token` | JWT | 60-second token that can only open the admin stream |
 | `GET` | `/admin/stream` | Stream token (query) | SSE stream of ticket events (admin) — durable, DB-backed, correct across multiple workers |
 | `GET` | `/health/deep` | — | Readiness probe — verifies DB, RAG index, and LLM provider config |
@@ -295,6 +298,8 @@ neuradesk/
 ### Enterprise Mock API — port 8001
 
 All endpoints require `Authorization: Bearer <ENTERPRISE_API_SECRET>` and append to `services/audit.jsonl`.
+
+A company's own system (set in **Admin → Settings**) must offer the same endpoints. It receives that company's password as the bearer token and the company's ID in the `X-NeuraDesk-Org-Id` header.
 
 | Method | Endpoint | Destructive | Description |
 |---|---|---|---|
@@ -437,7 +442,10 @@ Figures above were measured with Groq `llama-3.3-70b-versatile` / `llama-3.1-8b-
 - Groq single point of failure — no fallback LLM configured
 - Audit log: RotatingFileHandler, 10 MB max, 5 backups (~60 MB cap)
 - RAG answer relevancy 0.44 — corpus too small; improves with more KB documents
-- `SUPPORT_EMAIL` / SMTP must be configured manually per org
+- Emails are sent from one platform-wide SMTP account; companies can't use their own sender yet
+- Company separation is enforced in application queries only, with no Postgres row-level security yet
+- No per-company usage limits: one busy company can use up the shared LLM quota
+- The MCP server can look up any company's ticket by ID, so run it only on a trusted machine
 - Cross-user / delegated actions escalate to a human — no admin "act on behalf of" role yet
 - Leave dates written as numbers (`22/12/2026`) aren't read, because day and month can be swapped; the ticket goes to a person
 - Groq's free tier (8,000 tokens/minute) slows back-to-back tickets, and a rate-limited triage goes to a person
@@ -453,6 +461,7 @@ Figures above were measured with Groq `llama-3.3-70b-versatile` / `llama-3.1-8b-
 - ✅ **v1.3 hardening** — authorization fix (JWT-only action identity), pre-action safety gate, confirm-action resume, cross-worker admin SSE, OTP lockout, `.dockerignore`, lazy A2A key — 209 tests green
 - ✅ **v1.4 real-world readiness** — org-uploaded policies chunked and authoritative, policy questions answered from the org KB, decoupled ticket worker, safe `migrate_db`, Groq model update (`openai/gpt-oss-20b`), confirm-action and IAM-secret fixes, hermetic tests — 234 tests green, 12/12 live end-to-end checks
 - ✅ **v1.5 QA fixes** — leave dates, reset codes, single-use invites, text uploads, account removal, input checks — 442 tests green, 10/10 live browser checks
+- ✅ **v1.6 per-company settings** — own IT/HR system and encrypted password, Slack alerts, support email; two-company isolation tests — 470 tests green
 
 ---
 
