@@ -47,6 +47,8 @@ The action node checks this before dispatching — it never auto-executes.
 | **Cross-user and privileged requests** | Names another person, or asks for admin/production access | Escalates; the action target is always the signed-in submitter |
 | **Company separation** | Any request for another company's ticket, member, policy or invite | `404`, as if it did not exist |
 | **Company-entered addresses** | Saving an IT/HR address, and again before every call | In production only public `https://` addresses are called; otherwise the ticket escalates |
+| **Two people, one ticket** | Two admins answer, an admin answers while the agents work, or "Cancel" meets "Go ahead" | The first one counts. A second admin is told (`409 TICKET_CHANGED`); the agents never replace a person's answer |
+| **Guessing emailed codes** | More than 5 guesses of a code, or 10 for one email in 15 minutes | Refused, also when the guesses arrive together or a new code is requested |
 | **Repeated calls** | A timeout, a retry or a restarted worker | The call carries the same `Idempotency-Key`, so the IT/HR system returns the first result instead of acting again |
 | **Attack phrases in a ticket** | "Ignore the previous instructions" and similar, in several languages, or invisible text | Confidence capped to 0.3, so a person handles it |
 | **Orders in a document** | Text addressed to the AI in an uploaded policy | The admin is warned; those sentences never reach the model |
@@ -56,7 +58,7 @@ The action node checks this before dispatching — it never auto-executes.
 | **Confidence threshold** | `confidence < 0.6` after intake | `action_node` escalates before any enterprise API call |
 | **Unknown category** | `category == "unknown"` | Answered from the organisation's knowledge base when it covers the question; otherwise escalated. No API call either way |
 | **API error escalation** | Any `httpx` exception in action node | Sets `status="escalated"`, `error=str(exc)`, routes to escalation node |
-| **LangSmith silent-execution ban** | Project-wide (CLAUDE.md) | Every node decorated with `@traceable` — untraceable execution is a failing test |
+| **LangSmith silent-execution ban** | Project-wide | Every node decorated with `@traceable` — untraceable execution is a failing test |
 
 ---
 
@@ -78,7 +80,7 @@ The retriever (`rag/retriever.py`) runs FAISS and BM25 in parallel, merges resul
 
 **Why:** Dense retrieval (FAISS + sentence-transformers) excels at semantic similarity but misses exact keyword matches. Sparse retrieval (BM25) nails exact matches but is blind to paraphrase. Cross-encoder reranking corrects both: it sees the full query-chunk pair and produces calibrated relevance scores. RAGAS faithfulness reached **1.000** with this pipeline on the 10-document corpus.
 
-**Trade-off:** The cross-encoder adds ~150ms latency per retrieval call. Acceptable given the 2s end-to-end target for resolved tickets.
+**Trade-off:** The cross-encoder adds ~150ms latency per retrieval call. Acceptable next to the AI calls, which take most of the time of a ticket.
 
 ---
 
@@ -86,7 +88,7 @@ The retriever (`rag/retriever.py`) runs FAISS and BM25 in parallel, merges resul
 
 The triage classifier (`dspy_modules/triage.py`) is compiled once with `BootstrapFewShot` and the result serialised to `triage_compiled.json`. The API loads the compiled program at startup; DSPy's optimiser never runs in the hot path.
 
-**Why:** Online prompt optimisation adds 3–10s of LLM calls per request. Offline compilation gives the performance of a fine-tuned few-shot prompt with no per-request cost. Accuracy jumped from **66.7% → 93.3%** on the held-out validation set.
+**Why:** Online prompt optimisation adds 3–10s of LLM calls per request. Offline compilation gives the performance of a fine-tuned few-shot prompt with no per-request cost. Accuracy rose from **92.6% to 96.3%** on the 27-ticket validation set with the model used then ([BENCHMARKS.md](../BENCHMARKS.md)).
 
 **Invariant:** If `triage_compiled.json` is absent the code falls back to the uncompiled signature (tested in `test_triage.py::test_missing_compiled_file_returns_uncompiled`).
 
@@ -187,3 +189,17 @@ No filter or prompt stops every attack, so the design assumes that the AI can be
 Admin changes, sign-ins and completed actions are stored in `audit_events` (`api/audit.py`) in the same transaction as the change, without ticket or document text. Entries can't be edited through the app and are deleted after `AUDIT_RETENTION_DAYS`.
 
 `core/alerts.py` listens to the server's own error log. The first error of a kind sends an email or Slack message to the operator; repeats within `ALERT_REPEAT_MINUTES` are only counted.
+
+---
+
+### 12. Many people and processes at once
+
+Several server processes, admins and employees work on the same data, and a server can stop at any moment.
+
+- **A slow ticket holds up nobody.** Tickets with an open browser start at once. A background worker runs the others, five at a time per process. Database work runs outside the event loop, and requests wait in line for a connection; when the wait gets too long the answer is `503`, not a frozen server.
+- **Decisions are made by the database.** Claiming, confirming and cancelling a ticket, and counting guesses, are single conditional updates. Checking first and writing later would let simultaneous requests through.
+- **Startup takes turns.** Every process prepares the database when it starts. A PostgreSQL advisory lock lets one do it while the others wait.
+- **Shutdown finishes work.** A ticket runs in its own task, apart from the browser connection that started it. When a new version goes live, open connections are closed after 5 seconds and running tickets get 20 more.
+- **After a crash** a check every minute marks tickets as failed once their time limit (2 minutes) has passed.
+
+**Trade-off:** tickets cut off by a crash are not restarted automatically, because an action may already have been carried out. The employee is told and can send the request again.

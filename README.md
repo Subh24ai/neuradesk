@@ -4,14 +4,7 @@
 
 [![Python 3.11](https://img.shields.io/badge/python-3.11-blue)](https://python.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
-[![Tests](https://img.shields.io/badge/tests-705%20passing-brightgreen)](tests/)
-
-## Live Demo
-- **App**: https://neuradesk-112430812621.us-central1.run.app
-- **A2A Agent Card**: https://neuradesk-112430812621.us-central1.run.app/.well-known/agent.json
-- **API Docs**: https://neuradesk-112430812621.us-central1.run.app/docs
-
----
+[![Tests](https://img.shields.io/badge/tests-722%20passing-brightgreen)](tests/)
 
 ## What It Does
 
@@ -87,7 +80,8 @@ graph TD
 | API | FastAPI 0.115, WebSocket streaming, structlog |
 | Auth | JWT (PyJWT) + bcrypt, 8-hour sessions |
 | Database | PostgreSQL with row-level security per company, SQLAlchemy 2.0 `mapped_column` |
-| Cloud | GCP Cloud Run, Docker, docker-compose |
+| Frontend | React 18, TypeScript, Vite, Tailwind CSS |
+| Packaging | Docker (one image with the API and the web app), docker-compose |
 | Testing | pytest, RAGAS evaluation suite |
 
 ## Key Features
@@ -98,16 +92,19 @@ graph TD
 - ✅ Multimodal input — plain text and base-64 encoded screenshots (PNG, JPEG, GIF or WebP, up to 1 MB)
 - ✅ A2A protocol endpoint on the Knowledge Agent (agent-to-agent interop)
 - ✅ Production safety — destructive actions gated behind explicit confirmation; **every** enterprise action targets only the authenticated submitter (identity comes from the JWT, never from free-text in the ticket), and cross-user requests escalate to a human
-- ✅ Multi-tenant — each company's tickets, policies, members and settings are separate; admins connect their own IT/HR system, Slack and support email in **Admin → Settings** (passwords stored encrypted)
+- ✅ Multi-tenant — each company's tickets, policies, members and settings are separate; admins connect their own IT/HR system, Slack and support email in **Run the helpdesk → Settings** (passwords stored encrypted)
 - ✅ Pre-action safety gate — low-confidence, injected, or off-topic tickets escalate **before** any enterprise API call, never after
 - ✅ Auto-escalation with complete agent state forwarded to the human queue
 - ✅ LangSmith tracing on every node — no silent agent execution
-- ✅ JWT auth + session management (GET /auth/sessions, remote revocation), OTP brute-force lockout, JSON-lines audit log, structured errors
+- ✅ JWT auth + session management (GET /auth/sessions, remote revocation), limits on guessing passwords and emailed codes that hold even when guesses are sent in parallel, JSON-lines audit log, structured errors
 - ✅ AI quality checks on GitHub — a pull request that changes the AI is tested on real questions and attacks before it is merged (needs the `GROQ_API_KEY` secret); RAGAS suite for deeper runs
 - ✅ Prompt injection defence — attack phrases in several languages send a ticket to a person; orders hidden in documents are removed and the admin is warned; answers can't carry unknown links or ask for a password
 - ✅ No repeated actions — every action carries a stable `Idempotency-Key`, so a retry never resets a password or records leave twice
 - ✅ Backup AI model — if the main model fails or is out of quota, the next one answers; each company has a daily AI limit, after which tickets go to its team
 - ✅ Document permissions — a policy can be for everyone, certain teams or admins only; others never get answers from it
+- ✅ Made for teams — two admins can't answer the same ticket unnoticed, and support's answers appear on the employee's open ticket without reloading
+- ✅ Profile page for every member and admin — name, password and signed-in devices
+- ✅ Updates without lost tickets — on a normal shutdown the server finishes the tickets it is working on
 - ✅ Activity log and error alerts — admins see who did what; the operator gets an email or Slack message when something breaks
 
 ## Quickstart
@@ -157,9 +154,9 @@ cd frontend && npm run dev
 ```
 Both Python services read `ENTERPRISE_API_SECRET` from `.env`, so they always match — don't override it on the command line.
 
-**4. Use it:** open **http://localhost:3000** and create an organization (you become its admin). With no SMTP configured, no email is sent — on the "Check your email" screen click **"Dev mode — click to reveal OTP"** and type the 6-digit code. Then submit a ticket such as *"I forgot my password"*.
+**4. Use it:** open **http://localhost:3000** and create an organization (you become its admin). With no SMTP configured, no email is sent — on the "Check your email" screen click **"Test server: show the code"** and type the 6-digit code. Then submit a ticket such as *"I forgot my password"*.
 
-**Try every agent:** upload the four sample policies in [`samples/knowledge_base/`](samples/knowledge_base/) (Admin → Knowledge) and follow the ticket list in its [README](samples/knowledge_base/README.md).
+**Try every agent:** upload the four sample policies in [`samples/knowledge_base/`](samples/knowledge_base/) (Run the helpdesk → Knowledge base) and follow the ticket list in its [README](samples/knowledge_base/README.md).
 
 **Backend services in Docker instead** (Postgres + backend + mock APIs, migrations run automatically):
 ```bash
@@ -273,7 +270,8 @@ neuradesk/
 ├── dspy_modules/        # DSPy signatures and compiled classifiers
 ├── tracing/             # LangSmith @traceable helpers, trace URL utilities
 ├── tests/               # pytest suite — agents, API, RAG, security
-├── infra/               # Dockerfile, GCP Cloud Run config
+├── frontend/            # React + TypeScript web app
+├── Dockerfile           # Production image: builds the web app and serves it with the API
 └── docker-compose.yml   # PostgreSQL · backend · enterprise mock API
 ```
 
@@ -287,12 +285,12 @@ neuradesk/
 |---|---|---|---|
 | `GET` | `/auth/config` | — | Public sign-up flags: whether creating an organisation needs a token, and whether a work email is required |
 | `POST` | `/auth/register` | — | Create account, sends OTP email; returns dev_otp hint when SMTP unset |
-| `POST` | `/auth/verify-otp` | — | Verify OTP code — returns 8-hour JWT access_token |
-| `POST` | `/auth/resend-otp` | — | New sign-up code; does nothing for verified accounts |
+| `POST` | `/auth/verify-otp` | — | Verify OTP code — returns 8-hour JWT access_token. `429 OTP_LOCKED` after 5 wrong guesses of one code, or 10 guesses for one email in 15 minutes |
+| `POST` | `/auth/resend-otp` | — | New sign-up code; does nothing for verified accounts. `429 TOO_MANY_CODES` after 10 codes for one email in 15 minutes |
 | `POST` | `/auth/login` | — | Login, returns 8-hour JWT. `429 LOGIN_LOCKED` for 15 minutes after 10 wrong passwords in a row |
-| `POST` | `/auth/forgot-password` | — | Send (or resend) a password-reset code |
-| `POST` | `/auth/reset-password` | — | Set a new password with the reset code; signs out every other session |
-| `GET` | `/auth/me` | JWT | The caller's name, email, role and organisation name |
+| `POST` | `/auth/forgot-password` | — | Send (or resend) a password-reset code. Shares the limit of `/auth/resend-otp` |
+| `POST` | `/auth/reset-password` | — | Set a new password with the reset code; signs out every other session. Same guess limits as `/auth/verify-otp` |
+| `GET` | `/auth/me` | JWT | The caller's profile: name, email, role, team, organisation and joining date |
 | `PATCH` | `/auth/me` | JWT | Change first and last name |
 | `POST` | `/auth/change-password` | JWT | Change the password; signs out every other session and returns a new token |
 | `POST` | `/auth/refresh` | JWT | Swap a valid token for a new 8-hour one; the old one stops working |
@@ -305,7 +303,7 @@ neuradesk/
 
 | Method | Endpoint | Auth | Description |
 |---|---|---|---|
-| `POST` | `/tickets` | JWT | Create pending ticket — a background worker processes it; open /ws/{ticket_id} for the live timeline |
+| `POST` | `/tickets` | JWT | Create pending ticket (30 a minute per person in production) — a background worker processes it; open /ws/{ticket_id} for the live timeline |
 | `GET` | `/tickets/` | JWT | The caller's tickets, newest first — `limit`, `offset`, `status` and `q` (search) |
 | `GET` | `/tickets/summary` | JWT | The caller's ticket counts by status |
 | `GET` | `/tickets/{id}` | JWT | Full ticket state by ID |
@@ -331,7 +329,7 @@ neuradesk/
 |---|---|---|---|
 | `GET` | `/admin/tickets` | JWT (admin) | All tickets of the organisation — `limit`, `offset`, `status` and `q` (search) |
 | `GET` | `/admin/stats` | JWT (admin) | Ticket statistics |
-| `PATCH` | `/admin/tickets/{ticket_id}` | JWT (admin) | Set the status and add a reply; when resolving, the reply becomes the ticket's resolution. The employee is emailed |
+| `PATCH` | `/admin/tickets/{ticket_id}` | JWT (admin) | Set the status and add a reply; when resolving, the reply becomes the ticket's resolution. The employee is emailed. Send the status you were looking at as `expected_status` to get `409 TICKET_CHANGED` instead of replacing an answer someone else just gave |
 | `GET` | `/admin/tickets/{ticket_id}/comments` | JWT (admin) | Notes on a ticket |
 | `POST` | `/admin/tickets/{ticket_id}/comments` | JWT (admin) | Add a note — the employee can see it and is emailed |
 | `GET` | `/admin/kb` | JWT (admin) | The organisation's policy documents |
@@ -361,7 +359,7 @@ neuradesk/
 
 All endpoints require `Authorization: Bearer <ENTERPRISE_API_SECRET>` and append to `services/audit.jsonl`.
 
-A company's own system (set in **Admin → Settings**) must offer the same endpoints. It receives that company's password as the bearer token and the company's ID in the `X-NeuraDesk-Org-Id` header.
+A company's own system (set in **Run the helpdesk → Settings**) must offer the same endpoints. It receives that company's password as the bearer token and the company's ID in the `X-NeuraDesk-Org-Id` header.
 
 Every call also has an `Idempotency-Key` header. NeuraDesk may send the same call again after a timeout, always with the same key, so a company's own system should store the key with its result and return that result instead of acting twice. The mock API does this and marks such a reply with `Idempotent-Replayed: true`.
 
@@ -462,7 +460,7 @@ Figures above were measured with Groq `llama-3.3-70b-versatile` / `llama-3.1-8b-
 | ✅ RAG threshold disabled (0.0) | Threshold set to 0.35; off-topic tickets now escalate instead of hallucinating |
 | ✅ Mock sessions in Account panel | Real `GET /auth/sessions` + `DELETE /auth/sessions/{jti}` endpoints wired to UI |
 | ✅ Docker inter-container env var mismatch | `ENTERPRISE_API_URL` → `ENTERPRISE_API_BASE_URL` across codebase |
-| ✅ GCP deployment live | Cloud Run URL — see Live Demo above |
+| ✅ First deployment on GCP | Ran on Cloud Run; that demo is no longer online |
 
 ### Fixed in v1.3 (security & correctness hardening)
 
@@ -506,13 +504,30 @@ Figures above were measured with Groq `llama-3.3-70b-versatile` / `llama-3.1-8b-
 |---|---|
 | ✅ A retried call could run an action twice | Stable `Idempotency-Key` per ticket, action and target |
 | ✅ Groq was a single point of failure | Backup models (`LLM_FALLBACK_MODELS`); a failed model is skipped for a while |
-| ✅ One company could use up the shared AI quota | Daily limit per company, shown in **Admin → Settings** |
+| ✅ One company could use up the shared AI quota | Daily limit per company, shown in **Run the helpdesk → Settings** |
 | ✅ Instructions hidden in documents reached the AI | Removed before the model sees them; the admin is warned |
 | ✅ Every employee could get answers from every document | Documents can be limited to teams or admins |
 | ✅ Only the queries kept companies apart | PostgreSQL row-level security as a second wall |
 | ✅ No record of admin changes, no alert on errors | Activity log, and email or Slack alerts to the operator |
 
+### Fixed in v1.8 (several companies at once)
+
+| Issue | Fix |
+|---|---|
+| ✅ Guesses of an emailed code sent in parallel got past the limit of 5 | Counted in one conditional `UPDATE` before the code is checked; also limited per email address |
+| ✅ A burst of requests could freeze the server | Requests wait for a free database connection without blocking the others |
+| ✅ Two admins answering one ticket: the second silently replaced the first | The second gets `409 TICKET_CHANGED` and keeps the text |
+| ✅ The AI could overwrite an answer an admin gave while it was working | The admin's answer stays |
+| ✅ "Cancel" and "Go ahead" at the same moment could both win | One conditional `UPDATE` decides |
+| ✅ An office sharing one internet address was blocked by the rate limits | Tickets are limited per person; sign-in and sign-up limits per address are higher |
+| ✅ Server processes starting together on an empty database could crash | They take turns preparing it |
+| ✅ An open admin dashboard kept the old server from stopping | `--timeout-graceful-shutdown 5`, then running tickets get up to 20 seconds to finish |
+| ✅ Tickets without an open browser ran one at a time | Five at a time (`BACKGROUND_TICKET_CONCURRENCY`) |
+| ✅ Support's answer only showed after a reload | The open ticket updates by itself |
+
 ### Remaining
+
+- If a server process is killed, the tickets it was working on are marked as failed within a few minutes and the employee is asked to send them again
 
 - Mock enterprise APIs — `services/enterprise_api.py` stubs only; no real ITSM/HR integration
 - The default backup model is also on Groq: it covers a failing model or a used-up quota, not an outage of Groq itself. Add a model from another provider for that (`LLM_FALLBACK_MODELS`)
@@ -539,6 +554,7 @@ Figures above were measured with Groq `llama-3.3-70b-versatile` / `llama-3.1-8b-
 - ✅ **v1.5 QA fixes** — leave dates, reset codes, single-use invites, text uploads, account removal, input checks — 442 tests green, 10/10 live browser checks
 - ✅ **v1.6 per-company settings** — own IT/HR system and encrypted password, Slack alerts, support email; two-company isolation tests — 470 tests green
 - ✅ **v1.7 production safety** — no repeated actions, backup AI model and usage limits, prompt-injection defence, document permissions, row-level security, activity log, error alerts, AI quality checks on GitHub — 705 tests green
+- ✅ **v1.8 new design and team use** — every page redesigned, profile pages, safe parallel use by several admins and companies, protected email codes, clean updates — 722 tests green
 
 ---
 

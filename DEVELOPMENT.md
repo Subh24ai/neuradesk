@@ -138,13 +138,14 @@ if all pass:
 ### 4.2 Destructive confirmation flow
 
 1. Destructive ticket halts at `awaiting_confirmation`; the WS emits the status.
-2. UI shows Confirm / Cancel.
+2. UI shows "Go ahead" / "Cancel request".
 3. `POST /tickets/{id}/confirm-action` atomically claims the ticket
    (`awaiting_confirmation → processing`, so a double-click can never execute the
    action twice), then resumes through the same `_process_ticket` path as every
    other ticket with the **persisted triage** (`intake_node` short-circuits — no
    LLM re-classification) and `action_confirmed=True`. `POST /tickets/{id}/cancel`
-   closes the ticket as `cancelled` instead; nothing is changed.
+   closes the ticket as `cancelled` instead; nothing is changed. Both use one conditional
+   `UPDATE`, so when they arrive together only one of them wins.
 4. After a confirmed `account_lock` or `account_delete` succeeds, `_end_sign_in`
    deactivates the NeuraDesk user and revokes their sessions. The row is kept, so an
    admin can reactivate it. An organisation's only admin gets `409 LAST_ADMIN`
@@ -152,7 +153,22 @@ if all pass:
 
 ---
 
-### 4.3 Per-company settings
+### 4.3 Things that happen at the same moment
+
+Several people, server processes and the agents work on the same rows. Reading a value,
+deciding, then writing it lets two of them win. The rules that prevent this:
+
+- **Status changes** go through one `UPDATE … WHERE status = …` (`_claim_ticket`, cancel)
+  or a locked row (`resolve_ticket`, `_save_result`).
+- **Limits** are counted before anything is checked (`_attempt_allowed` in `api/auth.py`).
+- **A person's answer wins:** a finishing run keeps what an admin wrote meanwhile.
+- **Run tickets with `_run_ticket`**, never `_process_ticket` directly: it lets the ticket
+  outlive the browser connection and lets shutdown wait for it.
+- **Work at startup** that every process repeats belongs inside `one_at_a_time(engine)`.
+
+---
+
+### 4.4 Per-company settings
 
 `org_configs` holds each company's IT/HR address and password, Slack webhook and
 support email; `GET/PATCH /orgs/settings` manages them. When you touch this code:
@@ -194,14 +210,14 @@ pytest tests/ -k "confirm or otp"     # by keyword
   Postgres or the network is down. (Live-model quality checks live in
   `tests/eval_rag.py`, not pytest.)
 
-**Simultaneous sign-ups (Postgres)** — SQLite can't reproduce these races, so this
-test is skipped unless you point it at an **empty, throwaway** database (it drops
-its tables at the end):
+**Races (Postgres)** — simultaneous sign-ups, code guesses and server starts. SQLite
+can't reproduce them, so these tests are skipped unless you point them at an **empty, throwaway** database (they
+drop the tables at the end):
 
 ```bash
 docker exec neuradesk-db-1 createdb -U neuradesk neuradesk_race
 TEST_POSTGRES_URL=postgresql://neuradesk:neuradesk@localhost:5432/neuradesk_race \
-  pytest tests/test_qa_findings.py -k postgres
+  pytest tests/ -k postgres
 docker exec neuradesk-db-1 dropdb -U neuradesk neuradesk_race
 ```
 
@@ -259,7 +275,7 @@ requests that change the AI. It needs a `GROQ_API_KEY` secret in the repository
 
 | Var | Default | Purpose |
 |---|---|---|
-| `APP_ENV` | `development` | `production` enables rate limiting + work-email enforcement |
+| `APP_ENV` | `development` | `production` enables rate limiting per address and person, and work-email enforcement |
 | `API_SECRET_KEY` | — | **Required in prod** — JWT signing secret |
 | `DATABASE_URL` | `sqlite:///./neuradesk.db` | Postgres in prod (`postgresql://…`) |
 | `DB_POOL_SIZE` / `DB_MAX_OVERFLOW` | 10 / 20 | Postgres pool tuning |
@@ -270,7 +286,7 @@ requests that change the AI. It needs a `GROQ_API_KEY` secret in the repository
 | `ENTERPRISE_API_SECRET` | — | bearer secret shared with the mock API |
 | `A2A_API_KEY` | — | **optional** — required only to use the A2A endpoints |
 | `SMTP_HOST` / `SMTP_USER` / `SMTP_PASS` / `SMTP_PORT` / `SMTP_FROM` | — / — / — / 587 / — | OTP + notification email; unset → OTP returned inline as `dev_otp` |
-| `SUPPORT_EMAIL` | — | Escalation alerts for tickets without an organisation only. Organisations use their own address (Admin → Settings), else their longest-standing admin |
+| `SUPPORT_EMAIL` | — | Escalation alerts for tickets without an organisation only. Organisations use their own address (Run the helpdesk → Settings), else their longest-standing admin |
 | `SETTINGS_ENCRYPTION_KEY` | `API_SECRET_KEY` | Encrypts the passwords and Slack addresses companies save. **Set it in production and keep it**: after a change, admins must re-enter them |
 | `ALLOW_PRIVATE_ORG_URLS` | dev `true`, prod `false` | Let a company's IT/HR address be `http://` or on a private network. Only for self-hosting a single company |
 | `ALLOWED_ORIGINS` | `localhost:5173,4173` | CORS allowlist (comma-separated) |
@@ -281,8 +297,10 @@ requests that change the AI. It needs a `GROQ_API_KEY` secret in the repository
 | `LANGCHAIN_TRACING_V2` / `LANGCHAIN_API_KEY` / `LANGCHAIN_PROJECT` | `false` / — / `neuradesk-dev` | LangSmith tracing |
 | `TRUSTED_PROXY_HOPS` | `0` | Proxies in front of the app that append to `X-Forwarded-For`; sign-in and sign-up limits key on the real client IP, ticket limits on the person. **Set `1` on Cloud Run** |
 | `BACKGROUND_TICKET_CONCURRENCY` | `5` | Tickets one server process works on at once when no browser is watching them |
+| `STALE_TICKET_POLL_SECONDS` | `60` | How often tickets left behind by a crashed process are looked for |
+| `GRAPH_EXECUTION_TIMEOUT_SECONDS` | `120` | Longest time one ticket may take |
 | `SHUTDOWN_GRACE_SECONDS` | `20` | How long running tickets may finish when the server stops. Keep it below the host's own limit (30 s on ECS) |
-| `LOGIN_MAX_ATTEMPTS` / `LOGIN_LOCK_MINUTES` | `10` / `15` | Wrong passwords in a row for one email before sign-in pauses for it, and for how long. A password reset lifts the pause |
+| `LOGIN_MAX_ATTEMPTS` / `LOGIN_LOCK_MINUTES` | `10` / `15` | Wrong passwords in a row for one email before sign-in pauses for it, and for how long. A password reset lifts the pause. The same numbers limit code guesses and code emails per address |
 | `LLM_RATE_LIMIT_MAX_WAIT` | `25` | Longest total wait in seconds per AI call while the provider answers "too many requests" |
 | `LLM_FALLBACK_MODELS` | one Groq backup when Groq is the provider | Backup models in order, as `provider:model`, comma-separated. Empty turns backups off. Each provider needs its own key |
 | `LLM_FALLBACK_AFTER` / `LLM_TIMEOUT` | `4` / `30` | Seconds to wait for a busy model before trying the backup / longest time for one AI call |
@@ -405,7 +423,8 @@ new knowledge lookup — don't hand-roll a second retrieval path.
 - **A2A endpoints return 503** until `A2A_API_KEY` is set — this is expected; the
   rest of the app runs fine without it.
 - **OTP in dev** — with no SMTP configured, `/auth/register` returns the OTP inline
-  as `dev_otp`. Five wrong `/auth/verify-otp` guesses lock the code (request a new one).
+  as `dev_otp`. Five wrong `/auth/verify-otp` guesses lock the code (request a new one); ten guesses
+  or ten codes for one email within 15 minutes pause it.
 - **Enterprise API 401** — the backend and the mock API must share the exact same
   `ENTERPRISE_API_SECRET`.
 - **Postgres checkpointer (optional)** — `agents/graph.py` can use
@@ -416,21 +435,36 @@ new knowledge lookup — don't hand-roll a second retrieval path.
 
 ## 10. Deployment
 
-The runtime image is built from `infra/Dockerfile` (multi-stage, non-root user).
+The image is built from `Dockerfile` (multi-stage, non-root user) and contains the API
+and the web app; docker-compose uses the same file.
 `.dockerignore` keeps secrets, the DB, PII backups, and the venv out of the image
-— **keep it tracked**. The app is deployed on GCP Cloud Run; `.gcloudignore`
-controls the source upload.
+— **keep it tracked**. The image runs on any container host; nothing is deployed at the
+moment. (`.gcloudignore` does the same job for uploads to Google Cloud.)
 
 ```bash
-docker build -f infra/Dockerfile -t neuradesk .
+docker build -t neuradesk .
 docker run -p 8000:8000 --env-file .env neuradesk
 ```
+
+The image is large (about 11 GB on Apple silicon): PyTorch brings about 4.4 GB of
+graphics-card libraries that the app doesn't use. Installing the CPU build of PyTorch
+would remove them.
 
 Before shipping an image, confirm no secret is in it:
 
 ```bash
 docker run --rm neuradesk sh -c 'ls -la /app/.env 2>/dev/null || echo "no .env in image ✓"'
 ```
+
+**Updates.** Keep `--timeout-graceful-shutdown 5` if you override the start command:
+without it an open admin dashboard keeps the old server waiting until the host kills it.
+After those 5 seconds running tickets get `SHUTDOWN_GRACE_SECONDS` (20) to finish, so the
+host must allow at least 30 seconds before it kills a stopping container (the ECS default;
+`docker stop -t 30` locally, because Docker's own default is 10).
+
+**Several copies.** Any number of processes or containers may start at once. Set
+`RATE_LIMIT_STORAGE_URI` to a shared Redis, or each process counts its limits separately.
+The limits per email address are in the database and always shared.
 
 ---
 
@@ -449,8 +483,8 @@ neuradesk/
 ├── tracing/         # LangSmith helpers
 ├── alembic/         # DB migrations
 ├── frontend/        # React + TypeScript + Vite SPA
-├── infra/           # Dockerfile, Cloud Run config
 ├── tests/           # pytest suite + RAGAS eval + load test
 ├── mcp_server.py    # MCP stdio tool server (Claude Desktop, etc.)
+├── Dockerfile       # production image
 └── docker-compose.yml
 ```
