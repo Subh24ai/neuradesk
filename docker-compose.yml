@@ -33,7 +33,7 @@ services:
   backend:
     build:
       context: .
-      dockerfile: infra/Dockerfile
+      dockerfile: Dockerfile
     restart: unless-stopped
     # Bring the schema to head (idempotent) before serving.
     command: sh -c "python -m scripts.migrate_db && uvicorn api.main:app --host 0.0.0.0 --port 8000 --reload --timeout-graceful-shutdown 5"
@@ -57,7 +57,7 @@ services:
   enterprise-api:
     build:
       context: .
-      dockerfile: infra/Dockerfile
+      dockerfile: Dockerfile
     restart: unless-stopped
     command: uvicorn services.enterprise_api:app --host 0.0.0.0 --port 8001 --reload
     volumes:

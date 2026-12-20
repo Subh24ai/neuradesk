@@ -66,6 +66,6 @@ Production target: P50 < 2s with dedicated inference.
 
 | Metric | Value |
 |---|---|
-| Test suite (December 2026) | 705 tests, 0 failures |
+| Test suite (December 2026) | 722 tests, 0 failures (SQLite and PostgreSQL) |
 | Concurrent workers (load test) | 3 |
 | Tickets simulated | 100 |
