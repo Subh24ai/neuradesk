@@ -1,5 +1,6 @@
 """JWT authentication utilities and /auth router."""
 
+import hashlib
 import os
 import re
 import secrets
@@ -285,18 +286,17 @@ def _email_not_configured() -> HTTPException:
 # ── Wrong-password limit ──────────────────────────────────────────────────────
 
 
-def _count_login_attempt(db: Session, email: str) -> None:
-    """Count one sign-in attempt for ``email``; raise 429 once there are too many.
+def _attempt_allowed(db: Session, key: str) -> bool:
+    """Count one attempt for ``key``; False once there were too many in the lock period.
 
-    Counted BEFORE the password is checked, in one conditional UPDATE, so parallel
-    guesses can't slip past the limit. Unknown addresses are counted the same way:
-    otherwise being locked would reveal which emails have an account. Attempts made
-    while locked don't extend the lock. Commits.
+    Counted BEFORE anything is checked, in one conditional UPDATE, so parallel
+    attempts can't slip past the limit. Attempts made while locked don't extend the
+    lock. The caller commits.
     """
     cfg = get_settings()
     now = datetime.now(UTC)
     unlocked_before = now - timedelta(minutes=cfg.login_lock_minutes)
-    row = db.query(LoginAttemptModel).filter(LoginAttemptModel.email == email)
+    row = db.query(LoginAttemptModel).filter(LoginAttemptModel.email == key)
 
     def _increment() -> bool:
         row.filter(LoginAttemptModel.last_attempt_at < unlocked_before).update(
@@ -311,10 +311,80 @@ def _count_login_attempt(db: Session, email: str) -> None:
             synchronize_session=False)
         try:
             with db.begin_nested():
-                db.add(LoginAttemptModel(email=email, attempts=1, last_attempt_at=now))
+                db.add(LoginAttemptModel(email=key, attempts=1, last_attempt_at=now))
             allowed = True
         except IntegrityError:
             allowed = _increment()  # another attempt created the row a moment ago
+    return allowed
+
+
+def _attempt_key(kind: str, email: str) -> str:
+    """The row that counts ``kind`` for an email address (hashed: the column is as long as an email)."""
+    return f"{kind}:{hashlib.sha256(email.encode()).hexdigest()}"
+
+
+def _count_code_guess(db: Session, user: UserModel | None, email: str) -> None:
+    """Count one guess of an emailed code; raise 429 once there are too many. Commits.
+
+    Two limits: a few guesses per code, and a total per address so that asking for new
+    codes doesn't buy more guesses. The total is kept for unknown addresses too.
+    """
+    allowed = _attempt_allowed(db, _attempt_key("code", email))
+    if not allowed:
+        db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail={"error": f"Too many incorrect codes. Wait {get_settings().login_lock_minutes} minutes, "
+                             "then request a new one.", "code": "OTP_LOCKED"},
+        )
+    if user is None or not user.otp:
+        db.commit()
+        return
+    code = user.otp
+    counted = db.query(UserModel).filter(
+        UserModel.id == user.id, UserModel.otp == code,
+        func.coalesce(UserModel.otp_attempts, 0) < _MAX_OTP_ATTEMPTS,
+    ).update({"otp_attempts": func.coalesce(UserModel.otp_attempts, 0) + 1}, synchronize_session=False)
+    if counted != 1:
+        db.query(UserModel).filter(UserModel.id == user.id, UserModel.otp == code).update(
+            {"otp": None, "otp_expires_at": None}, synchronize_session=False)
+    db.commit()
+    if counted != 1:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail={"error": "Too many incorrect attempts — request a new code", "code": "OTP_LOCKED"},
+        )
+
+
+def _count_code_email(db: Session, email: str) -> None:
+    """Count one emailed code; raise 429 after too many, so nobody's inbox can be flooded. Commits."""
+    allowed = _attempt_allowed(db, _attempt_key("mail", email))
+    db.commit()
+    if not allowed:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail={"error": "We've already sent several codes to this address. Use the newest one (check your "
+                             f"spam folder), or wait {get_settings().login_lock_minutes} minutes.",
+                    "code": "TOO_MANY_CODES"},
+        )
+
+
+def _clear_code_attempts(db: Session, email: str) -> None:
+    """Forget earlier codes and guesses once a code was right. The caller commits."""
+    db.query(LoginAttemptModel).filter(
+        LoginAttemptModel.email.in_([_attempt_key("code", email), _attempt_key("mail", email)])
+    ).delete(synchronize_session=False)
+
+
+def _count_login_attempt(db: Session, email: str) -> None:
+    """Count one sign-in attempt for ``email``; raise 429 once there are too many.
+
+    Unknown addresses are counted the same way: otherwise being locked would reveal
+    which emails have an account. Commits.
+    """
+    cfg = get_settings()
+    allowed = _attempt_allowed(db, email)
+    row = db.query(LoginAttemptModel).filter(LoginAttemptModel.email == email)
     if not allowed:
         # One entry per lock, not one per attempt while locked.
         locked = row.first()
@@ -453,7 +523,10 @@ def get_current_user(
 # ── Auth router ───────────────────────────────────────────────────────────────
 
 auth_router = APIRouter(prefix="/auth", tags=["auth"])
-_limiter = make_limiter()  # production only; real client IP behind proxies
+# Production only; per real client IP behind proxies. A whole office can share one address
+# (25 people signing up in the same minute is normal), so these only stop floods. What
+# protects an account is counted per email address: _count_login_attempt, _count_code_guess.
+_limiter = make_limiter()
 
 # If set, new-org creation (becoming admin) requires this token in the request.
 # Joining an existing org via invite_code is always open.
@@ -501,7 +574,7 @@ def me(user: UserModel = Depends(get_current_user), db: Session = Depends(get_db
     status_code=status.HTTP_201_CREATED,
     summary="Register — creates a new org (admin) or joins an existing one via invite code",
 )
-@_limiter.limit("10/minute")
+@_limiter.limit("60/minute")
 def register(request: Request, req: RegisterRequest, db: Session = Depends(get_db)) -> OtpSentResponse:
     """Create an unverified account and dispatch an OTP. Account is active only after /verify-otp."""
     if not req.org_name and not req.invite_code:
@@ -652,7 +725,7 @@ def register(request: Request, req: RegisterRequest, db: Session = Depends(get_d
     response_model=TokenResponse,
     summary="Verify the OTP and activate the account",
 )
-@_limiter.limit("10/minute")
+@_limiter.limit("60/minute")
 def verify_otp(request: Request, req: OtpVerifyRequest, db: Session = Depends(get_db)) -> TokenResponse:
     """Validate the 6-digit OTP, mark the account verified, and return an access token."""
     user = db.query(UserModel).filter(func.lower(UserModel.email) == req.email).first()
@@ -687,25 +760,16 @@ def verify_otp(request: Request, req: OtpVerifyRequest, db: Session = Depends(ge
             detail={"error": "OTP has expired — request a new one", "code": "OTP_EXPIRED"},
         )
 
-    # Lock the code out after too many wrong guesses (brute-force protection).
-    if (user.otp_attempts or 0) >= _MAX_OTP_ATTEMPTS:
-        user.otp = None
-        user.otp_expires_at = None
-        db.commit()
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail={"error": "Too many incorrect attempts — request a new code", "code": "OTP_LOCKED"},
-        )
-
-    if not secrets.compare_digest(user.otp, req.otp):
-        user.otp_attempts = (user.otp_attempts or 0) + 1
-        db.commit()
+    # Counted first: checking and then counting let parallel guesses past the limit.
+    _count_code_guess(db, user, req.email)
+    if not secrets.compare_digest(user.otp or "", req.otp):
         raise _invalid
 
     user.is_verified = True
     user.otp = None
     user.otp_expires_at = None
     user.otp_attempts = 0
+    _clear_code_attempts(db, req.email)
     audit.record(db, "account.created", org_id=user.org_id, actor=user, role=user.role)
     try:
         db.commit()
@@ -729,13 +793,14 @@ def verify_otp(request: Request, req: OtpVerifyRequest, db: Session = Depends(ge
     response_model=OtpSentResponse,
     summary="Resend a fresh OTP to the registered email",
 )
-@_limiter.limit("3/minute")
+@_limiter.limit("20/minute")
 def resend_otp(request: Request, req: OtpResendRequest, db: Session = Depends(get_db)) -> OtpSentResponse:
     """Generate a new OTP (invalidating the previous one) and send it by email.
 
     Always answers the same way for unknown, already-verified and pending accounts
     so the endpoint can't be used to discover which emails are registered.
     """
+    _count_code_email(db, req.email)
     user = db.query(UserModel).filter(func.lower(UserModel.email) == req.email).first()
     if not user or user.is_verified:
         log.info("auth.resend_otp.noop", reason="unknown" if not user else "already_verified")
@@ -770,9 +835,10 @@ def resend_otp(request: Request, req: OtpResendRequest, db: Session = Depends(ge
     response_model=OtpSentResponse,
     summary="Send a 6-digit reset code to the registered email",
 )
-@_limiter.limit("5/minute")
+@_limiter.limit("20/minute")
 def forgot_password(request: Request, req: ForgotPasswordRequest, db: Session = Depends(get_db)) -> OtpSentResponse:
     """Generate a password-reset OTP and email it. Always returns 200 to avoid user enumeration."""
+    _count_code_email(db, req.email)
     dev_otp_hint: str | None = None
     user = db.query(UserModel).filter(func.lower(UserModel.email) == req.email).first()
     if user:
@@ -797,6 +863,7 @@ def forgot_password(request: Request, req: ForgotPasswordRequest, db: Session = 
     response_model=TokenResponse,
     summary="Verify the reset OTP and set a new password",
 )
+@_limiter.limit("20/minute")
 def reset_password(request: Request, req: ResetPasswordRequest, db: Session = Depends(get_db)) -> TokenResponse:
     """Validate the reset OTP, update the password, mark account verified, and return a token."""
     user = db.query(UserModel).filter(func.lower(UserModel.email) == req.email).first()
@@ -805,6 +872,7 @@ def reset_password(request: Request, req: ResetPasswordRequest, db: Session = De
         detail={"error": "Invalid or expired reset code", "code": "INVALID_RESET"},
     )
     if not user or not user.otp or not user.otp_expires_at:
+        _count_code_guess(db, None, req.email)
         raise invalid
 
     expires = user.otp_expires_at
@@ -813,18 +881,9 @@ def reset_password(request: Request, req: ResetPasswordRequest, db: Session = De
     if datetime.now(UTC) > expires:
         raise invalid
 
-    if (user.otp_attempts or 0) >= _MAX_OTP_ATTEMPTS:
-        user.otp = None
-        user.otp_expires_at = None
-        db.commit()
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail={"error": "Too many incorrect attempts — request a new code", "code": "OTP_LOCKED"},
-        )
-
-    if not secrets.compare_digest(user.otp, req.otp):
-        user.otp_attempts = (user.otp_attempts or 0) + 1
-        db.commit()
+    # Counted first: checking and then counting let parallel guesses past the limit.
+    _count_code_guess(db, user, req.email)
+    if not secrets.compare_digest(user.otp or "", req.otp):
         raise invalid
 
     if not user.is_active:
@@ -834,6 +893,7 @@ def reset_password(request: Request, req: ResetPasswordRequest, db: Session = De
     user.otp = None
     user.otp_expires_at = None
     user.otp_attempts = 0
+    _clear_code_attempts(db, req.email)
     _clear_login_attempts(db, req.email)
     # Account recovery: whoever else was signed in (e.g. with a stolen session) loses access.
     _revoke_other_sessions(db, user.id, keep_jti=None)
@@ -1120,7 +1180,7 @@ def update_me(
 
 
 @auth_router.post("/login", response_model=TokenResponse, summary="Login with email + password")
-@_limiter.limit("20/minute")
+@_limiter.limit("100/minute")
 def login(request: Request, req: LoginRequest, db: Session = Depends(get_db)) -> TokenResponse:
     """Verify credentials and return an 8-hour access token. Rejects unverified accounts."""
     try:

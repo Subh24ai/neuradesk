@@ -15,6 +15,9 @@ the login role. SQLite has no row-level security, so there this file does nothin
 
 from __future__ import annotations
 
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
 
 import structlog
@@ -27,6 +30,7 @@ from core.config import get_settings
 log = structlog.get_logger(__name__)
 
 ROLE = "neuradesk_tenant"
+_STARTUP_LOCK = 7_235_841_190  # any fixed number; names the lock in one_at_a_time
 _POLICY = "same_organisation"
 _ORG = "current_setting('app.org_id', true)"
 
@@ -93,6 +97,30 @@ def _install(conn: Connection) -> None:
             conn.execute(text(f"CREATE POLICY {_POLICY} ON {table} USING ({condition}) WITH CHECK ({condition})"))
         if condition and not enabled:
             conn.execute(text(f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY"))
+
+
+@contextmanager
+def one_at_a_time(engine: Engine) -> Iterator[None]:
+    """Let one process at a time prepare the database; the others wait for it.
+
+    Every server process creates missing tables when it starts. Started together on an
+    empty database, two of them tried to create the same table and one crashed.
+    """
+    if engine.dialect.name != "postgresql":
+        yield
+        return
+    with engine.connect() as conn:  # the lock ends with this connection, even after a crash
+        # Ask again and again instead of waiting inside Postgres: a waiting query would
+        # block CREATE INDEX CONCURRENTLY, which the checkpointer runs under this lock.
+        while not conn.scalar(text("SELECT pg_try_advisory_lock(:key)"), {"key": _STARTUP_LOCK}):
+            conn.commit()
+            time.sleep(0.2)
+        conn.commit()
+        try:
+            yield
+        finally:
+            conn.execute(text("SELECT pg_advisory_unlock(:key)"), {"key": _STARTUP_LOCK})
+            conn.commit()
 
 
 def enable_row_security(engine: Engine) -> bool:

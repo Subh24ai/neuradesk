@@ -59,14 +59,14 @@ from api.models import (
     release_db,
 )
 from api.org import escalation_email, has_other_active_admin, org_router
-from api.row_security import enable_row_security, is_active, limit_to_org
+from api.row_security import enable_row_security, is_active, limit_to_org, one_at_a_time
 from api.usage import LIMIT_REACHED_MESSAGE, limit_reached, record_usage
 from core.alerts import install_alerts
 from core.config import get_settings
 from core.dspy_config import configure_dspy
 from core.llm import has_key
 from core.llm import models as llm_models
-from core.ratelimit import make_limiter
+from core.ratelimit import client_ip, make_limiter
 from core.usage import metered
 from storage.gcs import upload_image_b64
 from tracing.langsmith import get_trace_url
@@ -226,24 +226,67 @@ def _unclaimed_ticket_ids() -> list[str]:
         ]
 
 
+# Tickets being worked on right now, whoever asked for them.
+_in_work: set[asyncio.Task[dict]] = set()
+
+
+async def _run_ticket(ticket_id: str, **options: Any) -> dict:
+    """Process a ticket in a task of its own, so it outlives the connection that asked for it."""
+    task = asyncio.create_task(_process_ticket(ticket_id, **options))
+    _in_work.add(task)
+    task.add_done_callback(_in_work.discard)
+    return await asyncio.shield(task)
+
+
+async def _finish_tickets_in_work() -> None:
+    """Shutting down, e.g. because a new version goes live: let running tickets finish first."""
+    if not _in_work:
+        return
+    log.info("app.finishing_tickets", count=len(_in_work))
+    _, late = await asyncio.wait(_in_work, timeout=_cfg.shutdown_grace_seconds)
+    for task in late:
+        task.cancel()
+    if late:
+        await asyncio.wait(late)
+
+
 async def _pending_ticket_worker() -> None:
     """Process tickets that no WebSocket claimed (API clients, dropped connections).
 
     Ticket processing is decoupled from the client connection: every ticket is
     guaranteed to run here even if a WebSocket never opens. The claim is atomic,
     so this never double-runs a ticket a WebSocket is already handling.
+
+    A few tickets run at once, so one slow AI answer doesn't hold up everyone behind
+    it. A ticket is only claimed when it can start: the time limit counts from the claim.
     """
-    while True:
-        await asyncio.sleep(_PENDING_TICKET_POLL_SECONDS)
+    running: set[asyncio.Task[None]] = set()
+
+    async def _run(tid: str) -> None:
         try:
-            for tid in await asyncio.to_thread(_unclaimed_ticket_ids):
-                if await asyncio.to_thread(_claim_ticket, tid):
-                    try:
-                        await _process_ticket(tid)
-                    except Exception:
-                        log.exception("pending_worker.process_error", ticket_id=tid)
+            await _run_ticket(tid)
         except Exception:
-            log.exception("pending_worker.loop_error")
+            log.exception("pending_worker.process_error", ticket_id=tid)
+
+    try:
+        while True:
+            if len(running) >= _cfg.background_ticket_concurrency:
+                await asyncio.wait(running, return_when=asyncio.FIRST_COMPLETED)
+            else:
+                await asyncio.sleep(_PENDING_TICKET_POLL_SECONDS)
+            try:
+                for tid in await asyncio.to_thread(_unclaimed_ticket_ids):
+                    if len(running) >= _cfg.background_ticket_concurrency:
+                        break
+                    if await asyncio.to_thread(_claim_ticket, tid):
+                        task = asyncio.create_task(_run(tid))
+                        running.add(task)
+                        task.add_done_callback(running.discard)
+            except Exception:
+                log.exception("pending_worker.loop_error")
+    finally:
+        for waiting in running:  # the tickets themselves go on: see _finish_tickets_in_work
+            waiting.cancel()
 
 
 @asynccontextmanager
@@ -253,14 +296,16 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     """
     global langgraph_graph
     install_alerts()
-    Base.metadata.create_all(bind=engine)
-    enable_row_security(engine)
+    with one_at_a_time(engine):
+        Base.metadata.create_all(bind=engine)
+        enable_row_security(engine)
     configure_dspy()
 
     checkpointer_cm = get_checkpointer()
     async with (checkpointer_cm if checkpointer_cm is not None else nullcontext()) as checkpointer:
         if checkpointer is not None:
-            await checkpointer.setup()
+            with one_at_a_time(engine):
+                await checkpointer.setup()
             langgraph_graph = build_graph(checkpointer)
             log.info("app.startup", db_url=str(engine.url), checkpointer="postgres")
         else:
@@ -277,6 +322,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
                 task.cancel()
                 with suppress(asyncio.CancelledError):
                     await task
+            await _finish_tickets_in_work()
 
 
 def _docs_urls(env: str, enabled: bool) -> dict[str, str | None]:
@@ -370,6 +416,14 @@ async def _unexpected_error(request: Request, exc: Exception) -> JSONResponse:
         content={"detail": {"error": "Something went wrong on our side. Please try again in a minute.",
                             "code": "INTERNAL_ERROR"}},
     )
+
+
+def _caller(request: Request) -> str:
+    """The signed-in person, for limits that shouldn't be shared by everyone in one office."""
+    try:
+        return f"user:{_decode_token(request.headers.get('authorization', '').split(' ', 1)[1])['sub']}"
+    except Exception:
+        return client_ip(request)
 
 
 app.state.limiter = limiter
@@ -559,7 +613,7 @@ def ticket_summary(
     tags=["tickets"],
     summary="Create a ticket — processed server-side; open /ws/{ticket_id} for the live timeline",
 )
-@limiter.limit("30/minute")
+@limiter.limit("30/minute", key_func=_caller)  # per person: a whole office shares one address
 def create_ticket(
     request: Request,
     req: TicketCreateRequest,
@@ -689,7 +743,7 @@ async def confirm_action(
                  ticket_id=ticket_id, intent=ticket.intent or ticket.category)
     db.commit()
     release_db(db)  # others may use the connection while the action runs
-    await _process_ticket(ticket_id, resume_confirmed=True)
+    await _run_ticket(ticket_id, resume_confirmed=True)
 
     ticket = await asyncio.to_thread(db.get, TicketModel, ticket_id)  # read again: it was just changed
     log.info("tickets.confirm_action.done", ticket_id=ticket_id, status=ticket.status)
@@ -707,7 +761,7 @@ def cancel_action(
     current_user: UserModel = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> TicketResponse:
-    """Set an awaiting_confirmation ticket to escalated.
+    """Close an awaiting_confirmation ticket without doing anything.
 
     Returns 404 if the ticket does not exist or is not owned by the caller.
     Returns 409 if the ticket is not in 'awaiting_confirmation' status.
@@ -718,14 +772,18 @@ def cancel_action(
             status_code=status.HTTP_404_NOT_FOUND,
             detail={"error": "Ticket not found", "code": "TICKET_NOT_FOUND"},
         )
-    if ticket.status != "awaiting_confirmation":
+    # One conditional UPDATE, so only one of "go ahead" and "cancel" can win: a ticket
+    # must never say "Nothing was changed" while the action runs.
+    cancelled = db.query(TicketModel).filter(
+        TicketModel.id == ticket_id, TicketModel.status == "awaiting_confirmation",
+    ).update({"status": "cancelled", "updated_at": datetime.now(UTC)}, synchronize_session=False)
+    if cancelled != 1:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail={"error": "Ticket is not awaiting confirmation", "code": "INVALID_TICKET_STATUS"},
         )
 
     # The employee changed their mind: the ticket is closed, not handed to a person.
-    ticket.status = "cancelled"
     ticket.escalation_reason = None
     ticket.resolution = "You cancelled this request. Nothing was changed."
     audit.record(db, "action.cancelled", org_id=ticket.org_id, actor=current_user,
@@ -936,7 +994,27 @@ async def _process_ticket(
         db.commit()
         return ticket, owner, user_email, initial_state, over_limit
 
+    def _answered_by_a_person() -> bool:
+        """Did an admin close or take over the ticket while the agents were working?
+
+        Their answer stands: the employee was already emailed it. Locks the ticket.
+        """
+        db.refresh(ticket, with_for_update=True)
+        return ticket.resolved_by is not None and ticket.status in ("resolved", "escalated")
+
+    def _kept() -> dict:
+        db.commit()
+        log.info("ticket.kept_admin_answer", ticket_id=ticket_id, status=ticket.status)
+        return {
+            "status": ticket.status, "resolution": ticket.resolution,
+            "escalation_reason": ticket.escalation_reason, "assignee_group": ticket.assignee_group,
+            "category": ticket.category, "trace_url": ticket.trace_url, "kept": True,
+        }
+
     def _save_timeout() -> None:
+        if _answered_by_a_person():
+            _kept()
+            return
         ticket.status = "failed"
         ticket.escalation_reason = _FAILED_MESSAGE
         db.commit()
@@ -947,6 +1025,11 @@ async def _process_ticket(
         # Only a graph that reached an ending may set the ticket's status. A run
         # that crashed part-way leaves an intermediate status ('retrieving',
         # 'acting') in final_state — persisting it would strand the ticket.
+        if _answered_by_a_person():
+            if str(final_state.get("action_taken") or "").endswith("_executed"):
+                audit.record(db, "action.done", org_id=ticket.org_id, target=user_email or None,
+                             ticket_id=ticket_id, intent=final_state.get("intent"))
+            return _kept()
         failed_reason: str | None = None
         if not final_state:
             failed_reason = _FAILED_MESSAGE
@@ -1049,7 +1132,7 @@ async def _process_ticket(
         result = await asyncio.to_thread(_save_result)
 
         # Owner email on resolution (escalations notify from escalation_node).
-        if result["status"] == "resolved" and user_email:
+        if result["status"] == "resolved" and user_email and not result.pop("kept", False):
             try:
                 asyncio.get_running_loop().run_in_executor(
                     None, send_ticket_notification,
@@ -1189,7 +1272,7 @@ async def websocket_ticket(
                 })
 
         if await asyncio.to_thread(_claim_ticket, ticket_id):
-            result = await _process_ticket(ticket_id, on_node=_send_node)
+            result = await _run_ticket(ticket_id, on_node=_send_node)
         else:
             result = await _observe_ticket(ticket_id, websocket)
 

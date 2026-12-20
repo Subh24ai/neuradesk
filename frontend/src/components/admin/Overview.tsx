@@ -5,6 +5,7 @@ import { relativeTime } from '../../lib/time'
 import { Button, Empty, Filters, Icon, Loading, buttonClass } from '../ui'
 import ResolvePanel from './ResolvePanel'
 import type { Stats, TicketRow } from './types'
+import { useOpenTicket } from './useOpenTicket'
 
 // ── Getting started ──────────────────────────────────────────────────────────
 
@@ -93,10 +94,10 @@ function Priority({ value }: { value: string }) {
   )
 }
 
-export function ReviewQueue({ tickets, total, loading, token, onToast, onChanged }: {
+export function ReviewQueue({ tickets: waiting, total, loading, token, onToast, onChanged }: {
   tickets: TicketRow[]; total: number; loading: boolean; token: string; onToast: Notify; onChanged: () => void
 }) {
-  const [open, setOpen] = useState<string | null>(null)
+  const { rows: tickets, openId, toggle, close } = useOpenTicket(waiting)
   const [wanted, setWanted] = useState('')
   const count = (p: string) => tickets.filter((t) => priorityOf(t) === p).length
   // Back to all once the last ticket of the chosen priority is done.
@@ -126,10 +127,10 @@ export function ReviewQueue({ tickets, total, loading, token, onToast, onChanged
       ) : (
         <ul className="panel divide-y divide-line overflow-hidden">
           {shown.map((t) => {
-            const isOpen = open === t.ticket_id
+            const isOpen = openId === t.ticket_id
             return (
               <li key={t.ticket_id}>
-                <button type="button" onClick={() => setOpen(isOpen ? null : t.ticket_id)} aria-expanded={isOpen} className="flex w-full items-start gap-4 px-5 py-4 text-left transition-colors hover:bg-mist/70 sm:px-6">
+                <button type="button" onClick={() => toggle(t)} aria-expanded={isOpen} className="flex w-full items-start gap-4 px-5 py-4 text-left transition-colors hover:bg-mist/70 sm:px-6">
                   <span className="min-w-0 flex-1">
                     <span className={`block text-[17px] font-semibold leading-snug ${isOpen ? 'whitespace-pre-line break-words' : 'line-clamp-2'}`}>{t.raw_text ?? 'Request'}</span>
                     <span className="mt-1.5 flex flex-wrap items-center gap-x-5 gap-y-1 text-sm text-ink-mute">
@@ -142,7 +143,7 @@ export function ReviewQueue({ tickets, total, loading, token, onToast, onChanged
                   </span>
                   <Icon name="chevron" className={`mt-1.5 h-4 w-4 text-ink-mute transition-transform duration-200 ${isOpen ? 'rotate-180' : ''}`} weight={2} />
                 </button>
-                {isOpen && <ResolvePanel ticket={t} token={token} onToast={onToast} onDone={() => { setOpen(null); onChanged() }} />}
+                {isOpen && <ResolvePanel ticket={t} token={token} onToast={onToast} onDone={() => { close(); onChanged() }} />}
               </li>
             )
           })}

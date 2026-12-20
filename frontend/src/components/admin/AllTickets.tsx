@@ -7,6 +7,7 @@ import { relativeTime } from '../../lib/time'
 import { Button, Empty, Filters, Icon, Loading, Notice, Pager, SearchBox, Status } from '../ui'
 import ResolvePanel from './ResolvePanel'
 import type { Stats, TicketRow } from './types'
+import { useOpenTicket } from './useOpenTicket'
 
 const LIMIT = 20
 
@@ -34,7 +35,7 @@ export default function AllTickets({ token, stats, filter: wanted, version, onTo
   const [q, setQ] = useState('')
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
-  const [open, setOpen] = useState<string | null>(null)
+  const { rows, openId, toggle, close } = useOpenTicket(tickets)
   const latest = useRef(0)
 
   useEffect(() => { const id = setTimeout(() => setQ(query.trim()), 300); return () => clearTimeout(id) }, [query])
@@ -57,7 +58,7 @@ export default function AllTickets({ token, stats, filter: wanted, version, onTo
     setLoading(false)
   }, [token, filter, q])
 
-  useEffect(() => { setOpen(null); load(0) }, [load])
+  useEffect(() => { close(); load(0) }, [load]) // eslint-disable-line react-hooks/exhaustive-deps
   const firstVersion = useRef(version)
   useEffect(() => { if (version !== firstVersion.current) load(offset, true) }, [version]) // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -70,17 +71,17 @@ export default function AllTickets({ token, stats, filter: wanted, version, onTo
             .map((f) => ({ key: f.key, label: f.label, count: stats ? f.count(stats) : undefined, urgent: f.key === 'review' }))} />
       </div>
       {error ? <Notice tone="error" action={<Button variant="secondary" small onClick={() => load(offset)}>Try again</Button>}>{error}</Notice>
-        : loading ? <Loading /> : tickets.length === 0 ? (
+        : loading ? <Loading /> : rows.length === 0 ? (
           q || filter.key !== 'all'
             ? <Empty icon="search" title={q ? `Nothing matches “${q}”` : 'No tickets in this view'} action={<Button variant="secondary" onClick={() => { setQuery(''); setQ(''); go('/admin/tickets') }}>Show all tickets</Button>} />
             : <Empty icon="ticket" title="No tickets yet">Requests from everyone in your organisation appear here.</Empty>
         ) : (
           <ul className="panel divide-y divide-line overflow-hidden">
-            {tickets.map((t) => {
-              const isOpen = open === t.ticket_id
+            {rows.map((t) => {
+              const isOpen = openId === t.ticket_id
               return (
                 <li key={t.ticket_id}>
-                  <button type="button" onClick={() => setOpen(isOpen ? null : t.ticket_id)} aria-expanded={isOpen} className="flex w-full items-start gap-4 px-5 py-4 text-left transition-colors hover:bg-mist/70 sm:px-6">
+                  <button type="button" onClick={() => toggle(t)} aria-expanded={isOpen} className="flex w-full items-start gap-4 px-5 py-4 text-left transition-colors hover:bg-mist/70 sm:px-6">
                     <span className="min-w-0 flex-1">
                       <span className={`block font-semibold ${isOpen ? 'whitespace-pre-line break-words' : 'truncate'}`}>{t.raw_text ?? 'Request'}</span>
                       <span className="mt-1 flex flex-wrap items-center gap-x-4 gap-y-0.5 text-sm text-ink-mute">
@@ -93,7 +94,7 @@ export default function AllTickets({ token, stats, filter: wanted, version, onTo
                     <span className="hidden pt-0.5 sm:block"><Status status={t.status} label={STATUS_LABEL[t.status]} /></span>
                     <Icon name="chevron" className={`mt-1 h-4 w-4 text-ink-mute transition-transform duration-200 ${isOpen ? 'rotate-180' : ''}`} weight={2} />
                   </button>
-                  {isOpen && <ResolvePanel ticket={t} token={token} onToast={onToast} onDone={() => { setOpen(null); onChanged() }} />}
+                  {isOpen && <ResolvePanel ticket={t} token={token} onToast={onToast} onDone={() => { close(); onChanged() }} />}
                 </li>
               )
             })}

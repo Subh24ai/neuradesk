@@ -66,4 +66,6 @@ USER appuser
 
 EXPOSE 8000
 
-CMD ["uvicorn", "api.main:app", "--host", "0.0.0.0", "--port", "8000"]
+# An open admin dashboard keeps its live connection for ever: without the time limit the
+# server would wait for it on every deployment until the host kills it, tickets included.
+CMD ["uvicorn", "api.main:app", "--host", "0.0.0.0", "--port", "8000", "--timeout-graceful-shutdown", "5"]

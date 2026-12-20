@@ -105,8 +105,8 @@ export default function AdminDashboard({ token, section, filter, currentUserId, 
       es.onopen = () => setLive(true)
       es.onmessage = (e: MessageEvent<string>) => {
         try {
-          const ev = JSON.parse(e.data) as Partial<TicketRow>
-          if (ev.status === 'escalated') onToast(`New ticket for your team${ev.user_email ? ` from ${ev.user_email}` : ''}`)
+          const ev = JSON.parse(e.data) as Partial<TicketRow> & { by_admin?: boolean }
+          if (ev.status === 'escalated' && !ev.by_admin) onToast(`New ticket for your team${ev.user_email ? ` from ${ev.user_email}` : ''}`)
         } catch { /* not a ticket: refresh anyway */ }
         ticketsChanged()
       }

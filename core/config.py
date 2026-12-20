@@ -56,6 +56,13 @@ class Settings(BaseSettings):
         default=120, validation_alias="GRAPH_EXECUTION_TIMEOUT_SECONDS"
     )
 
+    # How many tickets one server process works on at once when no browser is watching
+    # them (API clients, closed tabs). Watched tickets run straight away.
+    background_ticket_concurrency: int = Field(default=5, ge=1)
+    # On shutdown, how long tickets in work may take to finish. Keep it plus uvicorn's
+    # --timeout-graceful-shutdown below what the host allows (30 seconds on ECS).
+    shutdown_grace_seconds: float = 20.0
+
     # ── Retry ─────────────────────────────────────────────────────────────
     action_retry_delays: list[float] = [1.0, 2.0, 4.0]
     # Longest total wait (seconds) per LLM call while the provider answers "too many
@@ -129,7 +136,7 @@ class Settings(BaseSettings):
     ticket_poll_interval: float = 0.2
 
     # ── Background jobs (also readable as env vars independently) ─────────
-    stale_ticket_poll_seconds: int = 300
+    stale_ticket_poll_seconds: int = 60
     # A ticket still queued ('pending') after this long means no worker has been
     # alive to run it; only then is it failed. Queued tickets are otherwise left
     # for the worker, however long a burst takes to drain.

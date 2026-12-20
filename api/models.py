@@ -741,6 +741,9 @@ class TicketResolveRequest(RequestBody):
 
     status: str = Field("resolved", pattern="^(resolved|escalated|pending)$")
     admin_note: TrimmedStr | None = Field(None, max_length=2000)
+    # The status the admin was looking at. When someone else closed the ticket in the
+    # meantime the answer is refused (409) instead of replacing theirs unseen.
+    expected_status: str | None = Field(None, max_length=30)
 
 
 # ── Knowledge base schemas ────────────────────────────────────────────────────

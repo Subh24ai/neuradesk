@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { Notify } from '../App'
 import { api } from '../lib/api'
+import { PERSON_REFRESH_MS, useRefresh } from '../lib/refresh'
 import { go } from '../lib/route'
 import { categoryLabel, decideTicket, statusMeta, type Decision, type TicketSummary } from '../lib/tickets'
 import { relativeTime } from '../lib/time'
 import { Button, Empty, Filters, Icon, Loading, Notice, PageHeader, Pager, SearchBox, Status, buttonClass } from './ui'
 import Outcome from './Outcome'
+import SupportMessages from './SupportMessages'
 
 interface Props {
   token: string
@@ -51,31 +53,6 @@ function grouped(tickets: TicketSummary[], pin: boolean): { label: string; items
   return [...groups].map(([label, items]) => ({ label, items }))
 }
 
-interface SupportMessage { id: string; content: string; created_at: string }
-
-/** What the support team wrote on this ticket. */
-function SupportMessages({ ticketId, token }: { ticketId: string; token: string }) {
-  const [messages, setMessages] = useState<SupportMessage[]>([])
-  useEffect(() => {
-    let stopped = false
-    api<{ comments: SupportMessage[] }>(`/tickets/${ticketId}/comments`, token).then((r) => { if (!stopped && r.ok) setMessages(r.data.comments) })
-    return () => { stopped = true }
-  }, [ticketId, token])
-  if (messages.length === 0) return null
-  return (
-    <section className="mt-5 border-t border-line pt-4">
-      <h3 className="text-sm font-semibold">Messages from support</h3>
-      <ul className="mt-2 space-y-2">
-        {messages.map((m) => (
-          <li key={m.id} className="rounded-lg bg-person-50 px-4 py-3">
-            <p className="whitespace-pre-line break-words">{m.content}</p>
-            <p className="mt-1 text-sm text-ink-mute">{relativeTime(m.created_at)}</p>
-          </li>
-        ))}
-      </ul>
-    </section>
-  )
-}
 
 function Row({ t, token, open, onToggle, onDecide, deciding, error, onRetry }: {
   t: TicketSummary; token: string; open: boolean; onToggle: () => void
@@ -101,7 +78,7 @@ function Row({ t, token, open, onToggle, onDecide, deciding, error, onRetry }: {
         <div className="reveal px-5 pb-6 pt-2 sm:px-6">
           <div className="max-w-[68ch]">
             <Outcome ticket={t} deciding={deciding} error={error} onDecide={onDecide} onRetry={onRetry} />
-            <SupportMessages ticketId={t.ticket_id} token={token} />
+            <SupportMessages ticketId={t.ticket_id} token={token} waiting={t.status === 'escalated'} />
             {t.trace_url && (
               <a href={t.trace_url} target="_blank" rel="noreferrer" className="link mt-4 inline-flex items-center gap-1.5 text-sm">
                 See how the agents worked <Icon name="external" className="h-3.5 w-3.5" weight={2} />
@@ -182,11 +159,12 @@ export default function TicketHistory({ token, filter: wanted, openId, onRetry, 
 
   const count = (f: typeof filter) => (!summary ? 0 : f.key === 'all' ? summary.total : f.statuses.reduce((n, s) => n + (summary.by_status[s] ?? 0), 0))
   const working = count(FILTERS[2]) > 0
-  useEffect(() => {
-    if (!working) return
-    const id = setInterval(() => { loadSummary(); load(offset, true) }, REFRESH_MS)
-    return () => clearInterval(id)
-  }, [working, offset, loadSummary, load])
+  const waitingForPerson = count(FILTERS[4]) > 0
+  useRefresh(() => {
+    loadSummary()
+    load(offset, true)
+    if (linked) api<TicketSummary>(`/tickets/${linked.ticket_id}`, token).then((r) => { if (r.ok) setLinked((l) => (l?.ticket_id === r.data.ticket_id ? r.data : l)) })
+  }, working ? REFRESH_MS : waitingForPerson ? PERSON_REFRESH_MS : null)
 
   async function decide(id: string, d: Decision) {
     setDeciding({ id, d })

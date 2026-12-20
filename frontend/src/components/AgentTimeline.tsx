@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { Notify } from '../App'
 import { api } from '../lib/api'
+import { PERSON_REFRESH_MS, useRefresh } from '../lib/refresh'
 import { categoryLabel, decideTicket, statusMeta, teamLabel, type Decision, type TicketSummary } from '../lib/tickets'
 import Outcome from './Outcome'
+import SupportMessages from './SupportMessages'
 import { Button, Empty, Icon, Journey, PageHeader, buttonClass, type Stop } from './ui'
 
 interface Props {
@@ -125,6 +127,12 @@ export default function AgentTimeline({ ticketId, token, sentText, onNew, onToas
     return () => clearInterval(id)
   }, [ended, sentText])
 
+  // With the support team: their answer appears here without a reload.
+  const withPerson = ticket?.status === 'escalated'
+  useRefresh(() => {
+    api<TicketSummary>(`/tickets/${ticketId}`, tokenRef.current).then((r) => { if (r.ok && r.data.ticket_id === ticketId) show(r.data) })
+  }, withPerson ? PERSON_REFRESH_MS : null)
+
   async function decide(d: Decision) {
     setDeciding(d)
     setDecideError(null)
@@ -167,6 +175,7 @@ export default function AgentTimeline({ ticketId, token, sentText, onNew, onToas
         {ended && (
           <div aria-live="polite" className="reveal border-t border-line px-5 py-6 text-[17px] leading-relaxed sm:px-7">
             <Outcome ticket={ticket} deciding={deciding} error={decideError} onDecide={decide} onRetry={onNew} />
+            <SupportMessages ticketId={ticketId} token={token} waiting={withPerson} />
             {ticket.trace_url && (
               <a href={ticket.trace_url} target="_blank" rel="noreferrer" className="link mt-4 inline-flex items-center gap-1.5 text-sm">
                 See how the agents worked <Icon name="external" className="h-3.5 w-3.5" weight={2} />

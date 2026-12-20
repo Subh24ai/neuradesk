@@ -260,6 +260,21 @@ def _email_owner(
 
 # ── Ticket resolution ─────────────────────────────────────────────────────────
 
+def _already_closed(db: Session, ticket: TicketModel, admin: UserModel) -> str:
+    """Say who closed the ticket while ``admin`` was writing, and what the employee was told."""
+    if ticket.status == "cancelled":
+        return "The employee cancelled this request while you were writing. Your reply was not sent."
+    closer = db.get(UserModel, ticket.resolved_by) if ticket.resolved_by else None
+    if closer is None:
+        who = "NeuraDesk"
+    elif closer.id == admin.id:
+        who = "You"
+    else:
+        who = " ".join(filter(None, (closer.first_name, closer.last_name))) or closer.email
+    said = f" The employee was told: “{ticket.resolution}”" if ticket.resolution else ""
+    return f"{who} already resolved this ticket. Your reply was not sent.{said}"
+
+
 @admin_router.patch(
     "/tickets/{ticket_id}",
     response_model=TicketResponse,
@@ -272,14 +287,27 @@ def resolve_ticket(
     current_user: UserModel = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> TicketResponse:
-    """Set a ticket's status and reply. The employee is emailed when it is resolved or the reply is new."""
+    """Set a ticket's status and reply. The employee is emailed when it is resolved or the reply is new.
+
+    Returns 409 when ``expected_status`` is given and someone else closed the ticket first.
+    """
     _require_admin(current_user)
 
-    ticket = db.get(TicketModel, ticket_id)
+    # Locked until the commit, so two admins answering at once are handled one after the other.
+    ticket = db.get(TicketModel, ticket_id, with_for_update=True)
     if not ticket or ticket.org_id != current_user.org_id:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail={"error": "Ticket not found", "code": "TICKET_NOT_FOUND"},
+        )
+    if (
+        req.expected_status is not None
+        and ticket.status != req.expected_status
+        and ticket.status in ("resolved", "cancelled")
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"error": _already_closed(db, ticket, current_user), "code": "TICKET_CHANGED"},
         )
 
     newly_resolved = req.status == "resolved" and ticket.status != "resolved"
@@ -303,6 +331,8 @@ def resolve_ticket(
 
     if newly_resolved or new_reply:
         _email_owner(tasks, db, ticket, current_user, req.admin_note, resolved=req.status == "resolved")
+    # The other admins' lists update by themselves, so nobody starts on a ticket that is done.
+    _publish_sse(ticket.org_id, {"ticket_id": ticket.id, "status": ticket.status, "by_admin": True})
     log.info("admin.ticket_resolved", ticket_id=ticket_id, status=req.status, admin=current_user.id)
     return _orm_to_response(ticket, db)
 

@@ -14,6 +14,9 @@ export default function ResolvePanel({ ticket: t, token, onDone, onToast }: {
 }) {
   const [reply, setReply] = useState(t.admin_note ?? '')
   const [saving, setSaving] = useState<string | null>(null)
+  // What this admin was looking at when they began. If a colleague closes the ticket
+  // meanwhile, the server says so instead of replacing their answer.
+  const [seen, setSeen] = useState<string | undefined>(t.status)
   const [error, setError] = useState<string | null>(null)
   const [comments, setComments] = useState<Comment[]>([])
   const [message, setMessage] = useState('')
@@ -30,9 +33,13 @@ export default function ResolvePanel({ ticket: t, token, onDone, onToast }: {
   async function update(status: 'resolved' | 'escalated') {
     setSaving(status)
     setError(null)
-    const r = await api(path, token, { method: 'PATCH', json: { status, admin_note: reply.trim() || undefined }, fallback: 'The ticket could not be updated.' })
+    const r = await api(path, token, { method: 'PATCH', json: { status, admin_note: reply.trim() || undefined, expected_status: seen }, fallback: 'The ticket could not be updated.' })
     setSaving(null)
-    if (!r.ok) { setError(r.error); return }
+    if (!r.ok) {
+      setError(r.code === 'TICKET_CHANGED' ? `${r.error} To replace it with yours, send again.` : r.error)
+      if (r.code === 'TICKET_CHANGED') setSeen(undefined)
+      return
+    }
     onToast(status === 'resolved' ? 'Resolved. The employee can see your reply.' : 'Moved to your team.', 'success')
     onDone()
   }
