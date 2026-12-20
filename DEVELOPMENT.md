@@ -68,7 +68,7 @@ uvicorn services.enterprise_api:app --port 8001
 
 # Terminal 2 — main backend (migrate first; safe to run every time)
 source .venv/bin/activate
-python -m scripts.migrate_db && uvicorn api.main:app --reload --port 8000
+python -m scripts.migrate_db && uvicorn api.main:app --reload --port 8000 --timeout-graceful-shutdown 5
 
 # Terminal 3 — frontend (Vite dev server, proxies /api, /auth, /ws … to :8000)
 cd frontend && npm install && npm run dev
@@ -279,7 +279,9 @@ requests that change the AI. It needs a `GROQ_API_KEY` secret in the repository
 | `INCLUDE_SAMPLE_KB` | `true` | serve the bundled demo policies to orgs that uploaded none |
 | `KB_SAMPLE_FALLBACK` | `false` | if an org's own docs don't match, answer from the samples instead of escalating |
 | `LANGCHAIN_TRACING_V2` / `LANGCHAIN_API_KEY` / `LANGCHAIN_PROJECT` | `false` / — / `neuradesk-dev` | LangSmith tracing |
-| `TRUSTED_PROXY_HOPS` | `0` | Proxies in front of the app that append to `X-Forwarded-For`; rate limits key on the real client IP. **Set `1` on Cloud Run** |
+| `TRUSTED_PROXY_HOPS` | `0` | Proxies in front of the app that append to `X-Forwarded-For`; sign-in and sign-up limits key on the real client IP, ticket limits on the person. **Set `1` on Cloud Run** |
+| `BACKGROUND_TICKET_CONCURRENCY` | `5` | Tickets one server process works on at once when no browser is watching them |
+| `SHUTDOWN_GRACE_SECONDS` | `20` | How long running tickets may finish when the server stops. Keep it below the host's own limit (30 s on ECS) |
 | `LOGIN_MAX_ATTEMPTS` / `LOGIN_LOCK_MINUTES` | `10` / `15` | Wrong passwords in a row for one email before sign-in pauses for it, and for how long. A password reset lifts the pause |
 | `LLM_RATE_LIMIT_MAX_WAIT` | `25` | Longest total wait in seconds per AI call while the provider answers "too many requests" |
 | `LLM_FALLBACK_MODELS` | one Groq backup when Groq is the provider | Backup models in order, as `provider:model`, comma-separated. Empty turns backups off. Each provider needs its own key |

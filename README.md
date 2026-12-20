@@ -150,7 +150,7 @@ uvicorn services.enterprise_api:app --port 8001
 
 # Terminal 2 — backend (port 8000). The migrate step is safe to run every time.
 source .venv/bin/activate
-python -m scripts.migrate_db && uvicorn api.main:app --reload --port 8000
+python -m scripts.migrate_db && uvicorn api.main:app --reload --port 8000 --timeout-graceful-shutdown 5
 
 # Terminal 3 — frontend (port 3000)
 cd frontend && npm run dev
@@ -200,7 +200,7 @@ uvicorn services.enterprise_api:app --port 8001
 
 # Terminal 2 — backend (port 8000)
 source .venv/bin/activate
-python -m scripts.migrate_db && uvicorn api.main:app --reload --port 8000
+python -m scripts.migrate_db && uvicorn api.main:app --reload --port 8000 --timeout-graceful-shutdown 5
 
 # Terminal 3 — frontend (port 3000)
 cd frontend && npm run dev

@@ -1,16 +1,20 @@
 """SQLAlchemy 2.0 ORM models and Pydantic request/response schemas."""
 
+import asyncio
 import base64
 import binascii
 import json
 import os
 import re
 import uuid
-from collections.abc import Generator
+from collections.abc import AsyncGenerator
 from datetime import UTC, date, datetime
 from typing import Annotated, Any, Literal
+from weakref import WeakKeyDictionary
 
+import anyio
 from dotenv import load_dotenv
+from fastapi import HTTPException
 from pydantic import (
     AliasChoices,
     BaseModel,
@@ -33,7 +37,9 @@ from sqlalchemy import (
     create_engine,
 )
 from sqlalchemy import true as sa_true
+from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
+from sqlalchemy.pool import QueuePool
 
 load_dotenv()
 
@@ -350,13 +356,83 @@ class AuditEventModel(Base):
 
 # ── DB session dependency ─────────────────────────────────────────────────────
 
-def get_db() -> Generator[Session, None, None]:
+# A request keeps its connection from signing in to answering, and in between needs a
+# worker thread. If more requests than connections arrive at once, every thread can end
+# up waiting for a connection whose holder is waiting for a thread, and the server
+# freezes. So requests queue here, without using a thread, and a few connections always
+# stay free for the background loops.
+_SPARE_CONNECTIONS = 5
+_SLOT_WAIT_SECONDS = 30.0
+
+
+def _slots_for(target: Engine) -> int | None:
+    """How many requests may use the database at once; None when the pool has no limit."""
+    pool = target.pool
+    if _is_sqlite or not isinstance(pool, QueuePool) or pool._max_overflow < 0:
+        return None
+    capacity = pool.size() + pool._max_overflow
+    return max(1, capacity - _SPARE_CONNECTIONS)
+
+
+_request_slots: int | None = _slots_for(engine)
+# One per event loop: a semaphore must not be shared between loops.
+_gates: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = WeakKeyDictionary()
+
+
+class _Slot:
+    """One request's turn to use the database; giving it back twice is harmless."""
+
+    def __init__(self, gate: asyncio.Semaphore | None) -> None:
+        self._gate = gate
+
+    def release(self) -> None:
+        """Let the next request in."""
+        if self._gate is not None:
+            self._gate.release()
+            self._gate = None
+
+
+async def _take_slot() -> _Slot:
+    """Wait for a turn; 503 when the server stays too busy."""
+    if _request_slots is None:
+        return _Slot(None)
+    gate = _gates.setdefault(asyncio.get_running_loop(), asyncio.Semaphore(_request_slots))
+    try:
+        await asyncio.wait_for(gate.acquire(), _SLOT_WAIT_SECONDS)
+    except TimeoutError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={"error": "NeuraDesk is very busy right now. Try again in a minute.", "code": "BUSY"},
+            headers={"Retry-After": "30"},
+        ) from exc
+    return _Slot(gate)
+
+
+def release_db(db: Session) -> None:
+    """Give up a request's connection and its turn before long work without the database.
+
+    Call it on the event loop. The session may be used again for a moment afterwards.
+    """
+    db.close()
+    slot = db.info.get("slot")
+    if slot is not None:
+        slot.release()
+
+
+async def get_db() -> AsyncGenerator[Session, None]:
     """FastAPI dependency: yield a SQLAlchemy session, closing it on exit."""
+    slot = await _take_slot()
     db = SessionLocal()
+    db.info["slot"] = slot
     try:
         yield db
     finally:
-        db.close()
+        try:
+            # Finish even when the client has gone, or the connection would leak.
+            with anyio.CancelScope(shield=True):
+                await anyio.to_thread.run_sync(db.close)
+        finally:
+            slot.release()
 
 
 # ── Auth schemas ──────────────────────────────────────────────────────────────
@@ -665,6 +741,9 @@ class TicketResolveRequest(RequestBody):
 
     status: str = Field("resolved", pattern="^(resolved|escalated|pending)$")
     admin_note: TrimmedStr | None = Field(None, max_length=2000)
+    # The status the admin was looking at. When someone else closed the ticket in the
+    # meantime the answer is refused (409) instead of replacing theirs unseen.
+    expected_status: str | None = Field(None, max_length=30)
 
 
 # ── Knowledge base schemas ────────────────────────────────────────────────────

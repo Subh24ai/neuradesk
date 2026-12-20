@@ -113,7 +113,7 @@ class TestClassify:
         assert conf >= 0.0
 
     def test_non_numeric_confidence_defaults_to_0_5(self) -> None:
-        """DSPy parse failure (e.g. non-numeric confidence) falls back to ('unknown', 0.5).
+        """DSPy parse failure (e.g. non-numeric confidence) falls back to ('unknown', 0.0).
 
         DSPy's ChatAdapter enforces float parsing via Pydantic before the Prediction
         reaches application code, so we inject the failure via mock rather than DummyLM.
@@ -121,7 +121,7 @@ class TestClassify:
         with patch.object(TriageClassifier, "forward", side_effect=ValueError("unable to parse float")):
             cat, conf = classify("The server is down")
         assert cat == "unknown"
-        assert conf == pytest.approx(0.5)
+        assert conf == pytest.approx(0.0)
 
 
 class TestDestructiveCategories:

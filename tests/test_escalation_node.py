@@ -236,8 +236,22 @@ def test_upstream_authz_reason_is_preserved() -> None:
     state = {
         "ticket_id": "t-authz", "category": "password_reset", "confidence": 0.97,
         "priority": "MEDIUM", "error": None, "status": "escalated",
-        "escalation_reason": "Request names another user's account — a human must authorize cross-user actions.",
+        "escalation_reason": "This is about someone else's account, so a support agent needs to check it first.",
     }
     with patch("agents.escalation_node._send_escalation_notifications"):
         result = escalation_node(state)  # type: ignore[arg-type]
-    assert "another user" in result["escalation_reason"]
+    assert "someone else" in result["escalation_reason"]
+
+
+def test_unreachable_ai_is_not_reported_as_an_unsupported_request() -> None:
+    """When the AI never read the ticket, the employee isn't told NeuraDesk can't do it."""
+    from unittest.mock import patch
+
+    from agents.escalation_node import escalation_node
+
+    state = {"ticket_id": "t-busy", "category": "unknown", "priority": "MEDIUM", "error": None, "status": "acting"}
+    with patch("agents.escalation_node._send_escalation_notifications"):
+        not_read = escalation_node({**state, "confidence": 0.0})  # type: ignore[arg-type]
+        not_known = escalation_node({**state, "confidence": 0.9})  # type: ignore[arg-type]
+    assert "couldn't read this request" in not_read["escalation_reason"]
+    assert "isn't something NeuraDesk can handle" in not_known["escalation_reason"]

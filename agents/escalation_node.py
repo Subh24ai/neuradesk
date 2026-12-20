@@ -36,7 +36,10 @@ def escalation_node(state: TicketState) -> TicketState:
     # Determine the most specific reason for escalation.
     # Reasons are shown to the employee and the admin, so they are plain
     # language; numbers and raw errors go to the logs/trace, not the ticket.
-    if category == "unknown":
+    if category == "unknown" and state.get("confidence") == 0.0:
+        # The AI could not be reached, so nothing is known about the request.
+        reason = "NeuraDesk couldn't read this request just now, so a support agent will pick it up."
+    elif category == "unknown":
         reason = "This isn't something NeuraDesk can handle automatically, so a support agent will pick it up."
     elif confidence < 0.6:
         reason = "We weren't confident enough to act on this automatically, so a support agent will review it."
@@ -47,7 +50,7 @@ def escalation_node(state: TicketState) -> TicketState:
         reason = "We couldn't complete this automatically because a system didn't respond, so a support agent will finish it."
     else:
         # Keep the specific reason an upstream gate recorded (e.g. the
-        # authorization gate's "request names another user's account") rather
+        # authorization gate's "about someone else's account") rather
         # than replacing it with a generic one.
         reason = state.get("escalation_reason") or "Routed to a support agent for review."
 

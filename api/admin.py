@@ -260,6 +260,21 @@ def _email_owner(
 
 # ── Ticket resolution ─────────────────────────────────────────────────────────
 
+def _already_closed(db: Session, ticket: TicketModel, admin: UserModel) -> str:
+    """Say who closed the ticket while ``admin`` was writing, and what the employee was told."""
+    if ticket.status == "cancelled":
+        return "The employee cancelled this request while you were writing. Your reply was not sent."
+    closer = db.get(UserModel, ticket.resolved_by) if ticket.resolved_by else None
+    if closer is None:
+        who = "NeuraDesk"
+    elif closer.id == admin.id:
+        who = "You"
+    else:
+        who = " ".join(filter(None, (closer.first_name, closer.last_name))) or closer.email
+    said = f" The employee was told: “{ticket.resolution}”" if ticket.resolution else ""
+    return f"{who} already resolved this ticket. Your reply was not sent.{said}"
+
+
 @admin_router.patch(
     "/tickets/{ticket_id}",
     response_model=TicketResponse,
@@ -272,14 +287,27 @@ def resolve_ticket(
     current_user: UserModel = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> TicketResponse:
-    """Set a ticket's status and reply. The employee is emailed when it is resolved or the reply is new."""
+    """Set a ticket's status and reply. The employee is emailed when it is resolved or the reply is new.
+
+    Returns 409 when ``expected_status`` is given and someone else closed the ticket first.
+    """
     _require_admin(current_user)
 
-    ticket = db.get(TicketModel, ticket_id)
+    # Locked until the commit, so two admins answering at once are handled one after the other.
+    ticket = db.get(TicketModel, ticket_id, with_for_update=True)
     if not ticket or ticket.org_id != current_user.org_id:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail={"error": "Ticket not found", "code": "TICKET_NOT_FOUND"},
+        )
+    if (
+        req.expected_status is not None
+        and ticket.status != req.expected_status
+        and ticket.status in ("resolved", "cancelled")
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"error": _already_closed(db, ticket, current_user), "code": "TICKET_CHANGED"},
         )
 
     newly_resolved = req.status == "resolved" and ticket.status != "resolved"
@@ -303,6 +331,8 @@ def resolve_ticket(
 
     if newly_resolved or new_reply:
         _email_owner(tasks, db, ticket, current_user, req.admin_note, resolved=req.status == "resolved")
+    # The other admins' lists update by themselves, so nobody starts on a ticket that is done.
+    _publish_sse(ticket.org_id, {"ticket_id": ticket.id, "status": ticket.status, "by_admin": True})
     log.info("admin.ticket_resolved", ticket_id=ticket_id, status=req.status, admin=current_user.id)
     return _orm_to_response(ticket, db)
 
@@ -559,7 +589,7 @@ def _extract_text(filename: str, raw: bytes) -> str:
     status_code=status.HTTP_201_CREATED,
     summary="Upload a file (PDF, TXT, MD, DOCX) as a knowledge base document",
 )
-async def upload_kb_doc(
+def upload_kb_doc(
     file: UploadFile = File(..., description="PDF, TXT, MD, or DOCX file — max 10 MB"),
     title: str | None = Form(None, max_length=255),
     audience: str = Form("everyone", description="everyone, admins or teams"),
@@ -595,7 +625,7 @@ async def upload_kb_doc(
             },
         )
 
-    raw = await file.read()
+    raw = file.file.read()
     if len(raw) > _MAX_UPLOAD_BYTES:
         raise HTTPException(
             status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
@@ -818,25 +848,29 @@ async def _sse_event_stream(org_id: str, start_after_id: int) -> AsyncGenerator[
     from api.models import AdminEventModel, SessionLocal
 
     last_id = start_after_id
-    # Send something at once: proxies pass on the response only with its first bytes,
-    # and until then the browser shows "Connecting".
-    yield ": connected\n\n"
-    idle = 0.0
-    while True:
-        db = SessionLocal()
-        limit_to_org(db, org_id)
-        try:
+
+    def _new_events() -> list[tuple[int, str]]:
+        with SessionLocal() as db:
+            limit_to_org(db, org_id)
             rows = (
                 db.query(AdminEventModel)
                 .filter(AdminEventModel.org_id == org_id, AdminEventModel.id > last_id)
                 .order_by(AdminEventModel.id.asc())
                 .all()
             )
-            payloads = [(r.id, r.payload) for r in rows]
+            return [(r.id, r.payload) for r in rows]
+
+    # Send something at once: proxies pass on the response only with its first bytes,
+    # and until then the browser shows "Connecting".
+    yield ": connected\n\n"
+    idle = 0.0
+    while True:
+        try:
+            # In a thread: waiting for a connection here would stop the whole server.
+            payloads = await asyncio.to_thread(_new_events)
         except Exception:
+            log.exception("admin.stream_poll_failed", org_id=org_id)
             payloads = []
-        finally:
-            db.close()
 
         if payloads:
             idle = 0.0
@@ -876,7 +910,7 @@ def admin_stream_token(current_user: UserModel = Depends(get_current_user)) -> d
     "/stream",
     summary="SSE stream of resolved/escalated ticket events for this organisation (admin only)",
 )
-async def admin_stream(
+def admin_stream(
     token: str = Query(..., description="Stream token from POST /admin/stream-token (EventSource cannot set headers)"),
     db: Session = Depends(get_db),
 ) -> StreamingResponse:

@@ -235,7 +235,7 @@ class TestActionNode:
 
         mock_post.assert_not_called()
         assert result["status"] == "escalated"
-        assert "another user" in result["escalation_reason"].lower()
+        assert "someone else" in result["escalation_reason"].lower()
 
     @pytest.mark.asyncio
     async def test_low_confidence_escalates_before_api_call(self) -> None:
@@ -344,7 +344,7 @@ async def test_privileged_access_requests_go_to_a_human(text: str) -> None:
         result = await action_node(state)
     mock_post.assert_not_called()
     assert result["status"] == "escalated"
-    assert "system owner" in result["escalation_reason"]
+    assert "who owns the system" in result["escalation_reason"]
 
 
 @pytest.mark.asyncio

@@ -133,7 +133,7 @@ class TestActionNode:
         )
         result = await action_node(state)
         assert result["status"] == "escalated"
-        assert "another user" in result["escalation_reason"].lower()
+        assert "someone else" in result["escalation_reason"].lower()
 
     @pytest.mark.asyncio
     async def test_non_destructive_intent_resolves_without_confirmation(self) -> None:
