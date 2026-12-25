@@ -57,7 +57,7 @@ async def _trace_a_ticket(client_class: type[Client], *, ai_fails: bool = False)
     if ai_fails:
         retriever.search.side_effect = ValueError(f"cannot search for: {_PRIVATE['ticket text']}")
     state = build_initial_state(_PRIVATE["ticket text"], _PRIVATE["email"], "image", raw_image_b64=_PRIVATE["screenshot"],
-                                user_email=_PRIVATE["email"], org_kb_docs=[{"title": "HR", "content": _PRIVATE["company document"]}])
+                                user_email=_PRIVATE["email"], org_kb_docs=["doc-1"])
     with patch("agents.intake_node.classify", return_value=Triage("unknown", 0.9)), \
          patch("agents.intake_node._extract_text_from_image", return_value=_PRIVATE["text read from the screenshot"]), \
          patch("agents.escalation_node._send_escalation_notifications"), \

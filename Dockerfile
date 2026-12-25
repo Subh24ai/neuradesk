@@ -54,7 +54,7 @@ RUN groupadd --gid 1000 appgroup \
     && useradd --uid 1000 --gid appgroup --no-create-home appuser \
     && chown appuser:appgroup /app
 # /app itself must be writable: with no DATABASE_URL the app creates its SQLite
-# file here, and the FAISS index + reload sentinel are written to the working dir.
+# file here.
 # (COPY --chown only owns the copied files, not the WORKDIR, which root creates.)
 
 # Copy source (invalidates only this layer on code changes)

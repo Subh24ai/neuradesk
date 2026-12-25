@@ -21,7 +21,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 # Measure the main model itself, and wait for it rather than fail on a rate limit.
-os.environ.update(LANGCHAIN_TRACING_V2="false", LLM_FALLBACK_MODELS="", LLM_RATE_LIMIT_MAX_WAIT="150")
+os.environ.update(LANGCHAIN_TRACING_V2="false", DEMO_MODE="true", LLM_FALLBACK_MODELS="", LLM_RATE_LIMIT_MAX_WAIT="150")
 
 from dotenv import load_dotenv  # noqa: E402
 

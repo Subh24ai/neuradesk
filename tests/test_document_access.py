@@ -13,6 +13,7 @@ from api.models import (
     AdminEventModel,
     Base,
     InviteModel,
+    KnowledgePassageModel,
     OrganizationModel,
     OrgConfigModel,
     OrgKnowledgeDocModel,
@@ -84,8 +85,8 @@ def _titles_for(db_engine, email: str) -> set[str]:
     with sessionmaker(bind=db_engine)() as db:
         user = db.query(UserModel).filter(UserModel.email == email).one()
         ctx = _load_org_context(db, TicketModel(id="t", user_id=user.id, org_id=user.org_id, raw_text="x"))
-    assert ctx["org_has_kb"]
-    return {d["title"] for d in ctx["org_kb_docs"]}
+        assert ctx["org_has_kb"]
+        return {db.get(OrgKnowledgeDocModel, i).title for i in ctx["org_kb_docs"]}
 
 
 def test_agents_only_get_what_the_employee_may_read(company, db_engine):
@@ -154,8 +155,8 @@ def test_mcp_returns_only_documents_for_everyone(company, db_engine, monkeypatch
     monkeypatch.setattr(mcp_server, "_session_factory", S)
     with S() as db:
         org_id = db.query(OrganizationModel.id).filter(OrganizationModel.name == "Acme").scalar()
-        docs, has_docs = mcp_server._load_org_chunks(org_id)
-        assert [d["title"] for d in docs] == ["open"] and has_docs
+        ids, has_docs = mcp_server._open_documents(org_id)
+        assert [db.get(OrgKnowledgeDocModel, i).title for i in ids] == ["open"] and has_docs
         db.query(OrgKnowledgeDocModel).filter(OrgKnowledgeDocModel.title == "open").delete()
         db.commit()
     assert mcp_server.search_knowledge("leave", org_id)["results"] == []
@@ -167,7 +168,7 @@ _PG_URL = os.environ.get("TEST_POSTGRES_URL", "")
 needs_postgres = pytest.mark.skipif(not _PG_URL, reason="set TEST_POSTGRES_URL to an empty Postgres database")
 
 _MODELS = [OrganizationModel, OrgConfigModel, OrgUsageModel, UserModel, TicketModel, OrgKnowledgeDocModel,
-           InviteModel, AdminEventModel, TicketCommentModel, UserSessionModel]
+           InviteModel, AdminEventModel, TicketCommentModel, UserSessionModel, KnowledgePassageModel]
 
 
 @pytest.fixture
@@ -196,6 +197,7 @@ def pg():
             ])
             db.flush()
             db.add(TicketCommentModel(ticket_id=f"t{o}", user_id=f"u{o}", content="c"))
+            db.add(KnowledgePassageModel(org_id=o, doc_id=f"d{o}", position=0, content="c", model="m", embedding=[1.0]))
         db.commit()
     yield S, engine
     _protected.discard(engine.url)  # later tests rebuild these tables without the rules
@@ -228,6 +230,7 @@ def test_another_companys_rows_cannot_be_changed(pg):
         assert db.get(TicketModel, "tb") is None
         db.commit()
         for row in (OrgKnowledgeDocModel(org_id="b", title="t", content="c"),
+                    KnowledgePassageModel(org_id="b", doc_id="db", position=1, content="c", model="m", embedding=[1.0]),
                     TicketCommentModel(ticket_id="tb", user_id="ua", content="c")):
             db.add(row)
             with pytest.raises(DBAPIError):

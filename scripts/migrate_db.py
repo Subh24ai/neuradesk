@@ -29,7 +29,8 @@ from sqlalchemy import inspect
 
 from alembic import command
 from alembic.config import Config
-from api.models import Base, engine
+from api.kb_search import index_missing
+from api.models import Base, SessionLocal, engine, require_pgvector
 from api.row_security import enable_row_security, one_at_a_time
 
 _ALEMBIC_INI: Path = Path(__file__).resolve().parent.parent / "alembic.ini"
@@ -83,8 +84,16 @@ def migrate() -> int:
 
 def main() -> int:
     """Migrate, then switch on the database's own separation of organisations."""
+    try:
+        require_pgvector(engine)
+    except RuntimeError as exc:
+        print(f"migrate_db: {exc}", file=sys.stderr)
+        return 1
     with one_at_a_time(engine):  # several servers may run this at once during a deployment
         code = migrate()
+        if code == 0:
+            with SessionLocal() as db:
+                print(f"migrate_db: {index_missing(db)} document(s) prepared for search")
     if code == 0 and engine.dialect.name == "postgresql":
         print(f"migrate_db: row-level security {'on' if enable_row_security(engine) else 'OFF'}")
     return code

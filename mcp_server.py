@@ -20,6 +20,7 @@ from mcp.server.fastmcp import FastMCP
 # engine is created. Importing it first also means env is set before triage's
 # module-level DSPy configuration runs.
 from api.kb_access import readable_docs
+from api.kb_search import passages_of
 from api.models import SessionLocal, TicketModel, engine
 from api.row_security import enable_row_security, limit_to_org
 from dspy_modules.triage import VALID_CATEGORIES
@@ -77,8 +78,8 @@ def _session() -> Iterator:
         db.close()
 
 
-def _load_org_chunks(org_id: str) -> tuple[list[dict], bool]:
-    """Return (this org's documents for everyone, whether it has any documents).
+def _open_documents(org_id: str) -> tuple[list[str], bool]:
+    """Return (IDs of this org's documents for everyone, whether it has any documents).
 
     An MCP client doesn't say which employee is asking, so documents limited to
     admins or teams are never returned.
@@ -97,7 +98,7 @@ def _load_org_chunks(org_id: str) -> tuple[list[dict], bool]:
 def search_knowledge(query: str, org_id: str) -> dict:
     """Search the NeuraDesk knowledge base for a free-text query.
 
-    Runs hybrid FAISS + BM25 + cross-encoder retrieval over the global IT/HR
+    Runs hybrid semantic + keyword + cross-encoder retrieval over the global IT/HR
     runbooks and the given organisation's documents that are open to everyone, and
     returns the top 3 matching chunks with their source and relevance score.
 
@@ -109,10 +110,11 @@ def search_knowledge(query: str, org_id: str) -> dict:
     Returns:
         {"query", "org_id", "results": [{"source", "content", "score"}, ...]}
     """
-    org_chunks, has_docs = _load_org_chunks(org_id)
-    if has_docs and not org_chunks:
+    doc_ids, has_docs = _open_documents(org_id)
+    if has_docs and not doc_ids:
         return {"query": query, "org_id": org_id, "results": []}
-    chunks = get_retriever().search(query, top_k=3, org_chunks=org_chunks or None)
+    own = passages_of(org_id, doc_ids, _session_factory) if doc_ids else None
+    chunks = get_retriever().search(query, top_k=3, org_passages=own)
     return {"query": query, "org_id": org_id, "results": [dict(c) for c in chunks]}
 
 

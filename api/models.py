@@ -7,7 +7,7 @@ import json
 import os
 import re
 import uuid
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from datetime import UTC, date, datetime
 from typing import Annotated, Any, Literal
 from weakref import WeakKeyDictionary
@@ -31,15 +31,19 @@ from sqlalchemy import (
     DateTime,
     Float,
     ForeignKey,
+    Index,
     Integer,
     String,
     Text,
     create_engine,
+    event,
+    text,
 )
 from sqlalchemy import true as sa_true
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 from sqlalchemy.pool import QueuePool
+from sqlalchemy.types import UserDefinedType
 
 load_dotenv()
 
@@ -64,6 +68,38 @@ SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
 class Base(DeclarativeBase):
     """Shared SQLAlchemy declarative base."""
+
+
+# ── Vectors ───────────────────────────────────────────────────────────────────
+
+class Vector(UserDefinedType[list[float]]):
+    """A pgvector column on PostgreSQL. SQLite stores the same text, e.g. [0.1,-0.2]."""
+
+    cache_ok = True
+
+    def get_col_spec(self, **_: Any) -> str:
+        """Without a fixed length: it depends on EMBED_MODEL."""
+        return "VECTOR"
+
+    def bind_processor(self, dialect: Any) -> Callable[[list[float] | None], str | None]:
+        """List → text."""
+        return lambda value: None if value is None else "[" + ",".join(f"{x:.7g}" for x in value) + "]"
+
+    def result_processor(self, dialect: Any, coltype: object) -> Callable[[str | None], list[float] | None]:
+        """Text → list."""
+        return lambda value: None if value is None else json.loads(value)
+
+
+def require_pgvector(target: Engine) -> None:
+    """Stop with a clear message when this PostgreSQL doesn't come with pgvector."""
+    if target.dialect.name != "postgresql":
+        return
+    with target.connect() as conn:
+        if not conn.scalar(text("SELECT 1 FROM pg_available_extensions WHERE name = 'vector'")):
+            raise RuntimeError(
+                "This PostgreSQL has no pgvector, which the document search needs. With Docker, run "
+                "`bash scripts/switch_to_pgvector.sh` once (see DEVELOPMENT.md); it keeps your data."
+            )
 
 
 # ── ORM models ────────────────────────────────────────────────────────────────
@@ -163,14 +199,16 @@ class TicketModel(Base):
     """Persisted ticket record — created as 'pending' on POST, updated after the WS graph run."""
 
     __tablename__ = "tickets"
+    # The queue of waiting tickets, a company's list and a person's own list.
+    __table_args__ = (
+        Index("ix_tickets_status_created_at", "status", "created_at"),
+        Index("ix_tickets_org_id_created_at", "org_id", "created_at"),
+        Index("ix_tickets_user_id_created_at", "user_id", "created_at"),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
-    user_id: Mapped[str] = mapped_column(
-        String(36), ForeignKey("users.id"), nullable=False, index=True
-    )
-    org_id: Mapped[str | None] = mapped_column(
-        String(36), ForeignKey("organizations.id"), nullable=True, index=True
-    )
+    user_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id"), nullable=False)
+    org_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("organizations.id"), nullable=True)
     raw_text: Mapped[str] = mapped_column(Text, nullable=False)
     raw_image_b64: Mapped[str | None] = mapped_column(Text, nullable=True)
     channel: Mapped[str] = mapped_column(String(20), nullable=False, default="text")
@@ -228,6 +266,36 @@ class OrgKnowledgeDocModel(Base):
         default=lambda: datetime.now(UTC),
         onupdate=lambda: datetime.now(UTC),
     )
+
+
+class KnowledgePassageModel(Base):
+    """One passage of an organisation's document with its embedding (see api/kb_search.py)."""
+
+    __tablename__ = "kb_passages"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    org_id: Mapped[str] = mapped_column(String(36), ForeignKey("organizations.id"), nullable=False, index=True)
+    doc_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("org_knowledge_docs.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    position: Mapped[int] = mapped_column(Integer, nullable=False)
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    # Vectors of different models can't be compared; a document is embedded again after a change.
+    model: Mapped[str] = mapped_column(String(200), nullable=False)
+    embedding: Mapped[list[float]] = mapped_column(Vector, nullable=False)
+
+
+# No index on the vectors: a search reads only one organisation's passages, which is fast
+# and exact, while an approximate index would miss results after that filter.
+Index("ix_kb_passages_words", text("to_tsvector('english', content)"), postgresql_using="gin",
+      _table=KnowledgePassageModel.__table__).ddl_if(dialect="postgresql")
+
+
+@event.listens_for(KnowledgePassageModel.__table__, "before_create")
+def _install_pgvector(_table: Any, connection: Any, **_: Any) -> None:
+    """The VECTOR type comes with an extension that each database must switch on."""
+    if connection.dialect.name == "postgresql":
+        connection.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
 
 
 class InviteModel(Base):

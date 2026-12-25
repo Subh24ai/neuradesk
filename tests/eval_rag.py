@@ -26,6 +26,7 @@ load_dotenv()
 
 # Disable LangSmith tracing for this standalone eval script.
 os.environ["LANGCHAIN_TRACING_V2"] = "false"
+os.environ["DEMO_MODE"] = "true"  # the sample policies answer in demo mode only
 
 FAITHFULNESS_THRESHOLD: float = 0.8
 

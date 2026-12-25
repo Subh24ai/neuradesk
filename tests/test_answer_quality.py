@@ -9,6 +9,7 @@ import pytest
 from core.config import get_settings
 from rag.retriever import get_retriever
 from tests.eval_kb_coverage import ANSWERABLE, DOCS, UNANSWERABLE
+from tests.kb_store import passages
 
 _cfg = get_settings()
 
@@ -16,9 +17,9 @@ _cfg = get_settings()
 @pytest.fixture(scope="module")
 def results() -> dict[str, list[dict]]:
     """The three passages found for every labelled question."""
-    retriever = get_retriever()
+    retriever, own = get_retriever(), passages(DOCS)
     questions = [q for q, _ in ANSWERABLE] + UNANSWERABLE
-    return {q: retriever.search(q, top_k=3, org_chunks=DOCS) for q in questions}
+    return {q: retriever.search(q, top_k=3, org_passages=own) for q in questions}
 
 
 def test_the_answer_is_in_the_passages_found(results) -> None:

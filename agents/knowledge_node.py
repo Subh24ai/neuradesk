@@ -10,6 +10,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 
 from agents.state import RetrievedChunk, TicketState
 from agents.systems import available_actions
+from api.kb_search import passages_of
 from core.config import get_settings
 from core.llm import ask, with_fallback
 from core.security import (
@@ -142,7 +143,7 @@ def _action_summary(category: str, entities: dict[str, str]) -> str:
     }.get(category, f"handled this {category.replace('_', ' ')} request")
 
 
-def _search(category: str, ticket_text: str, org_kb_docs: list[dict]) -> list[RetrievedChunk]:
+def _search(category: str, ticket_text: str, org_id: str | None, doc_ids: list[str]) -> list[RetrievedChunk]:
     """Find the best passages for a ticket, reading all of it.
 
     Each section of a long ticket is searched on its own; a passage keeps its best score.
@@ -150,9 +151,10 @@ def _search(category: str, ticket_text: str, org_kb_docs: list[dict]) -> list[Re
     sections = split_text(ticket_text, _SECTION_CHARS) or [ticket_text]
     # The category helps only when it carries signal: "unknown" is a routing label.
     prefix = "" if category == "unknown" else f"{category} "
+    own_passages = passages_of(org_id, doc_ids) if org_id and doc_ids else None
     best: dict[tuple[str, str], RetrievedChunk] = {}
     for section in sections:
-        for chunk in get_retriever().search(prefix + section, top_k=3, org_chunks=org_kb_docs or None):
+        for chunk in get_retriever().search(prefix + section, top_k=3, org_passages=own_passages):
             key = (chunk["source"], chunk["content"])
             if key not in best or chunk["score"] > best[key]["score"]:
                 best[key] = chunk
@@ -167,7 +169,7 @@ def _search(category: str, ticket_text: str, org_kb_docs: list[dict]) -> list[Re
 def knowledge_node(state: TicketState) -> TicketState:
     """Retrieve relevant KB chunks and generate a resolution via LLM.
 
-    Builds a hybrid FAISS + BM25 query from the ticket category and text,
+    Builds a hybrid semantic + keyword query from the ticket category and text,
     retrieves the best chunks, then invokes the LLM to produce a one-sentence
     resolution from the highest-scoring chunk.
 
@@ -178,7 +180,7 @@ def knowledge_node(state: TicketState) -> TicketState:
     well-understood action (e.g. a password reset) — it only means the reply
     uses a standard message instead of a grounded one.
 
-    Reads:  category, extracted_text, raw_text, org_kb_docs, trace_id
+    Reads:  category, extracted_text, raw_text, org_id, org_kb_docs, trace_id
     Writes: retrieved_chunks, kb_grounded, resolution_template, resolution, status
     """
     category: str = state.get("category") or "unknown"
@@ -195,13 +197,13 @@ def knowledge_node(state: TicketState) -> TicketState:
 
     log.info("knowledge_node.start", ticket_id=state.get("ticket_id"), category=category)
 
-    org_kb_docs: list[dict] = state.get("org_kb_docs") or []
+    doc_ids: list[str] = state.get("org_kb_docs") or []
     chunks: list[RetrievedChunk] = []
     # Every document of the organisation is hidden from this person: the bundled
     # sample policies must not answer in their place.
-    all_hidden = bool(state.get("org_has_kb")) and not org_kb_docs and not _cfg.kb_sample_fallback
+    all_hidden = bool(state.get("org_has_kb")) and not doc_ids and not _cfg.kb_sample_fallback
     if not all_hidden:
-        chunks = _search(category, ticket_text, org_kb_docs)
+        chunks = _search(category, ticket_text, state.get("org_id"), doc_ids)
 
     # No results → the KB has no answer for this ticket.
     if not chunks:

@@ -1,4 +1,4 @@
-"""RAG package — hybrid FAISS + BM25 retrieval with cross-encoder reranking."""
+"""RAG package — hybrid search by meaning and words with cross-encoder reranking."""
 
 from rag.loader import Document, load_documents
 from rag.retriever import HybridRetriever, get_retriever

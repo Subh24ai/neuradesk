@@ -11,7 +11,7 @@ natural-language IT/HR queries to receive grounded, knowledge-base-backed answer
 ```json
 {
   "name": "NeuraDesk Knowledge Agent",
-  "description": "Resolves IT and HR support queries using hybrid FAISS + BM25 retrieval over the NeuraDesk knowledge base. Returns a grounded one-sentence resolution together with the source chunks.",
+  "description": "Resolves IT and HR support queries using hybrid semantic + keyword retrieval over the NeuraDesk knowledge base. Returns a grounded one-sentence resolution together with the source chunks.",
   "url": "http://<host>",
   "version": "1.0.0",
   "documentationUrl": "/docs",

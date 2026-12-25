@@ -63,8 +63,10 @@ class Settings(BaseSettings):
     )
 
     # How many tickets one server process works on at once when no browser is watching
-    # them (API clients, closed tabs). Watched tickets run straight away.
+    # them (API clients, closed tabs). Watched tickets go first.
     background_ticket_concurrency: int = Field(default=5, ge=1)
+    # All tickets one server process works on at once; more wait their turn as "pending".
+    max_tickets_at_once: int = Field(default=10, ge=1)
     # On shutdown, how long tickets in work may take to finish. Keep it plus uvicorn's
     # --timeout-graceful-shutdown below what the host allows (30 seconds on ECS).
     shutdown_grace_seconds: float = 20.0
@@ -89,15 +91,18 @@ class Settings(BaseSettings):
     # unanswerable question scored at or below -8.55 and 19/20 answerable ones
     # above -9 (tests/eval_kb_coverage.py).
     rag_verify_floor: float = -9.0
-    # Bundled demo policies in rag/data/. Organisations upload their own policies;
-    # the samples are only used for orgs that have uploaded nothing (demo mode).
+    # Bundled made-up policies in rag/data/. Only with DEMO_MODE, and only for orgs that
+    # have uploaded nothing: real employees must never get an answer from them.
     include_sample_kb: bool = True
     # When an org HAS uploaded docs but none match a ticket, answer from the
     # bundled sample policies anyway? Default False: escalate to a human rather
     # than answer an employee from a fictional policy.
     kb_sample_fallback: bool = False
     rag_stage_candidates: int = 10
-    embed_model: str = "all-MiniLM-L6-v2"
+    # Finds passages by meaning. Chosen by measuring (tests/test_large_handbook.py): it found
+    # clearly more reworded questions than all-MiniLM-L6-v2 and bge. After a change, documents
+    # are embedded again by scripts/migrate_db.py or when they are next needed.
+    embed_model: str = "all-mpnet-base-v2"
     cross_encoder_model: str = "cross-encoder/ms-marco-MiniLM-L-6-v2"
 
     # ── Agent routing ─────────────────────────────────────────────────────
@@ -152,7 +157,11 @@ class Settings(BaseSettings):
     # alive to run it; only then is it failed. Queued tickets are otherwise left
     # for the worker, however long a burst takes to drain.
     pending_ticket_max_age_seconds: int = 3600
-    faiss_reload_poll_seconds: int = 30
+
+    @property
+    def samples_allowed(self) -> bool:
+        """May the made-up sample policies answer?"""
+        return self.include_sample_kb and self.demo_mode
 
     @model_validator(mode="after")
     def _safe_for_production(self) -> Settings:

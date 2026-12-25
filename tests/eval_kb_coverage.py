@@ -28,8 +28,11 @@ from dotenv import load_dotenv  # noqa: E402
 
 load_dotenv(Path(__file__).parent.parent / ".env")
 os.environ["LANGCHAIN_TRACING_V2"] = "false"
+os.environ["DEMO_MODE"] = "true"
 
+import api.models  # noqa: E402
 from agents.knowledge_node import knowledge_node  # noqa: E402
+from tests.kb_store import store  # noqa: E402
 
 KB = Path(__file__).parent.parent / "samples" / "knowledge_base"
 DOCS = [{"title": p.stem, "content": p.read_text()} for p in
@@ -68,13 +71,19 @@ UNANSWERABLE: list[str] = [
 ]
 
 
+_doc_ids: list[str] = []
+
+
 def ask(question: str) -> tuple[bool, str]:
     """Run knowledge_node on one question; return (answered, reply)."""
+    if not _doc_ids:  # a database in memory, never the developer's own
+        api.models.SessionLocal, ids = store(DOCS)
+        _doc_ids.extend(ids)
     state = {
         "ticket_id": str(uuid.uuid4()), "user_id": "eval@corp.com", "created_at": datetime.now(UTC),
         "trace_id": "eval", "channel": "text", "raw_text": question, "raw_image_b64": None,
         "extracted_text": None, "category": "unknown", "intent": "unknown", "priority": "MEDIUM",
-        "confidence": 0.9, "entities": {}, "org_kb_docs": DOCS, "status": "retrieving",
+        "confidence": 0.9, "entities": {}, "org_id": "org-1", "org_kb_docs": _doc_ids, "status": "retrieving",
     }
     out = knowledge_node(state)  # type: ignore[arg-type]
     return bool(out.get("kb_grounded")), out.get("resolution") or ""

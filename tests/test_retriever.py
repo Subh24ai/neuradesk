@@ -7,24 +7,13 @@ import pytest
 from rag import retriever as retriever_mod
 from rag.loader import _MAX_CHUNK_CHARS, chunk_text, load_documents
 from rag.retriever import HybridRetriever
+from tests.kb_store import passages
 
 
 @pytest.fixture(scope="module")
 def retriever() -> HybridRetriever:
     """Build a real HybridRetriever from rag/data/ documents (module-scoped, built once)."""
-    from pathlib import Path
-    _index = Path("faiss_index.bin")
-    _docs_json = Path("faiss_index.docs.json")
-    # Remove stale persisted files so __init__ always builds from the corpus, not disk.
-    _index.unlink(missing_ok=True)
-    _docs_json.unlink(missing_ok=True)
-    docs = load_documents()
-    try:
-        yield HybridRetriever(docs)
-    finally:
-        # Remove files written by TestAddDocuments so they do not corrupt future runs.
-        _index.unlink(missing_ok=True)
-        _docs_json.unlink(missing_ok=True)
+    return HybridRetriever(load_documents())
 
 
 # ── Loader tests ──────────────────────────────────────────────────────────────
@@ -129,56 +118,9 @@ class TestRetriever:
             assert len(chunk["content"]) >= 60
 
 
-# ── add_documents + get() classmethod tests ───────────────────────────────────
-
-
-class TestAddDocuments:
-    """Tests for HybridRetriever.add_documents() and the get() classmethod."""
-
-    def test_get_classmethod_returns_retriever(self) -> None:
-        """HybridRetriever.get() returns the module-level singleton."""
-        from rag.retriever import HybridRetriever
-        r = HybridRetriever.get()
-        assert isinstance(r, HybridRetriever)
-        assert r is HybridRetriever.get()  # same object on repeated calls
-
-    def test_add_documents_increases_corpus(self) -> None:
-        """add_documents() grows _documents, _texts, and the FAISS index by the added count."""
-        docs = load_documents()
-        r = HybridRetriever(docs[:5])
-        initial_doc_count = len(r._documents)
-        initial_faiss_count = r._faiss_index.ntotal
-
-        r.add_documents([{"source": "test-extra.md", "content": "Unique content for testing add_documents incremental indexing."}])
-
-        assert len(r._documents) == initial_doc_count + 1
-        assert len(r._texts) == initial_doc_count + 1
-        assert r._faiss_index.ntotal == initial_faiss_count + 1
-
-    def test_add_documents_noop_on_empty_list(self) -> None:
-        """add_documents([]) leaves the corpus unchanged and does not raise."""
-        docs = load_documents()
-        r = HybridRetriever(docs[:3])
-        initial_count = len(r._documents)
-        r.add_documents([])
-        assert len(r._documents) == initial_count
-
-    def test_add_documents_new_content_searchable(self) -> None:
-        """A document added via add_documents() is returned by a subsequent search."""
-        docs = load_documents()
-        r = HybridRetriever(docs[:5])
-        unique_source = "injected-custom-kb.md"
-        r.add_documents([{
-            "source": unique_source,
-            "content": (
-                "Maternity leave policy grants twelve weeks of paid leave. "
-                "Employees must submit a maternity leave request form to HR "
-                "at least eight weeks before the expected due date."
-            ),
-        }])
-        results = r.search("maternity leave request HR form", top_k=3)
-        sources = [c["source"] for c in results]
-        assert unique_source in sources, f"Injected doc not found in top-3: {sources}"
+def test_there_is_one_retriever_per_process() -> None:
+    """The models are loaded once."""
+    assert HybridRetriever.get() is HybridRetriever.get()
 
 
 # ── Org-uploaded knowledge (organisations bring their own policies) ───────────
@@ -232,14 +174,14 @@ class TestOrgKnowledge:
 
     def test_org_policy_beats_sample_policy(self, retriever: HybridRetriever) -> None:
         """An org's own leave rule (deep in a long doc) outranks the bundled sample."""
-        res = retriever.search(_LEAVE_Q, top_k=3, org_chunks=[_ACME_HANDBOOK])
+        res = retriever.search(_LEAVE_Q, top_k=3, org_passages=passages([_ACME_HANDBOOK]))
         assert res[0]["source"] == "org-kb:Acme Handbook"
         assert "30 days" in res[0]["content"]
         assert res[0]["score"] >= retriever_mod._cfg.rag_score_threshold
 
     def test_relevant_org_answer_is_never_mixed_with_samples(self, retriever: HybridRetriever) -> None:
         """When the org has an answer, no sample passage can contradict it."""
-        res = retriever.search(_LEAVE_Q, top_k=3, org_chunks=[_ACME_HANDBOOK])
+        res = retriever.search(_LEAVE_Q, top_k=3, org_passages=passages([_ACME_HANDBOOK]))
         assert all(c["source"].startswith("org-kb:") for c in res)
 
     def test_irrelevant_org_docs_escalate_instead_of_using_samples(
@@ -248,7 +190,7 @@ class TestOrgKnowledge:
         """Org has docs but none match → sub-threshold org results (caller escalates), no samples."""
         monkeypatch.setattr(retriever_mod._cfg, "kb_sample_fallback", False)
         menu = {"title": "Cafeteria", "content": "Monday lunch is pasta. Tuesday lunch is tacos with salad."}
-        res = retriever.search("How do I set up the VPN on my laptop?", top_k=3, org_chunks=[menu])
+        res = retriever.search("How do I set up the VPN on my laptop?", top_k=3, org_passages=passages([menu]))
         assert all(c["source"].startswith("org-kb:") for c in res)
         assert res[0]["score"] < retriever_mod._cfg.rag_score_threshold
 
@@ -258,12 +200,12 @@ class TestOrgKnowledge:
         """With KB_SAMPLE_FALLBACK on, an unmatched org query falls back to the sample KB."""
         monkeypatch.setattr(retriever_mod._cfg, "kb_sample_fallback", True)
         menu = {"title": "Cafeteria", "content": "Monday lunch is pasta. Tuesday lunch is tacos with salad."}
-        res = retriever.search("How do I set up the VPN on my laptop?", top_k=3, org_chunks=[menu])
+        res = retriever.search("How do I set up the VPN on my laptop?", top_k=3, org_passages=passages([menu]))
         assert any(c["source"] == "vpn-setup-runbook.md" for c in res)
 
     def test_org_without_uploads_uses_sample_kb(self, retriever: HybridRetriever) -> None:
         """Demo mode: an org with no uploaded docs is served from the bundled samples."""
-        res = retriever.search("How do I set up the VPN?", top_k=2, org_chunks=None)
+        res = retriever.search("How do I set up the VPN?", top_k=2, org_passages=None)
         assert res and all(c["source"].endswith(".md") for c in res)
 
     def test_sample_kb_can_be_disabled(
@@ -271,10 +213,10 @@ class TestOrgKnowledge:
     ) -> None:
         """INCLUDE_SAMPLE_KB=false → no fictional policies are ever served."""
         monkeypatch.setattr(retriever_mod._cfg, "include_sample_kb", False)
-        assert retriever.search("How do I set up the VPN?", top_k=2, org_chunks=None) == []
+        assert retriever.search("How do I set up the VPN?", top_k=2, org_passages=None) == []
 
     def test_org_documents_do_not_leak_between_calls(self, retriever: HybridRetriever) -> None:
         """Org docs are per-call only — a later search for another org never sees them."""
-        retriever.search(_LEAVE_Q, top_k=3, org_chunks=[_ACME_HANDBOOK])
-        res = retriever.search(_LEAVE_Q, top_k=5, org_chunks=None)
+        retriever.search(_LEAVE_Q, top_k=3, org_passages=passages([_ACME_HANDBOOK]))
+        res = retriever.search(_LEAVE_Q, top_k=5, org_passages=None)
         assert not any(c["source"].startswith("org-kb:") for c in res)
