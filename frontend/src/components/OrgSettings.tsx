@@ -12,6 +12,10 @@ interface Settings {
   slack_connected: boolean
   support_email: string | null
   escalations_go_to: string | null
+  /** Who hears about HR tickets. */
+  hr_escalations_go_to: string | null
+  /** Someone has the HR support role, so admins don't see HR tickets. */
+  hr_private: boolean
   auto_approve_leave_days: number | null
   auto_approve_access: string[]
   approval_timeout_hours: number
@@ -133,7 +137,7 @@ export default function OrgSettings({ token, onToast }: { token: string; onToast
       </Setting>
 
       <Setting title="Escalation emails" on={Boolean(saved.support_email)} status={saved.escalations_go_to ? `Sent to ${saved.escalations_go_to}` : 'Nobody is emailed'}
-        description="Who is emailed when a ticket needs a person. If you leave this empty, your longest-standing admin gets them."
+        description={`Who is emailed when a ticket needs a person. If you leave this empty, your longest-standing admin gets them.${saved.hr_private && saved.hr_escalations_go_to ? ` HR tickets are private, so those emails go to ${saved.hr_escalations_go_to}.` : ''}`}
         error={errorFor('email')} saving={busy === 'email'} canSave={Boolean(email.trim()) && email.trim() !== (saved.support_email ?? '')}
         onSave={() => save('email', { support_email: email.trim() }, 'Support email saved.')}
         onClear={saved.support_email ? () => save('email', { support_email: null }, 'Support email removed.') : undefined} clearLabel="Remove">
@@ -151,7 +155,7 @@ export default function OrgSettings({ token, onToast }: { token: string; onToast
       </Setting>
 
       <Setting title="Approvals" on status={noApproval ? `Without approval: ${noApproval}` : 'Every leave and access request needs approval'}
-        description="The employee’s manager decides, or any admin if they have none. Set managers under People. Nobody can approve their own request."
+        description="The employee’s manager decides, or HR support or an admin if they have none. Set managers under People. Nobody can approve their own request."
         error={errorFor('approvals')} saving={busy === 'approvals'}
         canSave={rules.leave !== before.leave || rules.access !== before.access || rules.wait !== before.wait}
         onSave={() => save('approvals', {
@@ -164,7 +168,7 @@ export default function OrgSettings({ token, onToast }: { token: string; onToast
         <Field id="auto-access" label="Access without approval to" value={rules.access} placeholder="For example Jira, Slack"
           hint="Names of systems, separated by commas. Admin rights, production and payroll always go to a person." onChange={(e) => set({ access: e.target.value })} />
         <Field id="approval-wait" label="Pass on if nobody decides within (hours)" type="number" min={1} max={720} value={rules.wait}
-          hint="From the manager to the admins, and from the admins to your support team." onChange={(e) => set({ wait: e.target.value })} />
+          hint="From the manager to HR support or the admins, and from them to your support team." onChange={(e) => set({ wait: e.target.value })} />
       </Setting>
 
       <Setting title="Response targets" on status={LEVELS.map(([l, name]) => `${name} ${saved.response_hours[l]} h`).join(', ')}

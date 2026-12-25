@@ -1,7 +1,7 @@
 # NeuraDesk — Development Guide
 
 Everything you need to run, test, extend, and deploy NeuraDesk locally. For the
-product overview and API reference, see [README.md](README.md).
+product overview and API reference, see [README.md](README.md); for diagrams and design decisions, [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ---
 
@@ -43,39 +43,39 @@ pip install -e ".[dev,openai]"      # langchain-openai + openai
 
 ## 3. Running the app
 
-NeuraDesk is three processes: the **main backend** (8000), the **mock enterprise
-API** (8001), and the **frontend** (3000). The backend calls the enterprise API,
-so start that first.
+NeuraDesk is two processes and a database: the **backend** (8000) and, during
+development, the **web app** (3000), which passes its calls on to the backend. The **mock
+IT/HR system** (8001) is a third one for demo mode only.
 
-### Option A — Docker (closest to production)
-
-```bash
-docker-compose up --build
-# Postgres + backend (8000) + enterprise mock (8001).
-# Frontend is a separate profile:
-docker-compose --profile frontend up frontend   # → localhost:3000
-```
-
-### Option B — Local, no Docker (SQLite fallback)
-
-Set `DATABASE_URL=sqlite:///./neuradesk_local.db` in `.env` first (the
-`.env.example` default points at Postgres in Docker, which this option doesn't use).
+The commands for real use, demo mode, Docker and a server are in the
+[README](README.md#run-neuradesk). In short:
 
 ```bash
-# Terminal 1 — enterprise mock API (destructive-op stubs + audit log)
-source .venv/bin/activate
-uvicorn services.enterprise_api:app --port 8001
+docker compose up -d db                      # PostgreSQL with pgvector
 
-# Terminal 2 — main backend (migrate first; safe to run every time)
-source .venv/bin/activate
+source .venv/bin/activate                    # Terminal 1
 python -m scripts.migrate_db && uvicorn api.main:app --reload --port 8000 --timeout-graceful-shutdown 5
 
-# Terminal 3 — frontend (Vite dev server, proxies /api, /auth, /ws … to :8000)
-cd frontend && npm install && npm run dev
+cd frontend && npm run dev                   # Terminal 2, open localhost:3000
+
+source .venv/bin/activate                    # Terminal 3, only with DEMO_MODE=true
+uvicorn services.enterprise_api:app --port 8001
 ```
 
-With no `DATABASE_URL`, the backend uses `sqlite:///./neuradesk.db`. Either way,
-run `python -m scripts.migrate_db` after pulling new code (see §7).
+| `DEMO_MODE` | The company connected its system | What happens to an action |
+|---|---|---|
+| `false` | yes | Its system is called |
+| `false` | no | A person gets the ticket |
+| `true` | yes | Its system is called: this is real, also in demo mode |
+| `true` | no | The mock simulates it and the reply says so |
+
+Without `DATABASE_URL` the backend uses `sqlite:///./neuradesk.db`, which is enough for a
+first look. SQLite has no row-level security, so use PostgreSQL for real people. Run
+`python -m scripts.migrate_db` after pulling new code (see §7).
+
+If `frontend/dist` exists (`npm run build`), the backend also serves the web app on port
+8000. The production image works this way. The `frontend` service in `docker-compose.yml`
+can't be reached from outside its container at the moment: use `npm run dev`.
 
 > **Single vs. multiple workers:** the admin SSE feed is now DB-backed, so you
 > can run multiple uvicorn/gunicorn workers safely. (Before v1.3 it only worked
@@ -123,9 +123,10 @@ if all pass:
    authenticated submitter** (`state["user_id"]`, from the JWT). A different
    identity named in the ticket text is an untrusted hint, never the target.
    `_mentioned_other_user` detects this and routes to a human.
-4. **Leave dates** — no dates (unless policy answers the question), dates in the
-   past or in reverse order → escalate.
-5. **Privileged access** (admin, production, "every system") → escalate.
+4. **Privileged access** (admin, production, "every system") → escalate.
+5. **Missing details** — leave without readable dates, access or software without a name
+   (unless policy answers the question) → `awaiting_details`: the employee is asked, at most
+   twice, then a person takes over (`api/resume.py`). Leave dates in the past or in reverse order → escalate.
 6. **Leave and access** (`NEEDS_APPROVAL`) → `awaiting_approval`, unless `state["approval"]`
    says that someone granted it or the organisation's rules let it through. A missing
    `approval` means nothing is approved. See 4.2b.
@@ -167,13 +168,13 @@ for this: they aren't the organisation's documents.
 
 1. The graph halts at `awaiting_approval`. `ask` stores an `approvals` row with a summary for
    the approver and a snapshot (entities, answer, priority), and emails the approver: the
-   employee's manager, or the admins when there is none who can decide.
+   employee's manager, else HR support for leave, else the admins (`desks.deciders`).
 2. `POST /approvals/{id}/decision`: a yes puts the ticket back to `pending`, and the
    background worker carries out the **snapshot** without asking the AI again. A no closes it
    as `rejected` with the reason. The requester can never decide, and admins can't close a
    waiting ticket from the dashboard.
 3. `handle_timeouts` (background, every minute) passes what a manager left undecided for
-   `approval_timeout_hours` to the admins, and then to the support team as `escalated`.
+   `approval_timeout_hours` to HR support or the admins, and then to the support team as `escalated`.
 
 Deciding, cancelling and timing out all start with an `UPDATE … WHERE status =
 'awaiting_approval'` on the ticket, so only one of them can win.
@@ -181,8 +182,16 @@ Deciding, cancelling and timing out all start with an `UPDATE … WHERE status =
 ### 4.2c After the answer
 
 - `api/conversation.py`: replies on open tickets, reopening, "Did this solve it?".
-- `api/targets.py`: the clock starts when a ticket goes to a person and stops when an admin
-  first writes. `alert_overdue` reports each overdue ticket once.
+- `api/targets.py`: the clock starts when a ticket goes to a person and stops when someone of
+  the team first writes to the employee. `alert_overdue` reports each overdue ticket once.
+- `api/desks.py`: who handles IT and HR tickets. **Every new query on tickets for support staff
+  must filter by `desks_of(...)`**, or HR tickets leak to admins. `core/desks.py` sorts them.
+- `api/resume.py`: how a ticket goes on after an answer (`awaiting_details`) or "Try again".
+  It starts at `action_node` with the stored triage; `close_unanswered` closes questions after
+  `DETAILS_DAYS`.
+- `ticket_comments.kind` is `message`, `question` (from NeuraDesk) or `internal`. **Never return
+  `internal` to the employee**, in the API, an email or a live event.
+- `tickets.kb_gap`: `true` for an open unanswered question, `false` when dealt with.
 - `api/retention.py`: deletes screenshots and closed tickets after the organisation's own
   period (counted from closing), with messages, approvals and the graph's checkpoints. A
   ticket whose file in the bucket could not be deleted is kept and tried again.
@@ -227,7 +236,7 @@ support email; `GET/PATCH /orgs/settings` manages them. When you touch this code
 ## 5. Testing
 
 ```bash
-pytest tests/ -v                      # full unit + integration suite (700+ tests)
+pytest tests/ -v                      # full unit + integration suite (971 tests; on SQLite 13 of them are skipped)
 pytest tests/test_action_node.py -v   # one file
 pytest tests/ -k "confirm or otp"     # by keyword
 ```
@@ -244,7 +253,7 @@ pytest tests/ -k "confirm or otp"     # by keyword
   SQLite file and blanks every LLM API key before the app is imported, so tests
   never read/write your real database, never spend API quota, and pass even when
   Postgres or the network is down. (Live-model quality checks live in
-  `tests/eval_rag.py`, not pytest.)
+  `tests/eval_*.py`, not pytest.)
 
 **Races (Postgres)** — simultaneous sign-ups, code guesses and server starts. SQLite
 can't reproduce them, so these tests are skipped unless you point them at an **empty, throwaway** database (they
@@ -286,7 +295,7 @@ python tests/eval_kb_coverage.py
 python tests/eval_rag.py              # faithfulness / answer-relevancy thresholds
 ```
 
-**Load test** — start both backends first:
+**Load test** — start the backend (and in demo mode the mock) first:
 
 ```bash
 python tests/load_test.py             # concurrency + latency percentiles
@@ -352,6 +361,7 @@ requests that change the AI. It needs a `GROQ_API_KEY` secret in the repository
 | `ENABLE_API_DOCS` | `false` | `/docs` and `/openapi.json` are off in production unless `true` |
 | `MAX_AUTO_LEAVE_DAYS` | `10` | The most working days of leave an admin can let through without approval |
 | `REOPEN_DAYS` | `30` | How long after closing an employee can reopen a ticket |
+| `DETAILS_DAYS` | `7` | A request whose question isn't answered in this time is closed; nothing is changed |
 | `GROQ_VISION_MODEL` | `qwen/qwen3.8-27b` | Screenshot reading model |
 | `RAG_VERIFY_FLOOR` | `-9.0` | Passages between this and `RAG_SCORE_THRESHOLD` are checked by the LLM instead of discarded (see `tests/eval_kb_coverage.py`) |
 | `AUDIT_LOG_PATH` | `services/audit.jsonl` | Where the mock enterprise API writes its audit log |
@@ -420,9 +430,13 @@ python -m scripts.migrate_db
 To go back, with the new code still in place, and then start the old code:
 
 ```bash
-alembic downgrade s9m0n1o2p3q4      # to t0n1o2p3q4r5 to undo only approvals, targets and retention
+alembic downgrade s9m0n1o2p3q4      # to t0n1o2p3q4r5 to undo only approvals, targets and retention,
+                                    # to u1o2p3q4r5s6 to undo only teams, private notes and questions
 docker compose exec db psql -U neuradesk -c "DROP EXTENSION vector"
 ```
+
+Undoing the teams deletes private notes, because the older app would show them to the
+employee, and makes IT and HR support ordinary members.
 
 Don't use the ready-made `pgvector/pgvector` image with an existing data folder: it is
 based on Debian, which sorts text in another order than Alpine, so indexes would be wrong.
@@ -543,7 +557,7 @@ The limits per email address are in the database and always shared.
 ```
 neuradesk/
 ├── agents/          # LangGraph nodes + typed TicketState (the agent workflow)
-├── api/             # FastAPI app: auth, tickets, WebSocket, admin, A2A, models
+├── api/             # FastAPI app: auth, tickets, WebSocket, IT and HR desks, approvals, helpdesk, A2A, models
 ├── core/            # config, LLM factory, DSPy config, injection guard, secret encryption, outbound address checks
 ├── services/        # mock ITSM/HR/IAM enterprise APIs + audit log
 ├── rag/             # embeddings, reranking, text splitting + data/
@@ -554,6 +568,7 @@ neuradesk/
 ├── alembic/         # DB migrations
 ├── frontend/        # React + TypeScript + Vite SPA
 ├── tests/           # pytest suite + RAGAS eval + load test
+├── ARCHITECTURE.md  # diagrams and design decisions
 ├── mcp_server.py    # MCP stdio tool server (Claude Desktop, etc.)
 ├── Dockerfile       # production image
 └── docker-compose.yml

@@ -10,7 +10,7 @@ from sqlalchemy.orm import sessionmaker
 
 import api.models as models
 from api.admin import _publish_sse, _sse_event_stream
-from api.models import AdminEventModel, Base
+from api.models import AdminEventModel, Base, OrganizationModel, UserModel
 
 
 @pytest.fixture()
@@ -53,8 +53,13 @@ def test_publish_isolates_by_org(sse_session) -> None:
 @pytest.mark.asyncio
 async def test_stream_delivers_published_event(sse_session) -> None:
     """A published event is delivered to a polling SSE stream (proves cross-worker path)."""
-    _publish_sse("org-x", {"ticket_id": "tx", "status": "escalated"})
-    gen = _sse_event_stream("org-x", start_after_id=0)
+    with sse_session() as db:
+        db.add(OrganizationModel(id="org-x", name="X", slug="x", invite_code="x"))
+        db.flush()
+        db.add(UserModel(id="u", email="u@x.com", hashed_password="x", org_id="org-x", role="admin", is_verified=True))
+        db.commit()
+    _publish_sse("org-x", {"ticket_id": "tx", "status": "escalated"}, "it")
+    gen = _sse_event_stream("org-x", start_after_id=0, user_id="u")
     assert (await gen.__anext__()).startswith(":")  # sent at once, so the browser knows it is connected
     frame = await gen.__anext__()  # first poll returns the backlog immediately
     await gen.aclose()

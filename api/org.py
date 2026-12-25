@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 from agents.systems import available_actions
 from api import audit
 from api.auth import _revoke_other_sessions, get_current_user
+from api.desks import HR_SUPPORT, alert_email, handlers, release
 from api.models import (
     MemberResponse,
     MembersListResponse,
@@ -23,8 +24,8 @@ from api.models import (
     UserModel,
     get_db,
 )
-from api.org_contacts import escalation_email
 from api.targets import DEFAULT_APPROVAL_HOURS, response_hours
+from core.desks import HR
 from core.outbound import UnsafeUrlError, check_outbound_url
 from core.secretbox import encrypt
 
@@ -65,7 +66,9 @@ def _settings_response(db: Session, org_id: str) -> OrgSettingsResponse:
         actions=available_actions(cfg.itsm_url if cfg else None),
         slack_connected=bool(cfg and cfg.slack_webhook_url),
         support_email=cfg.support_email if cfg else None,
-        escalations_go_to=escalation_email(db, org_id),
+        escalations_go_to=alert_email(db, org_id),
+        hr_escalations_go_to=alert_email(db, org_id, HR),
+        hr_private=handlers(db, org_id, HR).filter(UserModel.role == HR_SUPPORT).first() is not None,
         auto_approve_leave_days=cfg.auto_approve_leave_days if cfg else None,
         auto_approve_access=json.loads(cfg.auto_approve_access) if cfg and cfg.auto_approve_access else [],
         approval_timeout_hours=(cfg.approval_timeout_hours if cfg else None) or DEFAULT_APPROVAL_HOURS,
@@ -270,6 +273,7 @@ def update_member(
 
     Guardrails: an admin cannot change their own role or access (avoids locking
     themselves out), and the organisation always keeps at least one active admin.
+    Open tickets are taken away from people who may no longer see them.
     Deactivating someone revokes every session they hold, immediately.
     """
     _require_admin(current_user)
@@ -319,6 +323,7 @@ def update_member(
     member.role, member.team, member.manager_id = new_role, new_team, manager.id if manager else None
     deactivating = member.is_active and not new_active
     member.is_active = new_active
+    release(db, member.org_id)
     revoked = _revoke_other_sessions(db, member.id, keep_jti=None) if deactivating else 0
     db.commit()
     log.info("org.member_updated", org_id=current_user.org_id, member_id=member.id,

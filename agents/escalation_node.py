@@ -4,19 +4,12 @@ import structlog
 
 from agents.state import TicketState
 from api.email import send_escalation_alert, send_ticket_notification
+from core.desks import HR, desk_of, group_for
 from core.secretbox import decrypt
 from notifications.slack import send_slack_escalation
 from tracing.langsmith import traceable
 
 log = structlog.get_logger(__name__)
-
-# Priority → assignee group mapping.
-_PRIORITY_GROUP: dict[str, str] = {
-    "CRITICAL": "sre-oncall",
-    "HIGH": "tier-2-support",
-    "MEDIUM": "tier-1-support",
-    "LOW": "tier-1-support",
-}
 
 
 @traceable(name="escalation_node", run_type="chain", metadata={"agent": "escalation", "version": "1.0"})
@@ -54,7 +47,8 @@ def escalation_node(state: TicketState) -> TicketState:
         # than replacing it with a generic one.
         reason = state.get("escalation_reason") or "Routed to a support agent for review."
 
-    assignee = _PRIORITY_GROUP.get(priority, "tier-1-support")
+    desk = desk_of(category, state.get("extracted_text") or state.get("raw_text"))
+    assignee = group_for(desk, priority)
 
     updates: dict = {
         "escalated": True,
@@ -70,7 +64,8 @@ def escalation_node(state: TicketState) -> TicketState:
         ticket_id=state.get("ticket_id"),
     )
 
-    _send_escalation_notifications(state, reason, assignee, priority)
+    if not state.get("retry"):  # they were told when it failed the first time
+        _send_escalation_notifications(state, reason, assignee, priority, private=desk == HR)
 
     return {**state, **updates}  # type: ignore[return-value]
 
@@ -80,10 +75,16 @@ def _send_escalation_notifications(
     reason: str,
     assignee: str,
     priority: str,
+    *,
+    private: bool = False,
 ) -> None:
-    """Fire support-team and user emails; log warnings on failure, never raise."""
+    """Fire support-team and user emails; log warnings on failure, never raise.
+
+    ``private``: an HR ticket. A shared mailbox or Slack channel only learns that there is one.
+    """
     ticket_id: str = state.get("ticket_id") or ""
-    support_email: str = state.get("support_email") or ""
+    support_email: str = (state.get("hr_support_email") if private else None) or state.get("support_email") or ""
+    team_reason = "An HR request needs a person. Open NeuraDesk to read it." if private else reason
     user_email: str = state.get("user_email") or ""
     org_name: str = state.get("org_name") or state.get("org_id") or "Unknown org"
 
@@ -91,7 +92,7 @@ def _send_escalation_notifications(
         if support_email:
             send_escalation_alert(
                 ticket_id=ticket_id,
-                reason=reason,
+                reason=team_reason,
                 assignee_group=assignee,
                 priority=priority,
                 org_name=org_name,
@@ -131,7 +132,7 @@ def _send_escalation_notifications(
             send_slack_escalation(
                 webhook_url=decrypt(slack_webhook_url),
                 ticket_id=ticket_id,
-                reason=reason,
+                reason=team_reason,
                 assignee_group=assignee,
                 priority=priority,
                 org_name=org_name,

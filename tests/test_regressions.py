@@ -9,7 +9,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from agents.action_node import action_node
-from agents.intake_node import _assign_priority, _extract_entities, parse_leave_dates
+from agents.intake_node import _assign_priority, extract_entities, parse_leave_dates
 
 # ── Priority keywords match whole words only ─────────────────────────────────
 
@@ -56,7 +56,7 @@ def test_no_date_returns_none() -> None:
 
 def test_entities_include_parsed_leave_dates() -> None:
     """Intake exposes start/end dates the action agent can send to HR."""
-    ents = _extract_entities("annual leave from 22 December to 24 December")
+    ents = extract_entities("annual leave from 22 December to 24 December")
     assert ents["start_date"].endswith("-12-22")
     assert ents["end_date"].endswith("-12-24")
 

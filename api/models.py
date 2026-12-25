@@ -46,6 +46,7 @@ from sqlalchemy.pool import QueuePool
 from sqlalchemy.types import UserDefinedType
 
 from core.config import get_settings
+from core.desks import desk_of
 
 load_dotenv()
 
@@ -209,6 +210,12 @@ class UserModel(Base):
     )
 
 
+def _desk_by_words(context: Any) -> str:
+    """A new ticket is not sorted yet, but only the right team may see it."""
+    row = context.get_current_parameters()
+    return desk_of(row.get("category"), row.get("raw_text"))
+
+
 class TicketModel(Base):
     """Persisted ticket record — created as 'pending' on POST, updated after the WS graph run."""
 
@@ -219,12 +226,15 @@ class TicketModel(Base):
         Index("ix_tickets_org_id_created_at", "org_id", "created_at"),
         Index("ix_tickets_user_id_created_at", "user_id", "created_at"),
         Index("ix_tickets_due_at", "due_at"),
+        Index("ix_tickets_org_id_kb_gap", "org_id", "kb_gap"),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     user_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id"), nullable=False)
     org_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("organizations.id"), nullable=True)
     raw_text: Mapped[str] = mapped_column(Text, nullable=False)
+    # "it" or "hr": the team that may see and answer it (core/desks.py).
+    desk: Mapped[str] = mapped_column(String(10), nullable=False, default=_desk_by_words, server_default="it")
     raw_image_b64: Mapped[str | None] = mapped_column(Text, nullable=True)
     channel: Mapped[str] = mapped_column(String(20), nullable=False, default="text")
     status: Mapped[str] = mapped_column(String(30), nullable=False, default="pending")
@@ -247,6 +257,11 @@ class TicketModel(Base):
     helpful: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     image_url: Mapped[str | None] = mapped_column(String(1000), nullable=True)
     trace_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    # A question the documents didn't answer: True until someone deals with it, then False.
+    kb_gap: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    # What the next run starts from, when the ticket waits for details or an action failed
+    # (JSON, see api/resume.py).
+    resume: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
@@ -431,6 +446,8 @@ class TicketCommentModel(Base):
     )
     content: Mapped[str] = mapped_column(Text, nullable=False)
     is_admin_note: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    # message, question (NeuraDesk asks the employee) or internal (never shown to the employee).
+    kind: Mapped[str] = mapped_column(String(20), nullable=False, default="message", server_default="message")
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)
     )
@@ -735,6 +752,9 @@ class OrgSettingsResponse(BaseModel):
     support_email: str | None = None
     # Who gets escalation emails right now (the fallback when support_email is unset).
     escalations_go_to: str | None = None
+    # The same for HR tickets, and whether only HR support can see those.
+    hr_escalations_go_to: str | None = None
+    hr_private: bool = False
     auto_approve_leave_days: int | None = None
     auto_approve_access: list[str] = Field(default_factory=list)
     approval_timeout_hours: int
@@ -795,7 +815,7 @@ class MemberUpdateRequest(RequestBody):
 
     team: TeamName | None = None
     manager_id: str | None = Field(None, max_length=36)
-    role: str | None = Field(None, pattern="^(admin|member)$")
+    role: str | None = Field(None, pattern="^(admin|it_support|hr_support|member)$")
     is_active: bool | None = None
 
 
@@ -882,6 +902,10 @@ class TicketResponse(UTCResponse):
     helpful: bool | None = None
     can_reopen: bool = False
     approval: TicketApproval | None = None
+    # For support staff only.
+    desk: str | None = None
+    # An action failed and can be tried again.
+    can_retry: bool = False
 
     model_config = {"from_attributes": True}
 
@@ -890,6 +914,34 @@ class TicketAssignRequest(RequestBody):
     """PUT /admin/tickets/{ticket_id}/assignee body (null: nobody)."""
 
     user_id: str | None = Field(..., max_length=36)
+
+
+class TicketSortRequest(RequestBody):
+    """PATCH /admin/tickets/{ticket_id}/sorting body. Omitted fields stay as they are."""
+
+    category: Literal["password_reset", "access_request", "software_install", "leave_approval", "incident_report",
+                      "access_revoke", "account_lock", "account_delete", "unknown"] | None = None
+    priority: Literal["LOW", "MEDIUM", "HIGH", "CRITICAL"] | None = None
+    # When omitted, a new category decides.
+    desk: Literal["it", "hr"] | None = None
+
+
+class StaffResponse(BaseModel):
+    """Someone who answers tickets, for the "Assigned to" list."""
+
+    id: str
+    name: str
+    desks: list[str]
+
+
+class StaffListResponse(BaseModel):
+    """GET /admin/staff: colleagues who share a desk with the caller."""
+
+    # The caller's own desks. Without "hr", HR tickets are private to HR support.
+    desks: list[str]
+    staff: list[StaffResponse]
+    # Team names in use, to choose who may get answers from an article.
+    teams: list[str]
 
 
 class TicketFeedbackRequest(RequestBody):
@@ -985,6 +1037,27 @@ class KnowledgeDocCreate(KnowledgeAudience):
     content: TrimmedStr = Field(..., min_length=10)
 
 
+class GapResponse(UTCResponse):
+    """A question the documents didn't answer well."""
+
+    ticket_id: str
+    question: str
+    desk: str
+    asked_by: str
+    created_at: datetime
+    # True: there was an answer, but the employee said it didn't help.
+    unhelpful: bool
+    # What a person replied, the start of a new article.
+    reply: str | None = None
+
+
+class GapListResponse(BaseModel):
+    """GET /admin/kb/gaps, newest first."""
+
+    gaps: list[GapResponse]
+    total: int
+
+
 class KnowledgeDocUpdate(KnowledgeAudience):
     """PATCH /admin/kb/{doc_id} body — change who may get answers from it."""
 
@@ -1056,6 +1129,13 @@ class CommentCreate(RequestBody):
     content: TrimmedStr = Field(..., min_length=1, max_length=2000)
 
 
+class StaffCommentCreate(CommentCreate):
+    """POST /admin/tickets/{ticket_id}/comments body."""
+
+    # A note for the support team. The employee never sees it and isn't emailed.
+    internal: bool = False
+
+
 class CommentResponse(UTCResponse):
     """Single ticket comment."""
 
@@ -1063,6 +1143,9 @@ class CommentResponse(UTCResponse):
     ticket_id: str
     content: str
     is_admin_note: bool
+    kind: str = "message"
+    # Who wrote it; for support staff only.
+    author: str | None = None
     created_at: datetime
 
     model_config = {"from_attributes": True}

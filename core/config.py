@@ -158,6 +158,8 @@ class Settings(BaseSettings):
     pending_ticket_max_age_seconds: int = 3600
     # How long after it was closed an employee can reopen a ticket.
     reopen_days: int = Field(default=30, ge=0)
+    # A ticket is closed when the employee doesn't answer NeuraDesk's question for this long.
+    details_days: int = Field(default=7, ge=1)
 
     @property
     def samples_allowed(self) -> bool:

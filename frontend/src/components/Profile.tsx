@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState, type FormEvent, type ReactNode } from 'react'
 import type { Notify } from '../App'
 import { api } from '../lib/api'
+import { ROLE_LABEL, isStaff } from '../lib/tickets'
 import type { Auth } from '../lib/auth'
 import { isPasswordTooLong } from '../lib/errors'
 import { longDate, relativeTime } from '../lib/time'
@@ -98,17 +99,23 @@ function NameForm({ auth, onToast, onProfileUpdated, onClose }: Pick<Props, 'aut
   )
 }
 
+const ROLE_HINT: Record<string, string> = {
+  admin: 'You can answer tickets, and manage people, documents and settings. HR tickets are private once someone has the HR support role.',
+  it_support: 'You can see and answer IT tickets.',
+  hr_support: 'You can see and answer HR tickets, and approve leave.',
+  member: 'You can send requests and see your own tickets.',
+}
+
 /** Who this is, at a glance. */
 function Card({ auth, me }: { auth: Auth; me: Me | null }) {
-  const admin = auth.role === 'admin'
   return (
     <div className="on-dark midnight flex flex-wrap items-center gap-x-6 gap-y-4 rounded-2xl px-5 py-6 text-white shadow-lift sm:px-8 sm:py-8">
       <Avatar first={auth.firstName} last={auth.lastName} email={auth.email} className="h-20 w-20 text-2xl" />
       <div className="min-w-0 flex-1 basis-56">
         <h2 className="display break-words text-[26px]">{fullName(auth)}</h2>
-        <p className="mt-1 text-white/80">{admin ? 'Admin' : 'Member'}{auth.orgName && ` at ${auth.orgName}`}{me?.team && `, ${me.team} team`}</p>
+        <p className="mt-1 text-white/80">{ROLE_LABEL[auth.role]}{auth.orgName && ` at ${auth.orgName}`}{me?.team && `, ${me.team} team`}</p>
       </div>
-      {admin && <a href="#/admin/overview" className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-white/30 px-4 text-sm font-semibold hover:bg-white/10"><Icon name="shield" className="h-4 w-4" />Run the helpdesk</a>}
+      {isStaff(auth.role) && <a href="#/admin/overview" className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-white/30 px-4 text-sm font-semibold hover:bg-white/10"><Icon name="shield" className="h-4 w-4" />Run the helpdesk</a>}
     </div>
   )
 }
@@ -157,8 +164,8 @@ function Details({ auth, me, onToast, onProfileUpdated }: Pick<Props, 'auth' | '
         <Row label="Email">{auth.email}{small('You sign in with this, so it can’t be changed.')}</Row>
         {auth.orgName && <Row label="Organisation">{auth.orgName}</Row>}
         <Row label="Role">
-          {admin ? 'Admin' : 'Member'}
-          {small(admin ? 'You can see every ticket, and manage people, documents and settings.' : 'You can send requests and see your own tickets.')}
+          {ROLE_LABEL[auth.role]}
+          {small(ROLE_HINT[auth.role])}
         </Row>
         <Row label="Team">
           {me?.team ?? (me ? 'None yet' : '–')}

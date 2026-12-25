@@ -30,8 +30,8 @@ log = structlog.get_logger(__name__)
 
 def _should_escalate(state: TicketState) -> Literal["escalation_node", "__end__"]:
     """Routing function executed after action_node."""
-    if state.get("status") in ("awaiting_confirmation", "awaiting_approval"):
-        return "__end__"  # a person must say yes first; then the ticket runs again
+    if state.get("status") in ("awaiting_confirmation", "awaiting_approval", "awaiting_details"):
+        return "__end__"  # a person must answer first; then the ticket runs again
     if state.get("status") == "escalated":
         return "escalation_node"
     if state.get("status") == "resolved":
@@ -121,6 +121,7 @@ def build_initial_state(
     org_api_secret: str | None = None,
     raw_image_b64: str | None = None,
     support_email: str | None = None,
+    hr_support_email: str | None = None,
     user_email: str | None = None,
     slack_webhook_url: str | None = None,
     ticket_id: str | None = None,
@@ -149,9 +150,11 @@ def build_initial_state(
         "retrieved_chunks": None,
         "resolution_template": None,
         "kb_grounded": None,
+        "kb_gap": None,
         "action_taken": None,
         "action_result": None,
         "action_confirmed": None,
+        "action_failed": None,
         "resolution": None,
         "escalated": None,
         "escalation_reason": None,
@@ -163,9 +166,12 @@ def build_initial_state(
         "org_api_url": org_api_url,
         "org_api_secret": org_api_secret,
         "support_email": support_email,
+        "hr_support_email": hr_support_email,
         "user_email": user_email,
         "slack_webhook_url": slack_webhook_url,
         "approval": approval,
+        "details_asked": None,
+        "retry": None,
         "status": "triaging",
         "error": None,
         "trace_url": None,

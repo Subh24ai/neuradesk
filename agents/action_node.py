@@ -12,6 +12,7 @@ from typing import Any
 import httpx
 import structlog
 
+from agents.details import MAX_QUESTIONS, asks_about_rules, missing, wants_it_done
 from agents.state import TicketState
 from agents.systems import available_actions
 from core.config import get_settings
@@ -282,59 +283,64 @@ def _third_party_reference(text: str) -> str | None:
     return None
 
 
-def _leave_gate(state: TicketState, entities: dict[str, str]) -> TicketState | None:
-    """Decide whether a leave request may be recorded automatically.
+def _may_ask(state: TicketState) -> bool:
+    """Not once a request was approved or carried out in part: a change needs a person then."""
+    return not (state.get("approval") or {}).get("granted_by") and not state.get("retry")
 
-    Returns None to let the request through, or the final state when it must not
-    be recorded: no dates (a question, or a request we can't act on), or dates that
-    are in the past or run backwards.
+
+def _hand_over(state: TicketState, reason: str) -> TicketState:
+    """A person goes on from here."""
+    return {**state, "escalated": True, "escalation_reason": reason, "status": "escalated"}  # type: ignore[return-value]
+
+
+def _ask_employee(state: TicketState, question: str) -> TicketState:
+    """Ask for what is missing. After two answers that didn't help, a person takes over."""
+    asked = state.get("details_asked") or 0
+    if not _may_ask(state) or asked >= MAX_QUESTIONS:
+        why = "We asked twice and still don't have what we need. " if asked else f"{question} "
+        return _hand_over(state, f"{why}Nothing has been changed. A support agent will follow up.")
+    log.info("action_node.awaiting_details", ticket_id=state.get("ticket_id"), asked=asked + 1)
+    return {
+        **state, "resolution": None, "action_result": None, "error": None, "status": "awaiting_details",
+        "escalation_reason": f"We couldn't find that in your answer. {question}" if asked else question,
+    }  # type: ignore[return-value]
+
+
+def _details_gate(state: TicketState, intent: str, entities: dict[str, str]) -> TicketState | None:
+    """Stop a request that can't be carried out as it is (None: go on).
+
+    Asks for a missing or impossible detail. A question about the rules is answered from the
+    organisation's documents instead.
     """
-    start, end = entities.get("start_date"), entities.get("end_date")
-    if not start:
-        # "Can I take tomorrow off?" / "I'm sick, what do I do?": answer from
-        # policy when it covers it; never send HR a request without dates.
-        if state.get("kb_grounded") and state.get("resolution_template"):
-            return {
-                **state,
-                "action_taken": "knowledge_answer",
-                "action_result": None,
-                "resolution": state["resolution_template"],
-                "escalated": False,
-                "status": "resolved",
-                "error": None,
-            }
-        return {
-            **state,
-            "escalated": True,
-            "escalation_reason": (
-                "We need the exact dates to record leave (for example 22 to 24 December). "
-                "A support agent will follow up, or send a new request with the dates."
-            ),
-            "status": "escalated",
-        }
+    # What was approved is carried out as the approver saw it; leave can't go without dates.
+    question = missing(state) if _may_ask(state) or intent == "leave_approval" else None
+    if question:
+        if asks_about_rules(state):
+            if state.get("kb_grounded") and state.get("resolution_template"):
+                return {
+                    **state,
+                    "action_taken": "knowledge_answer",
+                    "action_result": None,
+                    "resolution": state["resolution_template"],
+                    "escalated": False,
+                    "status": "resolved",
+                    "error": None,
+                }
+            if not wants_it_done(state):
+                return _hand_over(state, "We couldn't answer this from your organisation's documents. "
+                                         "A support agent will follow up.")
+        return _ask_employee(state, question)
+    if intent != "leave_approval":
+        return None
     if separate := entities.get("separate_dates"):
         dates = ", ".join(" to ".join(_fmt_day(d) for d in part.split(" to ")) for part in separate.split(", "))
-        return {
-            **state,
-            "escalated": True,
-            "escalation_reason": (
-                f"You asked for separate leave dates ({dates}), which can't be recorded together "
-                "automatically. Nothing has been recorded yet; a support agent will follow up. "
-                "You can also send one request for each date."
-            ),
-            "status": "escalated",
-        }
-    problem = _leave_date_problem(start, end or start)
-    if problem:
-        return {
-            **state,
-            "escalated": True,
-            "escalation_reason": (
-                f"{problem} A support agent will follow up, or send a new request with the right dates."
-            ),
-            "status": "escalated",
-        }
-    return None
+        return _hand_over(state, (
+            f"You asked for separate leave dates ({dates}), which can't be recorded together "
+            "automatically. Nothing has been recorded yet; a support agent will follow up. "
+            "You can also send one request for each date."
+        ))
+    problem = _leave_date_problem(entities["start_date"], entities.get("end_date") or entities["start_date"])
+    return _ask_employee(state, f"{problem} Which dates do you need?") if problem else None
 
 
 def approval_summary(intent: str, entities: dict[str, str]) -> str:
@@ -646,13 +652,7 @@ async def action_node(state: TicketState) -> TicketState:
             "status": "escalated",
         }  # type: ignore[return-value]
 
-    # 3a. Leave needs real dates and a sensible length before anything is recorded.
-    if intent == "leave_approval":
-        leave_gate = _leave_gate(state, entities)
-        if leave_gate is not None:
-            return leave_gate
-
-    # 3b. Privileged-access gate — admin/production/"every system" access is
+    # 3a. Privileged-access gate — admin/production/"every system" access is
     #     approved by its owner, never auto-provisioned.
     privileged = _privileged_access_target(state)
     if privileged is not None:
@@ -666,6 +666,11 @@ async def action_node(state: TicketState) -> TicketState:
             ),
             "status": "escalated",
         }  # type: ignore[return-value]
+
+    # 3b. A request without what it needs (leave dates, the system's name) can't be carried out.
+    details_gate = _details_gate(state, intent, entities)
+    if details_gate is not None:
+        return details_gate
 
     # 3c. Approval gate: leave and access wait for a manager or an admin.
     approval_gate = _approval_gate(state, intent, entities)
@@ -772,5 +777,6 @@ async def action_node(state: TicketState) -> TicketState:
         return {
             **state,
             "status": "escalated",
+            "action_failed": True,
             "error": str(exc),
         }  # type: ignore[return-value]

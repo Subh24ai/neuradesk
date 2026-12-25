@@ -1,8 +1,8 @@
 """Approvals: leave and access wait until someone else has said yes.
 
 The agents stop at the approval gate (agents/action_node.py). ``ask`` then stores what
-exactly would be done and tells the approver: the employee's manager, or any admin when
-there is none. After a yes the ticket goes back into the queue and the stored request is
+exactly would be done and tells the approver: the employee's manager, or when there is none
+HR support for leave and any admin for the rest (``deciders`` in api/desks.py). After a yes the ticket goes back into the queue and the stored request is
 carried out, without asking the AI again. Nobody can approve their own request.
 
 The ticket's status decides who comes first. Every change here starts with a conditional
@@ -17,13 +17,14 @@ from typing import Any
 
 import structlog
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
-from sqlalchemy import or_
+from sqlalchemy import and_, or_, true
 from sqlalchemy.orm import Session
 
-from agents.action_node import approval_summary
+from agents.action_node import NEEDS_APPROVAL, approval_summary
 from api import audit, targets
 from api.admin import _publish_sse
 from api.auth import get_current_user
+from api.desks import ADMIN, HR_SUPPORT, alert_email, deciders, handlers
 from api.email import send_escalation_alert, send_notice
 from api.models import (
     ApprovalDecision,
@@ -36,8 +37,8 @@ from api.models import (
     UserModel,
     get_db,
 )
-from api.org_contacts import active_admins, escalation_email
-from api.ticket_view import name_of
+from api.ticket_view import name_of, pool_name
+from core.desks import HR, HR_CATEGORIES, desk_of, group_for
 
 log = structlog.get_logger(__name__)
 
@@ -58,8 +59,18 @@ def _manager_of(db: Session, user: UserModel) -> UserModel | None:
     return manager if ok else None
 
 
-def _other_admin(db: Session, org_id: str, *not_these: str | None) -> bool:
-    return active_admins(db, org_id).filter(UserModel.id.notin_([i for i in not_these if i])).first() is not None
+def _pool(db: Session, me: UserModel) -> Any:
+    """SQL condition: the requests this person may decide besides those sent to them (see ``deciders``)."""
+    leave = ApprovalModel.intent.in_(HR_CATEGORIES)
+    if me.role == HR_SUPPORT:
+        return leave
+    if me.role != ADMIN:
+        return None
+    hr = [p.id for p in handlers(db, me.org_id or "", HR) if p.role == HR_SUPPORT]
+    if not hr:
+        return true()
+    # The only HR person can't decide their own leave, so the admins do.
+    return or_(~leave, and_(len(hr) == 1, ApprovalModel.requester_id == hr[0]))
 
 
 def context(db: Session, ticket: TicketModel, owner: UserModel | None) -> dict[str, Any] | None:
@@ -75,7 +86,8 @@ def context(db: Session, ticket: TicketModel, owner: UserModel | None) -> dict[s
                 "request": {**json.loads(latest.snapshot), "category": latest.intent, "intent": latest.intent}}
     cfg = db.get(OrgConfigModel, ticket.org_id)
     return {
-        "possible": bool(_manager_of(db, owner)) or _other_admin(db, ticket.org_id, owner.id),
+        "possible": bool(_manager_of(db, owner)) or any(
+            deciders(db, ticket.org_id, intent, owner.id).first() for intent in NEEDS_APPROVAL),
         "leave_days": cfg.auto_approve_leave_days if cfg else None,
         "access": json.loads(cfg.auto_approve_access) if cfg and cfg.auto_approve_access else [],
     }
@@ -104,20 +116,32 @@ def ask(db: Session, ticket: TicketModel, owner: UserModel, state: dict[str, Any
     )
     db.add(approval)
     ticket.resolution = None
-    ticket.escalation_reason = _waiting_text(name_of(manager) if manager else "an admin")
+    ticket.escalation_reason = _waiting_text(
+        name_of(manager) if manager else pool_name(db, approval))
     audit.record(db, "approval.asked", org_id=ticket.org_id, actor=owner, ticket_id=ticket.id,
                  target=manager.email if manager else None, intent=approval.intent)
     return _asking_email(db, approval, owner, manager)
 
 
 def _asking_email(db: Session, approval: ApprovalModel, owner: UserModel, manager: UserModel | None) -> tuple[Any, ...] | None:
-    to = manager.email if manager else escalation_email(db, approval.org_id)
+    to = manager.email if manager else _pool_email(db, approval)
     if to is None or to == owner.email:
         return None
     # A shared support address gets no details: leave can be a private matter.
     what = approval.summary if manager else "A request"
     return (send_notice, to, f"Approval needed: request from {name_of(owner)}", "Approval needed",
             f"{name_of(owner)} is waiting for your decision.\n\n{what}\n\nOpen Approvals in NeuraDesk to approve or reject it.")
+
+
+def _pool_email(db: Session, approval: ApprovalModel) -> str | None:
+    """Where a request without a manager is announced: a place that someone who may decide reads."""
+    to = alert_email(db, approval.org_id, desk_of(approval.intent, None))
+    if approval.intent not in HR_CATEGORIES:
+        return to
+    first = deciders(db, approval.org_id, approval.intent, approval.requester_id).first()
+    # The only HR person asks for leave: their own inbox is the wrong place.
+    asks = db.get(UserModel, approval.requester_id)
+    return first.email if first and asks and to == asks.email else to
 
 
 def cancelled(db: Session, ticket_id: str) -> None:
@@ -138,7 +162,7 @@ def _to_responses(db: Session, rows: list[ApprovalModel]) -> list[ApprovalRespon
             requester_name=name_of(people.get(a.requester_id)),
             requester_email=people[a.requester_id].email if a.requester_id in people else "",
             request_text=tickets[a.ticket_id].raw_text,
-            sent_to=name_of(people.get(a.approver_id)) if a.approver_id else "Any admin",
+            sent_to=name_of(people.get(a.approver_id)) if a.approver_id else pool_name(db, a),
             decided_by_name=name_of(people.get(a.decided_by)) if a.decided_by else None,
             decided_at=a.decided_at, comment=a.comment, expires_at=a.expires_at, created_at=a.created_at,
         )
@@ -152,16 +176,16 @@ def list_approvals(
     current_user: UserModel = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> ApprovalListResponse:
-    """Managers see what was sent to them; admins see everything except their own requests."""
+    """Managers see what was sent to them; HR support and admins what they may decide; nobody their own."""
     mine = db.query(ApprovalModel).filter(
         ApprovalModel.org_id == current_user.org_id, ApprovalModel.requester_id != current_user.id)
-    is_admin = current_user.role == "admin"
-    if not is_admin:
-        mine = mine.filter(or_(ApprovalModel.approver_id == current_user.id, ApprovalModel.decided_by == current_user.id))
+    pool = _pool(db, current_user)
+    sent = or_(ApprovalModel.approver_id == current_user.id, ApprovalModel.decided_by == current_user.id)
+    mine = mine.filter(sent if pool is None else or_(sent, pool))
     waiting = mine.filter(ApprovalModel.status == "pending").order_by(ApprovalModel.created_at).limit(100).all()
     decided = mine.filter(ApprovalModel.status.in_(("approved", "rejected", "expired"))).order_by(
         ApprovalModel.decided_at.desc()).limit(_DECIDED_SHOWN).all()
-    manages = is_admin or bool(waiting or decided) or db.query(UserModel.id).filter(
+    manages = pool is not None or bool(waiting or decided) or db.query(UserModel.id).filter(
         UserModel.manager_id == current_user.id, UserModel.org_id == current_user.org_id).first() is not None
     return ApprovalListResponse(is_approver=manages, waiting=_to_responses(db, waiting), decided=_to_responses(db, decided))
 
@@ -189,7 +213,9 @@ def decide(
         raise _refuse(status.HTTP_404_NOT_FOUND, "Request not found", "APPROVAL_NOT_FOUND")
     if approval.requester_id == current_user.id:
         raise _refuse(status.HTTP_403_FORBIDDEN, "You can't decide on your own request", "SELF_APPROVAL")
-    if current_user.role != "admin" and approval.approver_id != current_user.id:
+    may_decide = approval.approver_id == current_user.id or deciders(
+        db, approval.org_id, approval.intent, approval.requester_id).filter(UserModel.id == current_user.id).first()
+    if not may_decide:
         raise _refuse(status.HTTP_404_NOT_FOUND, "Request not found", "APPROVAL_NOT_FOUND")
 
     owner = db.get(UserModel, approval.requester_id)
@@ -219,37 +245,42 @@ def decide(
         tasks.add_task(send_quietly, send_notice, owner.email, "Your NeuraDesk request wasn't approved",
                        "Not approved", f"{approval.summary}\n\n{change['resolution']}")
     _publish_sse(approval.org_id, {"ticket_id": approval.ticket_id,
-                                   "status": "pending" if req.approve else "rejected", "by_admin": True})
+                                   "status": "pending" if req.approve else "rejected", "by_admin": True},
+                 desk_of(approval.intent, None))
     return _to_responses(db, [approval])[0]
 
 
 # ── Nobody decided ────────────────────────────────────────────────────────────
 
 def handle_timeouts(db: Session) -> int:
-    """Pass what a manager left undecided to the admins; hand the rest to the support team."""
+    """Pass what a manager left undecided to HR or the admins; hand the rest to the support team."""
     now, handled = datetime.now(UTC), 0
     late = db.query(ApprovalModel).filter(
         ApprovalModel.status == "pending", ApprovalModel.expires_at < now).limit(_BATCH).all()
     for approval in late:
         ticket, owner = db.get(TicketModel, approval.ticket_id), db.get(UserModel, approval.requester_id)
-        to_admins = approval.approver_id and _other_admin(db, approval.org_id, approval.requester_id, approval.approver_id)
+        to_others = approval.approver_id and deciders(
+            db, approval.org_id, approval.intent, approval.requester_id).filter(
+                UserModel.id != approval.approver_id).first()
         manager_id = approval.approver_id
         still_waiting = db.query(TicketModel).filter(
             TicketModel.id == approval.ticket_id, TicketModel.status == "awaiting_approval")
         emails: list[tuple[Any, ...] | None] = []
-        if to_admins:
+        if to_others:
             # Only one server wins: the others no longer find this approver.
             won = db.query(ApprovalModel).filter(
                 ApprovalModel.id == approval.id, ApprovalModel.status == "pending", ApprovalModel.approver_id == manager_id,
             ).update({"approver_id": None, "expires_at": now + _timeout(db, approval.org_id)}, synchronize_session=False)
             if won == 1:
-                still_waiting.update({"escalation_reason": _waiting_text("an admin")}, synchronize_session=False)
+                still_waiting.update({"escalation_reason": _waiting_text(pool_name(db, approval))}, synchronize_session=False)
                 audit.record(db, "approval.passed_on", org_id=approval.org_id, ticket_id=approval.ticket_id)
                 emails.append(_asking_email(db, approval, owner, None))
         else:
             reason = "Nobody approved this in time. Nothing has been changed; your support team will follow up."
+            desk = desk_of(approval.intent, None)
+            group = group_for(desk, ticket.priority if ticket else None)
             won = still_waiting.update(
-                {"status": "escalated", "escalation_reason": reason, "assignee_group": "tier-1-support",
+                {"status": "escalated", "escalation_reason": reason, "assignee_group": group,
                  "updated_at": now}, synchronize_session=False)
             if won == 1:
                 db.refresh(ticket)
@@ -257,10 +288,10 @@ def handle_timeouts(db: Session) -> int:
                 approval.status, approval.decided_at = "expired", now
                 audit.record(db, "approval.expired", org_id=approval.org_id, ticket_id=approval.ticket_id)
                 org = db.get(OrganizationModel, approval.org_id)
-                support = escalation_email(db, approval.org_id)
+                support = alert_email(db, approval.org_id, desk)
                 if support:
                     emails.append((send_escalation_alert, ticket.id, "A request for approval wasn't decided in time.",
-                                   "tier-1-support", ticket.priority or "MEDIUM", org.name if org else "", support))
+                                   group, ticket.priority or "MEDIUM", org.name if org else "", support))
                 if owner and owner.is_active:
                     emails.append((send_notice, owner.email, "Your NeuraDesk request is with your support team",
                                    "Not decided in time", f"{approval.summary}\n\n{reason}"))

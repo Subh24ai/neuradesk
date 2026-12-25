@@ -65,10 +65,10 @@ def test_dates_with_a_working_day_between_stay_separate(text: str, periods: list
 
 
 async def _act(text: str):
-    from agents.intake_node import _extract_entities
+    from agents.intake_node import extract_entities
 
     state = {"ticket_id": "t", "user_id": "ada@corp.com", "intent": "leave_approval", "category": "leave_approval",
-             "confidence": 0.95, "raw_text": text, "entities": _extract_entities(text), "approval": {"granted_by": "Kim"}}
+             "confidence": 0.95, "raw_text": text, "entities": extract_entities(text), "approval": {"granted_by": "Kim"}}
     with patch("agents.action_node._post_enterprise", new_callable=AsyncMock, return_value={"success": True}) as post:
         return await action_node(state), post  # type: ignore[arg-type]
 

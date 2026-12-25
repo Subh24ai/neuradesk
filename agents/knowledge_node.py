@@ -9,6 +9,7 @@ import structlog
 from langchain_core.messages import HumanMessage, SystemMessage
 
 from agents.action_node import NEEDS_APPROVAL
+from agents.details import asks_about_rules, missing
 from agents.state import RetrievedChunk, TicketState
 from agents.systems import available_actions
 from api.kb_search import passages_of
@@ -190,18 +191,21 @@ def knowledge_node(state: TicketState) -> TicketState:
     Reads:  category, extracted_text, raw_text, org_id, org_kb_docs, trace_id
     Writes: retrieved_chunks, kb_grounded, resolution_template, resolution, status
     """
-    if (state.get("approval") or {}).get("granted_by"):
-        # The answer was written before the approver was asked.
+    if (state.get("approval") or {}).get("granted_by") or state.get("retry"):
+        # The answer was written before the approver was asked, or before the first try.
         return {**state, "status": "acting"}  # type: ignore[return-value]
+    incomplete = missing(state) is not None
+    if incomplete and not asks_about_rules(state):
+        return {**state, "kb_grounded": False, "status": "acting"}  # type: ignore[return-value]
     category: str = state.get("category") or "unknown"
-    # A leave "request" with no dates is really a question ("Can I take tomorrow
-    # off?", "I'm sick, what do I do?"). No action will run for it, so answer it
-    # from policy instead of writing follow-up text for an action. The same when no
+    # "How do I ask for leave?" is a question, even if it was sorted as a request. No
+    # action will run for it, so answer it from policy instead of writing follow-up text
+    # for an action. The same when no
     # IT/HR system is connected: the answer is then a draft for the person taking over.
     answering: bool = (
         category == "unknown"
         or available_actions(state.get("org_api_url")) == "none"
-        or (category == "leave_approval" and not (state.get("entities") or {}).get("start_date"))
+        or incomplete
     )
     ticket_text: str = (state.get("extracted_text") or state.get("raw_text") or "")[:_MAX_TICKET_CHARS]
 
@@ -230,6 +234,7 @@ def knowledge_node(state: TicketState) -> TicketState:
             **state,
             "retrieved_chunks": [],
             "kb_grounded": False,
+            "kb_gap": answering,
             "status": "acting",
         }  # type: ignore[return-value]
 
@@ -249,6 +254,7 @@ def knowledge_node(state: TicketState) -> TicketState:
             **state,
             "retrieved_chunks": chunks,
             "kb_grounded": False,
+            "kb_gap": answering,
             "status": "acting",
         }  # type: ignore[return-value]
     try:
@@ -259,7 +265,7 @@ def knowledge_node(state: TicketState) -> TicketState:
         context: str = "\n\n".join(p for p in passages if p.strip())
         if not context:
             log.warning("knowledge_node.no_safe_passage", ticket_id=state.get("ticket_id"))
-            return {**state, "retrieved_chunks": chunks, "kb_grounded": False, "status": "acting"}
+            return {**state, "retrieved_chunks": chunks, "kb_grounded": False, "kb_gap": answering, "status": "acting"}
         # For an actionable request NeuraDesk performs the action itself, so the
         # reply must add only follow-up guidance — never "submit a ticket" or
         # steps the system has already done.
@@ -302,7 +308,7 @@ def knowledge_node(state: TicketState) -> TicketState:
         if resolution.strip(" .").upper() == _NOT_COVERED:
             log.info("knowledge_node.not_covered", ticket_id=state.get("ticket_id"),
                      score=top_chunk["score"], borderline=borderline)
-            return {**state, "retrieved_chunks": chunks, "kb_grounded": False, "status": "acting"}
+            return {**state, "retrieved_chunks": chunks, "kb_grounded": False, "kb_gap": answering, "status": "acting"}
         if resolution.strip(" .").upper() == _NO_GUIDANCE:
             # Nothing in the KB adds to the action's own confirmation message.
             log.info("knowledge_node.no_followup_guidance", ticket_id=state.get("ticket_id"))

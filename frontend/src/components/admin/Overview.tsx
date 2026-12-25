@@ -1,11 +1,11 @@
 import { useState } from 'react'
 import type { Notify } from '../../App'
-import { categoryLabel, teamLabel } from '../../lib/tickets'
+import { PRIORITY_LABEL, categoryLabel, teamLabel } from '../../lib/tickets'
 import { relativeTime } from '../../lib/time'
 import { Button, Empty, Filters, Icon, Loading, buttonClass } from '../ui'
 import Due from './Due'
 import ResolvePanel from './ResolvePanel'
-import type { Member, Stats, TicketRow } from './types'
+import type { Staff, Stats, TicketRow } from './types'
 import { useOpenTicket } from './useOpenTicket'
 
 // ── Getting started ──────────────────────────────────────────────────────────
@@ -62,7 +62,7 @@ export function Figures({ stats: s }: { stats: Stats }) {
     <section aria-label="Figures" className="panel mb-10 grid grid-cols-2 overflow-hidden lg:grid-cols-4 [&>*]:border-line [&>*:nth-child(even)]:border-l [&>*:nth-child(n+3)]:border-t lg:[&>*:nth-child(n+2)]:border-l lg:[&>*:nth-child(n+3)]:border-t-0">
       <Figure label="Needs your team" value={String(s.escalated)} urgent={s.escalated > 0} note={s.overdue > 0 ? `${s.overdue} overdue` : s.escalated > 0 ? 'Waiting for a reply' : 'Nothing is waiting'} href="#/admin/tickets/review" />
       <Figure label="Solved by NeuraDesk" value={rate} note={s.total > 0 ? `${s.auto_resolved} of ${s.total} tickets` : 'No tickets yet'} href="#/admin/tickets/resolved" />
-      <Figure label="Waiting for approval" value={String(s.awaiting_approval)} note={s.awaiting_confirmation > 0 ? `${s.awaiting_confirmation} more need the employee’s OK` : 'Leave and access requests'} href="#/approvals" />
+      <Figure label="Waiting for approval" value={String(s.awaiting_approval)} note={s.awaiting_confirmation + s.awaiting_details > 0 ? `${s.awaiting_confirmation + s.awaiting_details} more ${s.awaiting_confirmation + s.awaiting_details === 1 ? 'waits' : 'wait'} for the employee` : 'Leave and access requests'} href="#/approvals" />
       <Figure label="All tickets" value={String(s.total)} note={s.failed > 0 ? `${s.failed} failed` : `${s.human_resolved} solved by your team`} href={s.failed > 0 ? '#/admin/tickets/failed' : '#/admin/tickets'} />
     </section>
   )
@@ -96,7 +96,6 @@ export function Solved({ feedback: f }: { feedback: Stats['feedback'] }) {
 // ── Review queue ─────────────────────────────────────────────────────────────
 
 const PRIORITIES = ['CRITICAL', 'HIGH', 'MEDIUM', 'LOW'] as const
-const PRIORITY_LABEL: Record<string, string> = { CRITICAL: 'Critical', HIGH: 'High', MEDIUM: 'Medium', LOW: 'Low' }
 const priorityOf = (t: TicketRow): string => {
   const p = (t.priority ?? '').toUpperCase()
   return p in PRIORITY_LABEL ? p : 'MEDIUM'
@@ -120,8 +119,8 @@ function Priority({ value }: { value: string }) {
   )
 }
 
-export function ReviewQueue({ tickets: waiting, admins, total, loading, token, onToast, onChanged }: {
-  tickets: TicketRow[]; admins: Member[]; total: number; loading: boolean; token: string; onToast: Notify; onChanged: () => void
+export function ReviewQueue({ tickets: waiting, staff, desks, knownTeams, total, loading, token, onToast, onChanged }: {
+  tickets: TicketRow[]; staff: Staff[]; desks: string[]; knownTeams: string[]; total: number; loading: boolean; token: string; onToast: Notify; onChanged: () => void
 }) {
   const { rows: tickets, openId, toggle, close } = useOpenTicket(waiting)
   const [wanted, setWanted] = useState('')
@@ -164,13 +163,13 @@ export function ReviewQueue({ tickets: waiting, admins, total, loading, token, o
                       <span className="break-all">{t.user_email ?? 'Unknown employee'}</span>
                       <span>Sent {relativeTime(t.created_at)}</span>
                       <Due ticket={t} />
-                      <span>For {teamLabel(t.assignee_group).toLowerCase()}</span>
+                      <span>For {t.desk === 'hr' ? 'the HR team' : teamLabel(t.assignee_group).toLowerCase()}</span>
                       {t.category && t.category !== 'unknown' && <span>{categoryLabel(t.category)}</span>}
                     </span>
                   </span>
                   <Icon name="chevron" className={`mt-1.5 h-4 w-4 text-ink-mute transition-transform duration-200 ${isOpen ? 'rotate-180' : ''}`} weight={2} />
                 </button>
-                {isOpen && <ResolvePanel ticket={t} admins={admins} token={token} onChanged={onChanged} onToast={onToast} onDone={() => { close(); onChanged() }} />}
+                {isOpen && <ResolvePanel ticket={t} staff={staff} desks={desks} knownTeams={knownTeams} token={token} onChanged={onChanged} onToast={onToast} onDone={() => { close(); onChanged() }} />}
               </li>
             )
           })}

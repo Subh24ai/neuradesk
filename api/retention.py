@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 
 from api import audit
 from api.models import ApprovalModel, OrgConfigModel, TicketCommentModel, TicketModel
-from api.ticket_view import CLOSED
+from core.desks import CLOSED
 from storage.gcs import delete_image
 
 log = structlog.get_logger(__name__)

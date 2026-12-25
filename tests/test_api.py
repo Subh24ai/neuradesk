@@ -890,7 +890,7 @@ class TestAdminSSE:
 
         # Patch _sse_event_stream with a finite one-shot generator so test_client.get()
         # returns cleanly instead of blocking forever on an infinite stream.
-        async def _one_ping(org_id: str, start_after_id: int):
+        async def _one_ping(org_id: str, start_after_id: int, user_id: str):
             yield "event: ping\ndata: {}\n\n"
 
         stream_token = test_client.post(

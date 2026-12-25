@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from agents.action_node import action_node
-from agents.intake_node import _extract_entities, parse_leave_dates
+from agents.intake_node import extract_entities, parse_leave_dates
 from dspy_modules.triage import Triage
 
 
@@ -131,7 +131,7 @@ def test_relative_dates(text: str, start: str, end: str) -> None:
 ])
 def test_leave_type_detected(text: str, kind: str) -> None:
     """The leave type is sent to HR, not assumed to be annual leave."""
-    assert _extract_entities(text)["leave_type"] == kind
+    assert extract_entities(text)["leave_type"] == kind
 
 
 @pytest.mark.asyncio
@@ -155,7 +155,7 @@ async def test_leave_reply_confirms_type_dates_and_days() -> None:
 ])
 def test_access_resource_extracted(text: str, resource: str) -> None:
     """The resource the employee asked for is what gets provisioned."""
-    assert _extract_entities(text)["resource"] == resource
+    assert extract_entities(text)["resource"] == resource
 
 
 @pytest.mark.asyncio
@@ -369,7 +369,7 @@ def test_access_request_lists_each_resource(text: str, resources: list[str]) -> 
     """'Jira and Confluence' is two systems, not one called 'Jira and Confluence'."""
     from agents.action_node import _requested_resources
 
-    assert _requested_resources(_extract_entities(text)) == resources
+    assert _requested_resources(extract_entities(text)) == resources
 
 
 @pytest.mark.asyncio

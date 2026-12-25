@@ -1,38 +1,306 @@
 # NeuraDesk — Architecture
 
-## Agent Communication Flow
+How NeuraDesk is built, what happens to a ticket, and why it was done this way. To run it, see [README.md](README.md#run-neuradesk); to change it, see [DEVELOPMENT.md](DEVELOPMENT.md).
+
+**Diagrams:** [the whole system](#the-whole-system) · [a ticket's way through the agents](#a-tickets-way-through-the-agents) · [the safety checks](#the-safety-checks-in-order) · [the life of a ticket](#the-life-of-a-ticket) · [an approved request, step by step](#an-approved-request-step-by-step) · [answering from documents](#answering-from-documents) · [who sees and decides what](#who-sees-and-decides-what) · [the data](#the-data) · [real, demo and production](#real-demo-and-production)
+
+---
+
+## The whole system
+
+One server process holds the web app, the API and the background jobs. Several can run side by side: everything they share is in the database.
+
+```mermaid
+flowchart LR
+    subgraph People
+        EMP([Employee])
+        MAN([Manager])
+        STAFF([IT support · HR support<br/>Admin])
+    end
+
+    subgraph Server["NeuraDesk server (FastAPI)"]
+        WEB[Web app<br/>React]
+        API[API<br/>sign-in · tickets · approvals<br/>helpdesk · settings]
+        LIVE[Live updates<br/>WebSocket for employees<br/>event stream for staff]
+        AG[[Four agents<br/>LangGraph]]
+        BG[Background jobs<br/>waiting tickets · approvals not decided<br/>unanswered questions · overdue alerts<br/>deleting old data]
+    end
+
+    DB[(PostgreSQL<br/>tickets · people · documents<br/>search vectors · activity log<br/>row-level security)]
+
+    EMP & MAN & STAFF --> WEB --> API
+    WEB <--> LIVE
+    API --> DB
+    LIVE --> DB
+    LIVE -->|claims a watched ticket| AG
+    BG -->|claims the others| AG
+    BG --> DB
+    AG --> DB
+
+    AG -->|sorting and answers| LLM[AI model at Groq<br/>and a backup model]
+    AG -->|actions, with a repeat-safe key| SYS[The company's own<br/>IT/HR system]
+    AG -->|IDs, timings, tokens only| LS[LangSmith<br/>optional]
+    AG & API & BG -->|alerts, codes| MAIL[Email server]
+    AG & BG -->|alerts| SLACK[Slack<br/>optional]
+
+    OTHER([Another AI agent]) -->|A2A: questions only| API
+    CLAUDE([Claude Desktop]) -->|MCP: read-only, local| MCP[mcp_server.py] --> DB
+```
+
+| Part | Code |
+|---|---|
+| Agents | `agents/` — `intake_node`, `knowledge_node`, `action_node`, `escalation_node`, wired in `graph.py` |
+| API and live updates | `api/main.py`, `auth.py`, `org.py`, `admin.py`, `approvals.py`, `conversation.py` |
+| Rules about people | `api/desks.py` (IT and HR teams), `kb_access.py` (documents), `row_security.py` (companies) |
+| Background jobs | started in `api/main.py`: `_pending_ticket_worker` and `_stale_ticket_recovery_loop` |
+| Document search | `api/kb_search.py` (database), `rag/retriever.py` (ranking) |
+| AI models and limits | `core/llm.py`, `core/usage.py`, `api/usage.py` |
+| Web app | `frontend/src/` |
+
+---
+
+## A ticket's way through the agents
 
 ```mermaid
 flowchart TD
-    U([Employee<br/>text or screenshot]) --> API[FastAPI<br/>saves a pending ticket<br/>under the employee's company]
-    API -->|claimed once by the WebSocket<br/>or the background worker| IN
+    U([Employee<br/>text or screenshot]) --> API[API saves the ticket as pending]
+    API -->|claimed once, by the open browser page<br/>or the background worker| LIMIT{Daily AI limit<br/>used up?}
+    LIMIT -->|yes| ES
+    LIMIT -->|no| IN
 
-    ORG[(Company data<br/>policies · IT/HR system · Slack · support email)]
-    ORG -.->|loaded for this ticket only| LangGraph
-
-    subgraph LangGraph["LangGraph Workflow: TicketState"]
-        IN[intake_node<br/>vision · DSPy classifier · injection guard<br/>category · intent · priority · confidence · entities]
-        KN[knowledge_node<br/>search by meaning + keywords, cross-encoder, then LLM<br/>retrieved_chunks · kb_grounded · resolution_template]
-        AC[action_node<br/>safety gates, then the company's IT/HR system<br/>or, in demo mode, a labelled simulation]
-        ES[escalation_node<br/>escalation_reason · assignee_group]
-
-        IN -->|always| KN
-        KN -->|always| AC
-        AC -->|status=escalated<br/>a safety gate stopped it, no system is connected, or the API failed| ES
+    subgraph G["LangGraph: one shared TicketState"]
+        IN[1 · intake_node<br/>reads the screenshot · sorts with DSPy<br/>category · priority · confidence · dates and names]
+        KN[2 · knowledge_node<br/>searches the documents this person may use<br/>writes an answer only if they cover it]
+        AC[3 · action_node<br/>safety checks, then the IT/HR system]
+        ES[4 · escalation_node<br/>reason · IT or HR team · alerts]
+        IN --> KN --> AC
+        AC -->|a check stopped it,<br/>or the system failed| ES
     end
 
-    AC -->|status=resolved| DONE([Ticket resolved<br/>resolution + trace_url])
-    AC -->|status=awaiting_confirmation| WAIT([Graph ends<br/>employee confirms or cancels])
-    AC -->|status=awaiting_approval| APPR([Graph ends<br/>manager or admin decides])
-    APPR -->|approved<br/>graph reruns with the stored request| IN
-    WAIT -->|confirm-action<br/>graph reruns with the saved triage| IN
-    WAIT -->|cancel| CAN([Cancelled])
-    ES --> HQ([Human queue<br/>email · Slack · admin dashboard])
-    HQ -->|admin resolves| DONE
+    IN -.->|several requests in one message:<br/>the others become tickets of their own| API
+    AC -->|done, or answered| DONE([resolved])
+    AC -->|a detail is missing| Q([awaiting_details])
+    AC -->|leave or access| AP([awaiting_approval])
+    AC -->|removes access or an account| CO([awaiting_confirmation])
+    ES --> P([escalated<br/>IT team or HR team])
 
-    LangSmith[(LangSmith<br/>every node traced<br/>IDs, status, timings, tokens only)]
-    IN & KN & AC & ES -.-> LangSmith
+    Q -->|the employee answers| IN
+    AP -->|approved| IN
+    CO -->|the employee confirms| IN
+    P -->|Try again| IN
+    P -->|a person replies| DONE
 ```
+
+A ticket that goes on runs through the same graph, but what was decided stays decided: `intake_node` hands the stored sorting through without asking the AI. After an approval or "Try again" `knowledge_node` is skipped too, so no AI is involved at all.
+
+---
+
+## The safety checks, in order
+
+`action_node` calls an IT/HR system only when every check has passed. The AI never decides here: the checks use the signed-in user, stored decisions and fixed rules.
+
+```mermaid
+flowchart TD
+    S([Sorted ticket]) --> A{Is there an action<br/>for it?}
+    A -->|no, a question| K{Answered from the company's<br/>documents, and sure enough?}
+    K -->|yes| OK([resolved<br/>no system called])
+    K -->|no| H
+    A -->|yes| B{Confidence at least 0.6?<br/>An attack phrase lowers it to 0.3}
+    B -->|no| H([A person])
+    B -->|yes| C{About the signed-in<br/>employee only?}
+    C -->|no| H
+    C -->|yes| D{Admin, production or<br/>'every system' access?}
+    D -->|yes| H
+    D -->|no| E{Dates or the system's<br/>name missing?}
+    E -->|yes| Q([Ask the employee<br/>at most twice])
+    E -->|leave in the past<br/>or in reverse order| H
+    E -->|no| F{Leave or access, and<br/>not approved yet?}
+    F -->|yes| AP([Wait for approval])
+    F -->|no, or the company's<br/>rules allow it| I{IT/HR system connected,<br/>or demo mode?}
+    I -->|no| H
+    I -->|yes| J{Removes access or an account,<br/>and not confirmed?}
+    J -->|yes| CO([Wait for the employee])
+    J -->|no| CALL[Call the system for the signed-in user<br/>up to 4 tries, always with the same key]
+    CALL -->|success| DONE([resolved])
+    CALL -->|failed or refused| T([A person, with 'Try again'])
+```
+
+---
+
+## The life of a ticket
+
+```mermaid
+stateDiagram-v2
+    direction LR
+    [*] --> pending: sent
+    pending --> processing: claimed once
+    processing --> resolved: answered or done
+    processing --> escalated: needs a person
+    processing --> awaiting_details: detail missing
+    processing --> awaiting_approval: leave or access
+    processing --> awaiting_confirmation: removes something
+    processing --> failed: crash or time limit (2 min)
+
+    awaiting_details --> pending: answered
+    awaiting_details --> cancelled: cancelled, or no answer in 7 days
+    awaiting_approval --> pending: approved
+    awaiting_approval --> rejected: rejected with a reason
+    awaiting_approval --> escalated: nobody decided in time
+    awaiting_approval --> cancelled: cancelled
+    awaiting_confirmation --> processing: confirmed
+    awaiting_confirmation --> cancelled: cancelled
+
+    escalated --> resolved: a person replies
+    escalated --> pending: Try again
+    resolved --> escalated: reopened within 30 days
+    failed --> escalated: reopened within 30 days
+```
+
+While it is processed a ticket also passes through `triaging`, `retrieving` and `acting`, which the live timeline shows. Every change of status is one conditional `UPDATE`, so two people or two servers can't both win.
+
+---
+
+## An approved request, step by step
+
+```mermaid
+sequenceDiagram
+    actor E as Employee
+    participant N as NeuraDesk
+    participant AI as AI model
+    actor M as Manager or HR
+    participant S as Company's IT/HR system
+
+    E->>N: "I need annual leave"
+    N->>AI: What kind of request is this?
+    AI-->>N: leave, 99% sure
+    N-->>E: Which dates do you need?
+    E->>N: 4 to 6 January 2027
+    Note over N: Stores exactly what would be done
+    N-->>M: Email: a request is waiting
+    M->>N: Approve
+    Note over N: Uses the stored request, asks no AI
+    N->>S: approve-leave, with an Idempotency-Key
+    alt the system accepts it
+        S-->>N: success
+        N-->>E: Approved by …, your leave is recorded
+    else it fails
+        N-->>E: A person is taking over
+        Note over N: The HR team can press "Try again".<br/>With the same key the system can skip a repeat
+    end
+```
+
+---
+
+## Answering from documents
+
+```mermaid
+flowchart TD
+    subgraph Upload
+        F[Policy file or text,<br/>or a saved reply] --> W[Warn about sentences<br/>addressed to the AI] --> SP[Split into passages] --> EM[Embed once] --> V[(kb_passages<br/>pgvector)]
+    end
+    subgraph Question
+        Q([Question]) --> AU[Only documents this<br/>person may use] --> M[20 closest in meaning] & KW[20 best by keywords]
+        V --> M & KW
+        M & KW --> CE[Cross-encoder<br/>ranks them] --> TOP[Best 3]
+        TOP --> L[AI writes an answer,<br/>or says 'not covered'] --> CK[Check: no unknown links,<br/>no request for passwords]
+    end
+    CK -->|covered| R([Answer])
+    L -->|not covered| G([A person answers]) --> GAP[Unanswered questions] -->|save as article| F
+```
+
+---
+
+## Who sees and decides what
+
+```mermaid
+flowchart TD
+    T([New ticket]) --> D{Leave, or a question about pay, leave,<br/>health, contracts or a conflict?}
+    D -->|no| IT[IT desk<br/>IT support and admins]
+    D -->|yes| HR{Does anyone have<br/>the HR support role?}
+    HR -->|yes| HRT[HR desk<br/>HR support only]
+    HR -->|no| ADM[HR desk<br/>admins]
+    IT <-->|staff can move a ticket| HRT
+
+    R([Leave or access<br/>needs approval]) --> MG{Has the employee<br/>an active manager?}
+    MG -->|yes| MAN[Manager decides]
+    MAN -->|not in time| POOL
+    MG -->|no| POOL{Leave?}
+    POOL -->|yes| H2[HR support, or admins<br/>if there is nobody else]
+    POOL -->|no| A2[Admins]
+    H2 & A2 -->|not in time| SUP([Support team])
+```
+
+Nobody can approve their own request. The full table of roles is in [section 15](#15-an-it-team-and-an-hr-team).
+
+---
+
+## The data
+
+```mermaid
+erDiagram
+    organizations ||--o{ users : has
+    organizations ||--o| org_configs : "settings, encrypted passwords"
+    organizations ||--o{ org_usage : "AI use per day"
+    organizations ||--o{ invites : "single-use codes"
+    organizations ||--o{ tickets : has
+    organizations ||--o{ org_knowledge_docs : has
+    organizations ||--o{ audit_events : "activity log"
+    organizations ||--o{ admin_events : "live feed"
+    users ||--o{ tickets : sends
+    users |o--o{ users : manages
+    users ||--o{ user_sessions : "signed-in devices"
+    tickets ||--o{ ticket_comments : "messages, questions, private notes"
+    tickets ||--o{ approvals : "may wait for"
+    org_knowledge_docs ||--o{ kb_passages : "split into"
+
+    tickets {
+        string status
+        string desk "it or hr"
+        string category
+        string assigned_to
+        datetime due_at
+        bool kb_gap "unanswered question"
+        json resume "what the next run starts from"
+    }
+    approvals {
+        string approver_id "empty: HR or admins"
+        json snapshot "exactly what will be done"
+        string status
+    }
+    users {
+        string role "member, it_support, hr_support, admin"
+        string team
+        string manager_id
+    }
+```
+
+`login_attempts` (pauses after wrong passwords) and `token_blocklist` (signed-out sessions) belong to no company. The tables are defined in `api/models.py`, the changes to them in `alembic/versions/`.
+
+---
+
+## Real, demo and production
+
+| | Real, on your computer | Demo | Production server |
+|---|---|---|---|
+| Settings | `DEMO_MODE=false` | `DEMO_MODE=true` | `APP_ENV=production`, `DEMO_MODE=false` |
+| Who carries out actions | The company's own system; without one, a person | The mock (`services/enterprise_api.py`); every reply says it was simulated | As on the left; the server refuses to start in demo mode |
+| Company without documents | A person answers | Made-up sample policies answer | A person answers |
+| Address of the company's system | `http://` and private networks allowed | — | Public `https://` only |
+| Sign-up codes without an email server | Shown on the screen | Shown on the screen | Refused: email is required |
+| Work email needed to sign up | No | No | Yes |
+| Rate limits per address and person | Off | Off | On |
+
+```mermaid
+flowchart LR
+    B([Browser]) -->|HTTPS| PX[Load balancer or proxy<br/>certificate]
+    PX --> C1[NeuraDesk container]
+    PX --> C2[NeuraDesk container]
+    C1 & C2 --> PG[(PostgreSQL 16<br/>with pgvector, backups)]
+    C1 & C2 --> RD[(Redis<br/>shared rate limits,<br/>for several containers)]
+    C1 & C2 --> OUT[Groq · email server · Slack<br/>companies' IT/HR systems]
+```
+
+NeuraDesk isn't deployed anywhere at the moment. The picture shows what the image needs around it.
 
 ---
 
@@ -46,7 +314,8 @@ The action node checks this before dispatching — it never auto-executes.
 | **Destructive action gate** | `intent` ∈ `{access_revoke, account_lock, account_delete}` | Requires `action_confirmed=True` in state; otherwise stops at `status="awaiting_confirmation"` until the employee confirms or cancels |
 | **Account removal** | Confirmed `account_lock` / `account_delete` | Deactivates the NeuraDesk sign-in and revokes its sessions; refused for an organisation's only admin |
 | **Leave dates** | No dates, or past or reversed dates | Escalates instead of recording leave (a question without dates is answered from policy) |
-| **Approval gate** | `intent` ∈ `{leave_approval, access_request}` | Stops at `status="awaiting_approval"` until the employee's manager or another admin approves, unless the company's own rules allow it. Nobody can approve their own request; if nobody else can, it escalates |
+| **Approval gate** | `intent` ∈ `{leave_approval, access_request}` | Stops at `status="awaiting_approval"` until the employee's manager, HR support (leave) or another admin approves, unless the company's own rules allow it. Nobody can approve their own request; if nobody else can, it escalates |
+| **Missing detail** | Leave without readable dates, access or software without a name | Asks the employee (`status="awaiting_details"`), at most twice, then a person takes over. Closed after `DETAILS_DAYS` without an answer |
 | **Cross-user and privileged requests** | Names another person, or asks for admin/production access | Escalates; the action target is always the signed-in submitter |
 | **No IT/HR system connected** | An action is needed, but the company has connected no system and `DEMO_MODE` is off | Escalates and says that nothing was changed; no confirmation is asked for |
 | **Demo mode** | `DEMO_MODE=true` | Actions are simulated by the mock. The app shows a banner and every reply ends with a note. The server refuses to start with it in production |
@@ -101,7 +370,7 @@ AI calls, document search and email run in a thread pool of their own (`core/thr
 
 The triage classifier (`dspy_modules/triage.py`) is compiled once with `BootstrapFewShot` and the result serialised to `triage_compiled.json`. The API loads the compiled program at startup; DSPy's optimiser never runs in the hot path.
 
-**Why:** Online prompt optimisation adds 3–10s of LLM calls per request. Offline compilation gives the performance of a fine-tuned few-shot prompt with no per-request cost. Accuracy rose from **92.6% to 96.3%** on the 27-ticket validation set with the model used then ([BENCHMARKS.md](../BENCHMARKS.md)).
+**Why:** Online prompt optimisation adds 3–10s of LLM calls per request. Offline compilation gives the performance of a fine-tuned few-shot prompt with no per-request cost. Accuracy rose from **92.6% to 96.3%** on the 27-ticket validation set with the model used then ([BENCHMARKS.md](BENCHMARKS.md)).
 
 **Invariant:** If `triage_compiled.json` is absent the code falls back to the uncompiled signature (tested in `test_triage.py::test_missing_compiled_file_returns_uncompiled`).
 
@@ -125,7 +394,7 @@ The knowledge agent is exposed as a standalone A2A-compatible endpoint (`/tasks/
 
 ### 6. WebSocket streaming for the frontend
 
-The API exposes `GET /ws/{ticket_id}` which streams per-node events as each LangGraph node completes. The frontend renders a live timeline without polling.
+The API has a WebSocket, `/ws/{ticket_id}`, which streams per-node events as each LangGraph node completes. The frontend renders a live timeline without polling.
 
 **Why:** `POST /tickets` only saves the ticket and returns immediately; the result arrives seconds later. WebSocket streaming makes every node transition visible in real time, giving users confidence the system is working rather than showing a blank spinner.
 
@@ -141,9 +410,9 @@ All companies share one database and one set of servers. Users, tickets, policy 
 
 | Area | How |
 |---|---|
-| Tickets, members, invites | Employees see their own tickets; admins see their organisation's. Another company's ID returns `404`, so an ID can't be probed |
+| Tickets, members, invites | Employees see their own tickets; support staff see their team's (section 15). Another company's ID returns `404`, so an ID can't be probed |
 | Policies | Loaded from the database for each ticket (`_load_org_context` in `api/main.py`), limited to the documents this person may use. Their passages and vectors are stored with the `org_id` and have row-level security too |
-| Live admin feed | Events are stored and streamed by `org_id` |
+| Live admin feed | Events are stored and streamed by `org_id` and team |
 | IT/HR system | An admin can save the company's own address and password. Calls carry `X-NeuraDesk-Org-Id`. For a company with none, a person handles the request (in demo mode the mock at `ENTERPRISE_API_BASE_URL`) |
 | Escalation alerts | The company's Slack and support email, else its longest-standing admin. `SUPPORT_EMAIL` is used only for tickets without an organisation |
 
@@ -234,3 +503,36 @@ Leave and access need a yes from someone other than the employee. What the appro
 Each company chooses how many days screenshots and closed tickets are kept; until then nothing is deleted. A ticket goes together with its messages, approvals, stored screenshot and the agent graph's saved state.
 
 **What stays:** the activity log (until `AUDIT_RETENTION_DAYS`), which holds names of people and kinds of request but no ticket text, plus database backups, emails already sent and logs, which NeuraDesk can't reach.
+
+---
+
+### 15. An IT team and an HR team
+
+Every ticket has a `desk`, `it` or `hr`, set by `core/desks.py`: leave is always HR, a general question is HR when its words are about pay, leave, health, contracts or a conflict, and everything else is IT. `api/desks.py` is the one place that says who handles a desk. Lists, search, numbers, single tickets, the live feed, emails, assignment and approvals all ask it.
+
+| Role | IT tickets | HR tickets | People, documents, settings |
+|---|---|---|---|
+| Admin | yes | only while nobody has HR support | yes |
+| IT support | yes | no | no |
+| HR support | no | yes, and decides leave | no |
+| Member | own | own | no |
+
+**Why:** a small company with one admin must keep working without setting anything up, and a company with HR staff expects sick leave to be private from its IT people. A ticket of the other team answers `404`, as another company's does.
+
+**Trade-offs:** words can be misleading. Doubtful ones count as HR, because a needless look by HR does less harm than the opposite, and staff can move a ticket. The leave of the only HR person is decided by the admins. Slack and a shared support mailbox only learn that there is an HR ticket, not what it says.
+
+---
+
+### 16. Going on from where a ticket stopped
+
+A question to the employee and "Try again" both use `tickets.resume` (`api/resume.py`): what the next run needs, stored with the ticket. The ticket goes back into the normal queue and keeps its sorting.
+
+- **Question:** the answer is read by the same rules as the request. It can add dates or a name; it can't change who the action is for or what kind of action it is. The knowledge agent may use the AI once more, to add what the documents say.
+- **Try again:** the same action with the same `Idempotency-Key`, so a system that did carry it out the first time doesn't do it again. No AI is asked. The original response target stays.
+
+---
+
+### 17. Learning from unanswered questions
+
+A question the documents didn't answer, or whose answer didn't help, is marked with `tickets.kb_gap`. Support staff turn a reply into an article, which is stored and searched like any uploaded document and passes the same check for hidden orders. The text is never published automatically: a reply to one person can hold private details.
+

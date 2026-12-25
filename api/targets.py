@@ -13,9 +13,9 @@ import structlog
 from sqlalchemy.orm import Session
 
 from api import audit
+from api.desks import alert_email, handles
 from api.email import send_notice
 from api.models import OrgConfigModel, TicketModel, UserModel
-from api.org_contacts import escalation_email
 from core.secretbox import decrypt
 from notifications.slack import send_slack_message
 
@@ -41,6 +41,15 @@ def start_clock(db: Session, ticket: TicketModel) -> None:
     ticket.overdue_alerted_at = None
 
 
+def move_target(db: Session, ticket: TicketModel, before: str | None) -> None:
+    """The priority changed: the clock keeps running from when it started, with the new target."""
+    if ticket.due_at is None or ticket.first_response_at is not None:
+        return
+    hours = response_hours(db.get(OrgConfigModel, ticket.org_id))
+    ticket.due_at += timedelta(hours=hours[ticket.priority or "MEDIUM"] - hours[before or "MEDIUM"])
+    ticket.overdue_alerted_at = None  # late by the new target is worth a new reminder
+
+
 def person_answered(ticket: TicketModel) -> None:
     """An admin wrote to the employee: the target counts as met from here."""
     if ticket.first_response_at is None:
@@ -64,8 +73,8 @@ def alert_overdue(db: Session) -> int:
             continue
         audit.record(db, "ticket.overdue", org_id=ticket.org_id, ticket_id=ticket.id, priority=ticket.priority)
         assignee = db.get(UserModel, ticket.assigned_to) if ticket.assigned_to else None
-        to = {escalation_email(db, ticket.org_id)} if ticket.org_id else set()
-        if assignee and assignee.is_active:
+        to = {alert_email(db, ticket.org_id, ticket.desk)} if ticket.org_id else set()
+        if assignee and handles(db, assignee, ticket.org_id, ticket.desk):
             to.add(assignee.email)
         cfg = db.get(OrgConfigModel, ticket.org_id)
         webhook = cfg.slack_webhook_url if cfg else None

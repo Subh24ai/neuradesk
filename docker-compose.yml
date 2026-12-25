@@ -47,8 +47,9 @@ services:
     environment:
       DATABASE_URL: postgresql://neuradesk:neuradesk@db:5432/neuradesk
       ENTERPRISE_API_BASE_URL: http://enterprise-api:8001
-      # This setup uses the mock IT/HR system below, so actions are only simulated.
-      DEMO_MODE: "true"
+      # true: actions are only simulated by the mock below. For real use set DEMO_MODE=false
+      # in .env and start without the mock: docker compose up --build db backend
+      DEMO_MODE: ${DEMO_MODE:-true}
     ports:
       - "8000:8000"
     networks:
