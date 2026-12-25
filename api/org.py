@@ -131,19 +131,19 @@ def update_org_settings(
                 url = check_outbound_url(req.api_url)
             except UnsafeUrlError as exc:
                 raise HTTPException(
-                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                     detail={"error": str(exc), "code": "API_URL_INVALID"},
                 ) from exc
         if not url:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail={"error": "Enter the address of your IT/HR system too", "code": "API_URL_REQUIRED"},
             )
         # A stored password belongs to the address it was entered for. Sending it
         # to a new one would let any admin read it by changing the address.
         if req.api_secret is None and (url != cfg.itsm_url or not cfg.itsm_secret_enc or "api_secret" in sent):
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail={"error": "Enter the password for this IT/HR system", "code": "API_SECRET_REQUIRED"},
             )
         cfg.itsm_url = url

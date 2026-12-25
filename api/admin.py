@@ -501,7 +501,7 @@ _ALLOWED_EXTENSIONS = {".pdf", ".txt", ".md", ".docx"}
 def _unreadable_text_file() -> HTTPException:
     """422 for a .txt/.md upload that isn't text."""
     return HTTPException(
-        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
         detail={"error": "This doesn't look like a text file. Save it as plain text (UTF-8) and retry.",
                 "code": "TEXT_UNREADABLE"},
     )
@@ -548,7 +548,7 @@ def _extract_text(filename: str, raw: bytes) -> str:
             text = "\n\n".join(p.strip() for p in pages if p.strip()).replace("\x00", "").strip()
             if not text:
                 raise HTTPException(
-                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                     detail={"error": "PDF contains no extractable text (scanned image PDF?)", "code": "PDF_NO_TEXT"},
                 )
             return text
@@ -556,7 +556,7 @@ def _extract_text(filename: str, raw: bytes) -> str:
             raise
         except Exception as exc:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail={"error": "This PDF couldn't be read. It may be damaged or password-protected.", "code": "PDF_PARSE_ERROR"},
             ) from exc
     if ext == ".docx":
@@ -566,7 +566,7 @@ def _extract_text(filename: str, raw: bytes) -> str:
             paragraphs = [p.text.strip() for p in document.paragraphs if p.text.strip()]
             if not paragraphs:
                 raise HTTPException(
-                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                     detail={"error": "DOCX file contains no readable text", "code": "DOCX_NO_TEXT"},
                 )
             return "\n\n".join(paragraphs)
@@ -574,14 +574,14 @@ def _extract_text(filename: str, raw: bytes) -> str:
             raise
         except Exception as exc:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail={"error": "This Word file couldn't be read. Save it again as .docx and retry.", "code": "DOCX_PARSE_ERROR"},
             ) from exc
     # .txt and .md
     text = _decode_text(raw).strip()
     if not text:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail={"error": "This file has no text in it.", "code": "TEXT_EMPTY"},
         )
     return text
@@ -613,7 +613,7 @@ def upload_kb_doc(
         )
     except ValidationError as exc:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail={"error": "Choose who can use this document: everyone, admins, or at least one team.",
                     "code": "AUDIENCE_INVALID"},
         ) from exc

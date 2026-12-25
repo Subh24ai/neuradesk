@@ -120,7 +120,7 @@ def test_a_postgres_without_pgvector_is_explained() -> None:
     engine = MagicMock()
     engine.dialect.name = "postgresql"
     engine.connect.return_value.__enter__.return_value.scalar.return_value = None
-    with pytest.raises(RuntimeError, match="switch_to_pgvector"):
+    with pytest.raises(RuntimeError, match="docker compose up -d --build db"):
         require_pgvector(engine)
     require_pgvector(create_engine("sqlite://"))
 

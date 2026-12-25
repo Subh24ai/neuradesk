@@ -102,10 +102,10 @@ class TestAuthGuard:
         assert r.status_code == 401
         assert r.json()["detail"]["code"] == "TOKEN_INVALID"
 
-    def test_missing_token_returns_403(self, enterprise_client) -> None:
-        """No Authorization header → 403 (HTTPBearer auto_error=True)."""
+    def test_missing_token_returns_401(self, enterprise_client) -> None:
+        """No Authorization header → 401 (not signed in)."""
         r = enterprise_client.post("/iam/lock-account", json={"user_id": "jdoe"})
-        assert r.status_code == 403
+        assert r.status_code == 401
 
 
 class TestAuditLog:
