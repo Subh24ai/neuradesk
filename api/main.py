@@ -34,12 +34,13 @@ from agents.action_node import NEEDS_APPROVAL
 from agents.escalation_node import escalation_node
 from agents.graph import build_graph, build_initial_state, get_checkpointer
 from agents.graph import graph as langgraph_graph
-from api import approvals, audit, retention, targets
+from api import approvals, audit, resume, retention, targets
 from api.a2a import router as a2a_router
 from api.admin import _publish_sse, admin_router
 from api.approvals import approvals_router
 from api.auth import _decode_token, _revoke_other_sessions, auth_router, caller, get_current_user
 from api.conversation import conversation_router
+from api.desks import alert_email
 from api.email import send_ticket_notification
 from api.kb_access import readable_docs
 from api.models import (
@@ -61,16 +62,17 @@ from api.models import (
     require_pgvector,
 )
 from api.org import has_other_active_admin, org_router
-from api.org_contacts import escalation_email
 from api.row_security import enable_row_security, is_active, limit_to_org, one_at_a_time
 from api.ticket_view import employee_reply, reply_is_visible, to_response, to_responses
 from api.usage import LIMIT_REACHED_MESSAGE, limit_reached, record_usage
 from core.alerts import install_alerts
 from core.config import get_settings
+from core.desks import HR, desk_of
 from core.dspy_config import configure_dspy
 from core.llm import has_key
 from core.llm import models as llm_models
 from core.ratelimit import make_limiter
+from core.security import input_guard
 from core.threads import in_slow_thread, start_slow, ticket_slot
 from core.usage import metered
 from storage.gcs import upload_image_b64
@@ -181,6 +183,12 @@ def _handle_approval_timeouts() -> None:
         approvals.handle_timeouts(db)
 
 
+def _close_unanswered_tickets() -> None:
+    """Close requests whose employee never answered NeuraDesk's question."""
+    with SessionLocal() as db:
+        resume.close_unanswered(db)
+
+
 def _alert_overdue_tickets() -> None:
     """Remind the team of tickets that wait longer than their response target."""
     with SessionLocal() as db:
@@ -205,7 +213,7 @@ async def _stale_ticket_recovery_loop() -> None:
         except Exception:
             log.exception("stale_ticket_recovery.loop_error")
         for clean_up in (_delete_old_audit_entries, _delete_expired_sign_ins, _handle_approval_timeouts,
-                         _alert_overdue_tickets, _delete_expired_tickets):
+                         _close_unanswered_tickets, _alert_overdue_tickets, _delete_expired_tickets):
             try:
                 await asyncio.to_thread(clean_up)
             except Exception:
@@ -750,17 +758,17 @@ async def confirm_action(
     "/tickets/{ticket_id}/cancel",
     response_model=TicketResponse,
     tags=["tickets"],
-    summary="Cancel a request that waits for your confirmation or for approval",
+    summary="Cancel a request that waits for your confirmation, your answer or for approval",
 )
 def cancel_action(
     ticket_id: str,
     current_user: UserModel = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> TicketResponse:
-    """Close a ticket that waits for confirmation or approval, without doing anything.
+    """Close a ticket that waits for confirmation, details or approval, without doing anything.
 
     Returns 404 if the ticket does not exist or is not owned by the caller.
-    Returns 409 if the ticket isn't waiting for either.
+    Returns 409 if the ticket isn't waiting for any of them.
     """
     ticket = db.get(TicketModel, ticket_id)
     if ticket is None or ticket.user_id != current_user.id:
@@ -771,8 +779,8 @@ def cancel_action(
     # One conditional UPDATE, so only one of "go ahead" and "cancel" can win: a ticket
     # must never say "Nothing was changed" while the action runs.
     cancelled = db.query(TicketModel).filter(
-        TicketModel.id == ticket_id, TicketModel.status.in_(("awaiting_confirmation", "awaiting_approval")),
-    ).update({"status": "cancelled", "updated_at": datetime.now(UTC)}, synchronize_session=False)
+        TicketModel.id == ticket_id, TicketModel.status.in_(("awaiting_confirmation", "awaiting_approval", "awaiting_details")),
+    ).update({"status": "cancelled", "resume": None, "updated_at": datetime.now(UTC)}, synchronize_session=False)
     if cancelled != 1:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -799,11 +807,12 @@ def cancel_action(
 # processed exactly once regardless of whether a client is watching.
 
 _TERMINAL_STATUSES: frozenset[str] = frozenset(
-    {"resolved", "escalated", "failed", "awaiting_confirmation", "awaiting_approval", "cancelled", "rejected"}
+    {"resolved", "escalated", "failed", "awaiting_confirmation", "awaiting_approval", "awaiting_details",
+     "cancelled", "rejected"}
 )
 # Statuses the agent graph itself ends in (everything else means it stopped early).
 _GRAPH_END_STATUSES: frozenset[str] = frozenset(
-    {"resolved", "escalated", "awaiting_confirmation", "awaiting_approval"}
+    {"resolved", "escalated", "awaiting_confirmation", "awaiting_approval", "awaiting_details"}
 )
 
 
@@ -815,8 +824,9 @@ def _load_org_context(db: Session, ticket: TicketModel) -> dict:
         "org_has_kb": False,
         "org_api_url": None,
         "org_api_secret": None,
-        # Only for tickets without an organisation; see escalation_email().
+        # Only for tickets without an organisation; see alert_email().
         "support_email": os.getenv("SUPPORT_EMAIL", ""),
+        "hr_support_email": None,
         "slack_webhook_url": None,
     }
     if ticket.org_id:
@@ -829,10 +839,21 @@ def _load_org_context(db: Session, ticket: TicketModel) -> dict:
             ctx["org_api_url"] = org_cfg.itsm_url or None
             ctx["org_api_secret"] = org_cfg.itsm_secret_enc or None
             ctx["slack_webhook_url"] = org_cfg.slack_webhook_url or None
-        ctx["support_email"] = escalation_email(db, ticket.org_id) or ""
+        ctx["support_email"] = alert_email(db, ticket.org_id) or ""
+        ctx["hr_support_email"] = alert_email(db, ticket.org_id, HR)
         org_obj = db.get(OrganizationModel, ticket.org_id)
         ctx["org_name"] = org_obj.name if org_obj else ""
     return ctx
+
+
+def is_gap(final_state: dict, raw_text: str) -> bool:
+    """Did an employee ask something that the documents don't answer?"""
+    return bool(
+        final_state.get("kb_gap") and final_state.get("status") == "escalated"
+        and final_state.get("category") in ("unknown", "leave_approval")
+        and final_state.get("confidence")  # zero: the AI couldn't read it at all
+        and not input_guard(raw_text)
+    )
 
 
 def _queue_extra_requests(db: Session, ticket: TicketModel, extra: list[str]) -> str:
@@ -947,6 +968,7 @@ async def _process_ticket(
             approval=approval,
             **ctx,
         )
+        initial_state.update(resume.start_from(ticket))  # type: ignore[typeddict-item]
         granted: dict = (approval or {}).get("request") or {}
         initial_state.update(granted)  # type: ignore[typeddict-item]
         if resume_confirmed:
@@ -955,8 +977,8 @@ async def _process_ticket(
             initial_state["priority"] = ticket.priority
             initial_state["confidence"] = ticket.confidence
             initial_state["action_confirmed"] = True
-        # A confirmed or approved action was already paid for: it needs no AI to run.
-        over_limit = not resume_confirmed and not granted and limit_reached(db, ticket.org_id)
+        # A confirmed, approved or repeated action was already paid for: it needs no AI to run.
+        over_limit = not resume_confirmed and not granted and not initial_state.get("retry") and limit_reached(db, ticket.org_id)
         # Return the connection to the pool while the agents work (up to minutes when
         # the LLM is busy). Holding one per ticket let a handful of simultaneous
         # tickets use up the pool and freeze the whole server.
@@ -1014,6 +1036,11 @@ async def _process_ticket(
         ticket.assignee_group = final_state.get("assignee_group")
         ticket.priority = final_state.get("priority")
         ticket.trace_url = trace_url
+        retried = bool(initial_state.get("retry"))
+        text = final_state.get("extracted_text") or ticket.raw_text
+        if not retried:  # a person may have moved it to the other team since
+            ticket.desk = desk_of(ticket.category, text)
+            ticket.kb_gap = is_gap(final_state, ticket.raw_text) or None
         if str(final_state.get("action_taken") or "").endswith("_executed"):
             if final_state.get("intent") in NEEDS_APPROVAL and not (
                     final_state.get("approval") or {}).get("granted_by"):
@@ -1022,12 +1049,13 @@ async def _process_ticket(
             # Recorded even if a later step failed: the IT/HR system was already changed.
             audit.record(db, "action.done", org_id=ticket.org_id, target=user_email or None,
                          ticket_id=ticket_id, intent=final_state.get("intent"))
-        if ticket.status == "escalated":
+        if ticket.status == "escalated" and not retried:  # trying again doesn't buy more time
             targets.start_clock(db, ticket)
+        details_email = resume.remember(db, ticket, final_state)
         approval_email = None
         if ticket.status == "awaiting_approval" and owner is not None:
             approval_email = approvals.ask(db, ticket, owner, final_state)
-        if resume_confirmed and not failed_reason and owner is not None:
+        if (resume_confirmed or final_state.get("action_confirmed")) and not failed_reason and owner is not None:
             note = _end_sign_in(db, owner, final_state)
             if note:
                 ticket.resolution = f"{ticket.resolution or ''} {note}".strip()
@@ -1041,8 +1069,8 @@ async def _process_ticket(
                     ticket.escalation_reason = f"{ticket.escalation_reason or ''} {note}".strip()
         db.commit()
         log.info("ticket.processed", ticket_id=ticket_id, status=ticket.status)
-        if approval_email:
-            start_slow(approvals.send_quietly, *approval_email)
+        for email in filter(None, (approval_email, details_email)):
+            start_slow(approvals.send_quietly, *email)
 
         result = {
             "status": ticket.status,
@@ -1063,7 +1091,7 @@ async def _process_ticket(
                 "user_email": user_email or None,
                 "priority": ticket.priority,
                 "assignee_group": ticket.assignee_group,
-            })
+            }, ticket.desk)
         return result
 
     try:

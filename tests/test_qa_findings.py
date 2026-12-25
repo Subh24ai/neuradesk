@@ -58,14 +58,14 @@ def test_leave_ranges_with_years_keep_both_dates(text: str, start: str, end: str
 ])
 @pytest.mark.asyncio
 async def test_impossible_leave_dates_are_not_recorded(start: str, end: str, why: str) -> None:
-    """Past or reversed leave goes to a person; HR is never called."""
+    """Past or reversed leave: the employee is asked for the right dates; HR is never called."""
     state = {"ticket_id": "t", "user_id": "ada@corp.com", "intent": "leave_approval", "confidence": 0.95,
              "category": "leave_approval", "raw_text": "leave please",
              "entities": {"start_date": start, "end_date": end, "leave_type": "annual"}}
     with patch("agents.action_node._post_enterprise", new_callable=AsyncMock) as post:
         out = await action_node(state)  # type: ignore[arg-type]
     post.assert_not_called()
-    assert out["status"] == "escalated" and why in out["escalation_reason"]
+    assert out["status"] == "awaiting_details" and why in out["escalation_reason"]
 
 
 # ── Sign-up ──────────────────────────────────────────────────────────────────

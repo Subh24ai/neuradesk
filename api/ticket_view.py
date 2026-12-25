@@ -2,17 +2,18 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy.orm import Session
 
+from api.desks import HR_SUPPORT, deciders
 from api.models import ApprovalModel, TicketApproval, TicketModel, TicketResponse, UserModel
 from core.config import get_settings
 
 # In any other status ``resolution`` may hold a draft the system chose not to send.
 _EMPLOYEE_VISIBLE_REPLY: frozenset[str] = frozenset({"resolved", "cancelled", "rejected"})
-CLOSED: tuple[str, ...] = ("resolved", "cancelled", "failed", "rejected")
 _REOPENABLE: frozenset[str] = frozenset({"resolved", "failed"})
 
 
@@ -26,6 +27,12 @@ def name_of(user: UserModel | None) -> str:
     if user is None:
         return "someone who has left"
     return " ".join(filter(None, (user.first_name, user.last_name))) or user.email
+
+
+def pool_name(db: Session, approval: ApprovalModel) -> str:
+    """Who may decide when no manager was asked, in words."""
+    first = deciders(db, approval.org_id, approval.intent, approval.requester_id).first()
+    return "the HR team" if first and first.role == HR_SUPPORT else "an admin"
 
 
 def employee_reply(status: str | None, resolution: str | None) -> str | None:
@@ -43,6 +50,14 @@ def can_reopen(ticket: TicketModel) -> bool:
     return ticket.status in _REOPENABLE and (
         datetime.now(UTC) - as_utc(ticket.updated_at) < timedelta(days=get_settings().reopen_days)
     )
+
+
+RETRY = "retry"  # why a ticket has something to go on from (api/resume.py)
+
+
+def can_retry(ticket: TicketModel) -> bool:
+    """An action of this ticket failed, and nobody has dealt with it in another way."""
+    return ticket.status == "escalated" and bool(ticket.resume) and json.loads(ticket.resume)["why"] == RETRY
 
 
 def _approvals(db: Session, tickets: Sequence[TicketModel]) -> dict[str, ApprovalModel]:
@@ -86,9 +101,11 @@ def to_responses(db: Session, tickets: Sequence[TicketModel], *, for_admin: bool
                          and as_utc(ticket.due_at) < now),
             helpful=ticket.helpful,
             can_reopen=can_reopen(ticket),
+            desk=ticket.desk if for_admin else None,
+            can_retry=for_admin and can_retry(ticket),
             approval=TicketApproval(
                 status=approval.status, summary=approval.summary, comment=approval.comment,
-                who=name_of(people.get(who)) if who else "an admin",
+                who=name_of(people.get(who)) if who else pool_name(db, approval),
                 expires_at=approval.expires_at, decided_at=approval.decided_at,
             ) if approval else None,
         )

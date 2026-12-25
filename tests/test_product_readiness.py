@@ -74,7 +74,7 @@ def test_admin_stream_works_with_short_lived_stream_token(test_client) -> None:
     stream_token = st.json()["token"]
     assert st.json()["expires_in"] <= 120
 
-    async def _one_ping(org_id: str, start_after_id: int):
+    async def _one_ping(org_id: str, start_after_id: int, user_id: str):
         yield "event: ping\ndata: {}\n\n"
 
     with patch("api.admin._sse_event_stream", side_effect=_one_ping):
@@ -116,11 +116,11 @@ def _leave_state(text: str, entities: dict, *, grounded: bool = False, template:
 
 @pytest.mark.asyncio
 async def test_leave_without_dates_is_not_recorded() -> None:
-    """'Can I take tomorrow off?' must not send a dateless leave request to HR."""
+    """'Can I take tomorrow off?' must not send a dateless leave request to HR: the employee is asked."""
     with patch("agents.action_node._post_enterprise") as post:
         out = await action_node(_leave_state("Can I take tomorrow off?", {}))  # type: ignore[arg-type]
     post.assert_not_called()
-    assert out["status"] == "escalated"
+    assert out["status"] == "awaiting_details"
     assert "date" in out["escalation_reason"].lower()
 
 

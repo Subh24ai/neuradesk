@@ -1,4 +1,4 @@
-"""Admin-only endpoints — org-wide ticket views, resolution, comments, knowledge base, and invites."""
+"""Endpoints for admins and support staff — org-wide ticket views, resolution, comments, knowledge base, and invites."""
 
 import asyncio
 import codecs
@@ -34,6 +34,7 @@ from api.auth import (
     create_stream_token,
     get_current_user,
 )
+from api.desks import STAFF, alert_email, desks_of, handlers, handles
 from api.email import send_admin_reply, send_notice
 from api.kb_search import index_after_upload
 from api.models import (
@@ -41,9 +42,10 @@ from api.models import (
     AuditEventModel,
     AuditEventResponse,
     AuditListResponse,
-    CommentCreate,
     CommentListResponse,
     CommentResponse,
+    GapListResponse,
+    GapResponse,
     InviteCreateRequest,
     InviteListResponse,
     InviteModel,
@@ -55,20 +57,24 @@ from api.models import (
     KnowledgeDocUpdate,
     KnowledgePassageModel,
     OrgKnowledgeDocModel,
+    StaffCommentCreate,
+    StaffListResponse,
+    StaffResponse,
     TicketAssignRequest,
     TicketCommentModel,
     TicketListResponse,
     TicketModel,
     TicketResolveRequest,
     TicketResponse,
+    TicketSortRequest,
     UserModel,
     get_db,
 )
-from api.org_contacts import active_admins
 from api.row_security import limit_to_org
-from api.targets import person_answered, start_clock
-from api.ticket_view import name_of, to_response, to_responses
+from api.targets import move_target, person_answered, start_clock
+from api.ticket_view import can_retry, name_of, to_response, to_responses
 from api.usage import usage_summary
+from core.desks import desk_of, group_for
 from core.security import scan_document
 
 log = structlog.get_logger(__name__)
@@ -85,8 +91,8 @@ _SSE_POLL_SECONDS: float = 1.5
 _SSE_EVENT_TTL_SECONDS: int = 3600
 
 
-def _publish_sse(org_id: str, event_data: dict) -> None:
-    """Persist a ticket event for org_id so every admin SSE connection sees it.
+def _publish_sse(org_id: str, event_data: dict, *desks: str) -> None:
+    """Persist a ticket event for org_id so the SSE connections of these desks see it (without a desk: nobody).
 
     Opens a short-lived session and never raises — ticket processing must not
     fail because the dashboard feed is unavailable.
@@ -96,7 +102,7 @@ def _publish_sse(org_id: str, event_data: dict) -> None:
     db = SessionLocal()
     limit_to_org(db, org_id)
     try:
-        db.add(AdminEventModel(org_id=org_id, payload=json.dumps(event_data)))
+        db.add(AdminEventModel(org_id=org_id, payload=json.dumps({**event_data, "desks": desks})))
         # Opportunistic prune of old, already-delivered events.
         cutoff = datetime.now(UTC) - timedelta(seconds=_SSE_EVENT_TTL_SECONDS)
         db.query(AdminEventModel).filter(AdminEventModel.created_at < cutoff).delete()
@@ -119,6 +125,30 @@ def _require_admin(user: UserModel) -> None:
 
 # ── Ticket list & stats ───────────────────────────────────────────────────────
 
+def _staff_desks(db: Session, user: UserModel) -> tuple[str, ...]:
+    """The desks whose tickets the caller handles; 403 for everyone who isn't support staff."""
+    if user.role not in STAFF:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"error": "Only support staff can do this", "code": "FORBIDDEN"},
+        )
+    if not user.org_id:
+        raise HTTPException(status_code=404, detail={"code": "NO_ORG"})
+    return desks_of(db, user)
+
+
+def _staff_ticket(db: Session, ticket_id: str, user: UserModel, *, lock: bool = False) -> TicketModel:
+    """A ticket of the caller's desks. 404 for any other, so that its existence stays private."""
+    desks = _staff_desks(db, user)
+    ticket = db.get(TicketModel, ticket_id, with_for_update=lock)
+    if not ticket or ticket.org_id != user.org_id or ticket.desk not in desks:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"error": "Ticket not found", "code": "TICKET_NOT_FOUND"},
+        )
+    return ticket
+
+
 def _overdue() -> tuple[Any, ...]:
     """Tickets that wait for a person longer than their response target."""
     return (TicketModel.status == "escalated", TicketModel.first_response_at.is_(None),
@@ -128,7 +158,7 @@ def _overdue() -> tuple[Any, ...]:
 @admin_router.get(
     "/tickets",
     response_model=TicketListResponse,
-    summary="List all tickets in the organisation (admin only)",
+    summary="List the tickets of the caller's desks (support staff)",
 )
 def list_org_tickets(
     limit: int = Query(20, ge=1, le=100),
@@ -139,6 +169,7 @@ def list_org_tickets(
     ),
     assigned: str | None = Query(None, pattern="^(me|nobody)$", description="Tickets assigned to the caller, or to nobody"),
     overdue: bool = Query(False, description="Only tickets nobody answered in time"),
+    desk: str | None = Query(None, pattern="^(it|hr)$", description="Only one team's tickets"),
     search: str | None = Query(
         None, alias="q", max_length=200,
         description="Search request text, resolution, category, or the employee's email",
@@ -146,12 +177,11 @@ def list_org_tickets(
     current_user: UserModel = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> TicketListResponse:
-    """Return org-wide tickets ordered by newest first. Admin only."""
-    _require_admin(current_user)
-    if not current_user.org_id:
-        raise HTTPException(status_code=404, detail={"code": "NO_ORG"})
-
-    q = db.query(TicketModel).filter(TicketModel.org_id == current_user.org_id)
+    """Return the tickets the caller may handle, newest first (see api/desks.py)."""
+    q = db.query(TicketModel).filter(
+        TicketModel.org_id == current_user.org_id, TicketModel.desk.in_(_staff_desks(db, current_user)))
+    if desk:
+        q = q.filter(TicketModel.desk == desk)
     statuses = [x.strip() for x in (status_filter or "").split(",") if x.strip()]
     if statuses:
         q = q.filter(TicketModel.status.in_(statuses))
@@ -182,10 +212,10 @@ def list_org_tickets(
     )
 
 
-def _feedback(db: Session, org_id: str) -> dict[str, Any]:
+def _feedback(db: Session, mine: tuple[Any, ...]) -> dict[str, Any]:
     """Employees' answers to "Did this solve it?": in total, and per kind of request, worst first."""
     rows = db.query(TicketModel.category, TicketModel.helpful, func.count()).filter(
-        TicketModel.org_id == org_id, TicketModel.helpful.isnot(None),
+        *mine, TicketModel.helpful.isnot(None),
     ).group_by(TicketModel.category, TicketModel.helpful)
     kinds: dict[str, dict[str, Any]] = {}
     for category, helpful, n in rows:
@@ -195,27 +225,20 @@ def _feedback(db: Session, org_id: str) -> dict[str, Any]:
             "by_category": sorted(kinds.values(), key=lambda k: (-k["no"], k["category"]))}
 
 
-@admin_router.get("/stats", summary="Aggregate ticket statistics for the organisation (admin only)")
+@admin_router.get("/stats", summary="Ticket statistics for the caller's desks (support staff)")
 def org_stats(
     current_user: UserModel = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> dict:
-    """Return resolved/escalated/pending counts for the org."""
-    _require_admin(current_user)
-    if not current_user.org_id:
-        raise HTTPException(status_code=404, detail={"code": "NO_ORG"})
+    """Return counts per status, over the tickets the caller may handle."""
+    desks = _staff_desks(db, current_user)
+    mine = (TicketModel.org_id == current_user.org_id, TicketModel.desk.in_(desks))
 
     def _count(s: str) -> int:
-        return (
-            db.query(TicketModel)
-            .filter(TicketModel.org_id == current_user.org_id, TicketModel.status == s)
-            .count()
-        )
+        return db.query(TicketModel).filter(*mine, TicketModel.status == s).count()
 
-    total = db.query(TicketModel).filter(TicketModel.org_id == current_user.org_id).count()
-    resolved_q = db.query(TicketModel).filter(
-        TicketModel.org_id == current_user.org_id, TicketModel.status == "resolved"
-    )
+    total = db.query(TicketModel).filter(*mine).count()
+    resolved_q = db.query(TicketModel).filter(*mine, TicketModel.status == "resolved")
     human_resolved = resolved_q.filter(TicketModel.resolved_by.isnot(None)).count()
     resolved = resolved_q.count()
     return {
@@ -232,11 +255,14 @@ def org_stats(
         "cancelled": _count("cancelled"),
         "awaiting_approval": _count("awaiting_approval"),
         "rejected": _count("rejected"),
-        "overdue": db.query(TicketModel).filter(TicketModel.org_id == current_user.org_id, *_overdue()).count(),
+        "overdue": db.query(TicketModel).filter(*mine, *_overdue()).count(),
         "mine": db.query(TicketModel).filter(
-            TicketModel.org_id == current_user.org_id, TicketModel.status == "escalated",
+            *mine, TicketModel.status == "escalated",
             TicketModel.assigned_to == current_user.id).count(),
-        "feedback": _feedback(db, current_user.org_id),
+        "feedback": _feedback(db, mine),
+        "awaiting_details": _count("awaiting_details"),
+        "gaps": db.query(TicketModel).filter(*mine, TicketModel.kb_gap.is_(True)).count(),
+        "desks": desks,
     }
 
 
@@ -294,7 +320,7 @@ def _already_closed(db: Session, ticket: TicketModel, admin: UserModel) -> str:
 @admin_router.patch(
     "/tickets/{ticket_id}",
     response_model=TicketResponse,
-    summary="Manually resolve or update a ticket (admin only)",
+    summary="Manually resolve or update a ticket (support staff)",
 )
 def resolve_ticket(
     ticket_id: str,
@@ -307,15 +333,8 @@ def resolve_ticket(
 
     Returns 409 when ``expected_status`` is given and someone else closed the ticket first.
     """
-    _require_admin(current_user)
-
     # Locked until the commit, so two admins answering at once are handled one after the other.
-    ticket = db.get(TicketModel, ticket_id, with_for_update=True)
-    if not ticket or ticket.org_id != current_user.org_id:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail={"error": "Ticket not found", "code": "TICKET_NOT_FOUND"},
-        )
+    ticket = _staff_ticket(db, ticket_id, current_user, lock=True)
     if ticket.status == "awaiting_approval":
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -335,6 +354,8 @@ def resolve_ticket(
     new_reply = bool(req.admin_note) and req.admin_note != ticket.admin_note
     if req.status == "escalated" and ticket.status != "escalated":
         start_clock(db, ticket)
+    if not (req.status == ticket.status == "escalated"):
+        ticket.resume = None  # a person dealt with it: trying the action again could do it twice
     ticket.status = req.status
     if newly_resolved or new_reply:
         person_answered(ticket)
@@ -358,7 +379,7 @@ def resolve_ticket(
     if newly_resolved or new_reply:
         _email_owner(tasks, db, ticket, current_user, req.admin_note, resolved=req.status == "resolved")
     # The other admins' lists update by themselves, so nobody starts on a ticket that is done.
-    _publish_sse(ticket.org_id, {"ticket_id": ticket.id, "status": ticket.status, "by_admin": True})
+    _publish_sse(ticket.org_id, {"ticket_id": ticket.id, "status": ticket.status, "by_admin": True}, ticket.desk)
     log.info("admin.ticket_resolved", ticket_id=ticket_id, status=req.status, admin=current_user.id)
     return to_response(db, ticket, for_admin=True)
 
@@ -366,7 +387,7 @@ def resolve_ticket(
 @admin_router.put(
     "/tickets/{ticket_id}/assignee",
     response_model=TicketResponse,
-    summary="Give a ticket to an admin, or to nobody (admin only)",
+    summary="Give a ticket to someone of its team, or to nobody (support staff)",
 )
 def assign_ticket(
     ticket_id: str,
@@ -375,19 +396,13 @@ def assign_ticket(
     current_user: UserModel = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> TicketResponse:
-    """Only admins can answer tickets, so only an active admin can be chosen. They are emailed."""
-    _require_admin(current_user)
-    ticket = db.get(TicketModel, ticket_id, with_for_update=True)
-    if not ticket or ticket.org_id != current_user.org_id:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail={"error": "Ticket not found", "code": "TICKET_NOT_FOUND"},
-        )
-    person = active_admins(db, ticket.org_id).filter(UserModel.id == req.user_id).first() if req.user_id else None
+    """Only someone who may see the ticket can be chosen. They are emailed."""
+    ticket = _staff_ticket(db, ticket_id, current_user, lock=True)
+    person = handlers(db, ticket.org_id, ticket.desk).filter(UserModel.id == req.user_id).first() if req.user_id else None
     if req.user_id and person is None:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail={"error": "Choose an active admin of your organisation", "code": "ASSIGNEE_INVALID"},
+            detail={"error": "Choose someone who handles this team's tickets", "code": "ASSIGNEE_INVALID"},
         )
     if ticket.assigned_to != req.user_id:
         ticket.assigned_to = req.user_id
@@ -396,7 +411,8 @@ def assign_ticket(
         if person and person.id != current_user.id:
             tasks.add_task(_send_assigned_safely, person.email, name_of(current_user), ticket_id)
         db.commit()
-        _publish_sse(ticket.org_id, {"ticket_id": ticket_id, "status": ticket.status, "by_admin": True})
+        _publish_sse(ticket.org_id, {"ticket_id": ticket_id, "status": ticket.status, "by_admin": True},
+                     ticket.desk)
     return to_response(db, ticket, for_admin=True)
 
 
@@ -409,74 +425,192 @@ def _send_assigned_safely(email: str, by: str, ticket_id: str) -> None:
         log.warning("admin.assigned_email_failed", ticket_id=ticket_id, error=type(exc).__name__)
 
 
+# ── Sorting, colleagues, trying again ─────────────────────────────────────────
+
+_SETTLED: frozenset[str] = frozenset({"escalated", "resolved", "failed", "cancelled", "rejected"})
+
+
+@admin_router.get("/staff", response_model=StaffListResponse,
+                  summary="Who a ticket of the caller's desks can be given to (support staff)")
+def list_staff(
+    current_user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> StaffListResponse:
+    """Names only: the list of all people is for admins."""
+    mine = _staff_desks(db, current_user)
+    people: dict[str, StaffResponse] = {}
+    for desk in mine:
+        for person in handlers(db, current_user.org_id, desk):
+            people.setdefault(person.id, StaffResponse(id=person.id, name=name_of(person), desks=[])).desks.append(desk)
+    teams = {t.casefold(): t for (t,) in db.query(UserModel.team).filter(
+        UserModel.org_id == current_user.org_id, UserModel.is_active.is_(True), UserModel.team.isnot(None)).distinct() if t}
+    return StaffListResponse(
+        desks=list(mine), staff=sorted(people.values(), key=lambda p: p.name.casefold()), teams=sorted(teams.values()))
+
+
+@admin_router.patch(
+    "/tickets/{ticket_id}/sorting",
+    response_model=TicketResponse,
+    summary="Correct a ticket's category, priority or team (support staff)",
+)
+def sort_ticket(
+    ticket_id: str,
+    req: TicketSortRequest,
+    tasks: BackgroundTasks,
+    current_user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> TicketResponse:
+    """Changes how the ticket is sorted. Nothing is carried out, and the employee isn't told.
+
+    409 while NeuraDesk works on it or someone's answer is awaited: that request is already
+    fixed. The reply may describe a ticket the caller can no longer open, when it moved to
+    the other team.
+    """
+    ticket = _staff_ticket(db, ticket_id, current_user, lock=True)
+    if ticket.status not in _SETTLED:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"error": "This ticket is still being worked on. Change it once it is with your team.",
+                    "code": "TICKET_BUSY"},
+        )
+    before = {"category": ticket.category, "priority": ticket.priority, "desk": ticket.desk}
+    if req.category and req.category != ticket.category:
+        ticket.category = ticket.intent = req.category
+        ticket.confidence = None  # that was how sure the AI was
+        ticket.resume = None  # the action that failed was for another kind of request
+        ticket.desk = desk_of(req.category, ticket.raw_text)
+    if req.desk:
+        ticket.desk = req.desk
+    if req.priority and req.priority != ticket.priority:
+        ticket.priority = req.priority
+        if ticket.status == "escalated":
+            move_target(db, ticket, before["priority"])
+    after = {"category": ticket.category, "priority": ticket.priority, "desk": ticket.desk}
+    changes = {k: [before[k], after[k]] for k in after if before[k] != after[k]}
+    if changes:
+        ticket.assignee_group = group_for(ticket.desk, ticket.priority)
+        assignee = db.get(UserModel, ticket.assigned_to) if ticket.assigned_to else None
+        if not handles(db, assignee, ticket.org_id, ticket.desk):
+            ticket.assigned_to = None
+        owner = db.get(UserModel, ticket.user_id)
+        audit.record(db, "ticket.sorted", org_id=ticket.org_id, actor=current_user,
+                     target=owner.email if owner else None, ticket_id=ticket.id, **changes)
+        db.commit()
+        if "desk" in changes and ticket.status == "escalated":
+            to = alert_email(db, ticket.org_id, ticket.desk)
+            if to and to != current_user.email:
+                tasks.add_task(_send_moved_safely, to, ticket.id)
+        # Both teams' lists change.
+        _publish_sse(ticket.org_id, {"ticket_id": ticket.id, "status": ticket.status, "by_admin": True},
+                     *{before["desk"], ticket.desk})
+    return to_response(db, ticket, for_admin=True)
+
+
+def _send_moved_safely(email: str, ticket_id: str) -> None:
+    """A mail problem is logged and never fails the request."""
+    try:
+        send_notice(email, f"Ticket #{ticket_id[:8]} was moved to your team", "Moved to your team",
+                    f"Ticket #{ticket_id[:8]} is now with your team.\n\nOpen NeuraDesk to answer it.")
+    except Exception as exc:
+        log.warning("admin.moved_email_failed", ticket_id=ticket_id, error=type(exc).__name__)
+
+
+@admin_router.post(
+    "/tickets/{ticket_id}/retry",
+    response_model=TicketResponse,
+    summary="Try a failed action again (support staff)",
+)
+def retry_action(
+    ticket_id: str,
+    current_user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> TicketResponse:
+    """Put the ticket back in the queue. Exactly what was approved or confirmed is sent again.
+
+    It carries the same Idempotency-Key as the first try, so a system that did carry it out
+    can ignore the repeat. 409 when there is nothing to try again.
+    """
+    ticket = _staff_ticket(db, ticket_id, current_user, lock=True)
+    owner = db.get(UserModel, ticket.user_id)
+    problem = None
+    if not can_retry(ticket):
+        problem = "There is nothing to try again on this ticket", "NOTHING_TO_RETRY"
+    elif owner is None or not owner.is_active:
+        problem = "This person's account is no longer active", "REQUESTER_INACTIVE"
+    elif ticket.intent in ("account_lock", "account_delete") and owner.role == "admin" and not (
+            handlers(db, ticket.org_id, "it").filter(UserModel.role == "admin", UserModel.id != owner.id).first()):
+        problem = "This is the only admin of your organisation. Make someone else an admin first", "LAST_ADMIN"
+    if problem:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail={"error": problem[0], "code": problem[1]})
+    ticket.status = "pending"
+    ticket.resolved_by = None
+    ticket.escalation_reason = "Your support team is trying this again."
+    audit.record(db, "action.retried", org_id=ticket.org_id, actor=current_user, target=owner.email,
+                 ticket_id=ticket.id, intent=ticket.intent)
+    db.commit()
+    _publish_sse(ticket.org_id, {"ticket_id": ticket.id, "status": "pending", "by_admin": True}, ticket.desk)
+    log.info("admin.action_retried", ticket_id=ticket_id, by=current_user.id)
+    return to_response(db, ticket, for_admin=True)
+
+
 # ── Ticket comments ───────────────────────────────────────────────────────────
 
 @admin_router.post(
     "/tickets/{ticket_id}/comments",
     response_model=CommentResponse,
     status_code=status.HTTP_201_CREATED,
-    summary="Add an admin note/comment to a ticket",
+    summary="Write to the employee, or add a private note (support staff)",
 )
 def add_comment(
     ticket_id: str,
-    req: CommentCreate,
+    req: StaffCommentCreate,
     tasks: BackgroundTasks,
     current_user: UserModel = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> CommentResponse:
-    """Attach a note to a ticket. The ticket owner can see it and is emailed."""
-    _require_admin(current_user)
-
-    ticket = db.get(TicketModel, ticket_id)
-    if not ticket or ticket.org_id != current_user.org_id:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail={"error": "Ticket not found", "code": "TICKET_NOT_FOUND"},
-        )
+    """Add a message. The employee sees it and is emailed, unless it is ``internal``."""
+    ticket = _staff_ticket(db, ticket_id, current_user)
 
     comment = TicketCommentModel(
         ticket_id=ticket_id,
         user_id=current_user.id,
         content=req.content,
         is_admin_note=True,
+        kind="internal" if req.internal else "message",
     )
     db.add(comment)
-    person_answered(ticket)
+    if not req.internal:  # a note is no answer to the employee
+        person_answered(ticket)
     owner = db.get(UserModel, ticket.user_id)
-    audit.record(db, "ticket.comment", org_id=ticket.org_id, actor=current_user,
+    audit.record(db, "ticket.note" if req.internal else "ticket.comment", org_id=ticket.org_id, actor=current_user,
                  target=owner.email if owner else None, ticket_id=ticket_id)
     db.commit()
     db.refresh(comment)
-    _email_owner(tasks, db, ticket, current_user, comment.content, resolved=False)
+    if not req.internal:
+        _email_owner(tasks, db, ticket, current_user, comment.content, resolved=False)
     log.info("admin.comment_added", ticket_id=ticket_id, comment_id=comment.id)
-    return CommentResponse(
-        id=comment.id,
-        ticket_id=comment.ticket_id,
-        content=comment.content,
-        is_admin_note=comment.is_admin_note,
-        created_at=comment.created_at,
-    )
+    return _to_comments(db, [comment])[0]
+
+
+def _to_comments(db: Session, rows: list[TicketCommentModel]) -> list[CommentResponse]:
+    """Comments as support staff see them: with their author."""
+    people = {u.id: u for u in db.query(UserModel).filter(UserModel.id.in_({c.user_id for c in rows}))}
+    return [CommentResponse.model_validate(c).model_copy(
+        update={"author": "NeuraDesk" if c.kind == "question" else name_of(people.get(c.user_id))}) for c in rows]
 
 
 @admin_router.get(
     "/tickets/{ticket_id}/comments",
     response_model=CommentListResponse,
-    summary="List all comments on a ticket (admin only)",
+    summary="List all messages and private notes on a ticket (support staff)",
 )
 def list_comments(
     ticket_id: str,
     current_user: UserModel = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> CommentListResponse:
-    """Return all comments on a ticket, newest first."""
-    _require_admin(current_user)
-
-    ticket = db.get(TicketModel, ticket_id)
-    if not ticket or ticket.org_id != current_user.org_id:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail={"error": "Ticket not found", "code": "TICKET_NOT_FOUND"},
-        )
+    """Return all messages and notes on a ticket, oldest first."""
+    _staff_ticket(db, ticket_id, current_user)
 
     rows = (
         db.query(TicketCommentModel)
@@ -484,13 +618,7 @@ def list_comments(
         .order_by(TicketCommentModel.created_at.asc())
         .all()
     )
-    comments = [
-        CommentResponse(
-            id=c.id, ticket_id=c.ticket_id, content=c.content,
-            is_admin_note=c.is_admin_note, created_at=c.created_at,
-        )
-        for c in rows
-    ]
+    comments = _to_comments(db, rows)
     return CommentListResponse(comments=comments, total=len(comments))
 
 
@@ -546,22 +674,92 @@ def create_kb_doc(
     if not current_user.org_id:
         raise HTTPException(status_code=404, detail={"code": "NO_ORG"})
 
-    doc = OrgKnowledgeDocModel(
-        org_id=current_user.org_id,
-        title=req.title,
-        content=req.content,
-        source_type="manual",
-        security_warning=scan_document(f"{req.title}\n{req.content}"),
-        audience=req.audience,
-        audience_teams=json.dumps(req.teams) if req.teams else None,
-    )
-    db.add(doc)
-    _record_kb(db, "kb.added", doc, current_user)
+    doc = _write_article(db, req, current_user, "manual")
     db.commit()
     db.refresh(doc)
     log.info("admin.kb_doc_created", doc_id=doc.id, org_id=current_user.org_id)
     background.add_task(index_after_upload, db.get_bind(), doc.org_id, doc.id)
 
+    return KnowledgeDocResponse.model_validate(doc)
+
+
+def _write_article(db: Session, req: KnowledgeDocCreate, author: UserModel, source: str) -> OrgKnowledgeDocModel:
+    """Add a document someone wrote here (the caller commits and has it indexed)."""
+    doc = OrgKnowledgeDocModel(
+        org_id=author.org_id,
+        title=req.title,
+        content=req.content,
+        source_type=source,
+        security_warning=scan_document(f"{req.title}\n{req.content}"),
+        audience=req.audience,
+        audience_teams=json.dumps(req.teams) if req.teams else None,
+    )
+    db.add(doc)
+    _record_kb(db, "kb.added", doc, author)
+    return doc
+
+
+@admin_router.get("/kb/gaps", response_model=GapListResponse,
+                  summary="Questions the documents didn't answer (support staff)")
+def list_gaps(
+    limit: int = Query(20, ge=1, le=100),
+    offset: int = Query(0, ge=0, le=MAX_OFFSET),
+    current_user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> GapListResponse:
+    """Questions of the caller's desks without an answer, or with one that didn't help."""
+    q = db.query(TicketModel).filter(
+        TicketModel.org_id == current_user.org_id, TicketModel.desk.in_(_staff_desks(db, current_user)),
+        TicketModel.kb_gap.is_(True))
+    rows = q.order_by(TicketModel.created_at.desc()).offset(offset).limit(limit).all()
+    people = {u.id: u for u in db.query(UserModel).filter(UserModel.id.in_({t.user_id for t in rows}))}
+    return GapListResponse(total=q.count(), gaps=[
+        GapResponse(
+            ticket_id=t.id, question=t.raw_text, desk=t.desk, asked_by=name_of(people.get(t.user_id)),
+            created_at=t.created_at, unhelpful=t.helpful is False and t.resolved_by is None,
+            reply=t.admin_note if t.status == "resolved" else None,
+        ) for t in rows])
+
+
+@admin_router.post("/kb/gaps/{ticket_id}/dismiss", status_code=status.HTTP_204_NO_CONTENT,
+                   summary="Take a question off the list (support staff)")
+def dismiss_gap(
+    ticket_id: str,
+    current_user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> None:
+    """For a question that needs no article. The ticket itself doesn't change."""
+    ticket = _staff_ticket(db, ticket_id, current_user, lock=True)
+    _close_gap(db, ticket)
+    db.commit()
+
+
+def _close_gap(db: Session, ticket: TicketModel) -> None:
+    """Not a change to the ticket: the date it was closed must stay (retention, reopening)."""
+    db.query(TicketModel).filter(TicketModel.id == ticket.id, TicketModel.kb_gap.is_(True)).update(
+        {"kb_gap": False, "updated_at": ticket.updated_at}, synchronize_session=False)
+
+
+@admin_router.post("/tickets/{ticket_id}/article", response_model=KnowledgeDocResponse,
+                   status_code=status.HTTP_201_CREATED,
+                   summary="Save an answer as a knowledge base document (support staff)")
+def article_from_ticket(
+    ticket_id: str,
+    req: KnowledgeDocCreate,
+    background: BackgroundTasks,
+    current_user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> KnowledgeDocResponse:
+    """The text is what the person wrote, never copied from the ticket by itself: a reply can
+    hold private details. From then on the same question is answered from it.
+    """
+    ticket = _staff_ticket(db, ticket_id, current_user, lock=True)
+    doc = _write_article(db, req, current_user, "ticket")
+    _close_gap(db, ticket)
+    db.commit()
+    db.refresh(doc)
+    log.info("admin.kb_doc_from_ticket", doc_id=doc.id, ticket_id=ticket_id, org_id=doc.org_id)
+    background.add_task(index_after_upload, db.get_bind(), doc.org_id, doc.id)
     return KnowledgeDocResponse.model_validate(doc)
 
 
@@ -916,8 +1114,8 @@ def revoke_invite(
 # ── Admin SSE stream ──────────────────────────────────────────────────────────
 
 
-async def _sse_event_stream(org_id: str, start_after_id: int) -> AsyncGenerator[str, None]:
-    """Poll admin_events for org_id and yield new rows as SSE data frames.
+async def _sse_event_stream(org_id: str, start_after_id: int, user_id: str) -> AsyncGenerator[str, None]:
+    """Poll admin_events for org_id and yield new rows of the user's desks as SSE data frames.
 
     Starts after ``start_after_id`` so a reconnecting client doesn't replay
     events it already saw. Emits a keepalive ping during idle periods. Works
@@ -927,7 +1125,7 @@ async def _sse_event_stream(org_id: str, start_after_id: int) -> AsyncGenerator[
 
     last_id = start_after_id
 
-    def _new_events() -> list[tuple[int, str]]:
+    def _new_events() -> list[tuple[int, str | None]]:
         with SessionLocal() as db:
             limit_to_org(db, org_id)
             rows = (
@@ -936,7 +1134,12 @@ async def _sse_event_stream(org_id: str, start_after_id: int) -> AsyncGenerator[
                 .order_by(AdminEventModel.id.asc())
                 .all()
             )
-            return [(r.id, r.payload) for r in rows]
+            if not rows:
+                return []
+            # Asked again each time: a role can change while the page is open.
+            user = db.get(UserModel, user_id)
+            mine = set(desks_of(db, user)) if user else set()
+            return [(r.id, r.payload if mine & set(json.loads(r.payload).get("desks", [])) else None) for r in rows]
 
     # Send something at once: proxies pass on the response only with its first bytes,
     # and until then the browser shows "Connecting".
@@ -954,6 +1157,8 @@ async def _sse_event_stream(org_id: str, start_after_id: int) -> AsyncGenerator[
             idle = 0.0
             for ev_id, payload in payloads:
                 last_id = ev_id
+                if payload is None:
+                    continue  # another desk's ticket
                 yield f"data: {payload}\n\n"
         else:
             idle += _SSE_POLL_SECONDS
@@ -966,18 +1171,19 @@ async def _sse_event_stream(org_id: str, start_after_id: int) -> AsyncGenerator[
 
 @admin_router.post(
     "/stream-token",
-    summary="Exchange an admin session for a 60-second token that opens the live feed",
+    summary="Exchange a staff session for a 60-second token that opens the live feed",
 )
-def admin_stream_token(current_user: UserModel = Depends(get_current_user)) -> dict[str, Any]:
+def admin_stream_token(
+    current_user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
     """Issue a short-lived, stream-only token for GET /admin/stream.
 
     EventSource can't send an Authorization header, so the token goes in the URL
     and therefore into access logs. Using this token instead of the 8-hour session
     token means anything logged expires within a minute and can't call the API.
     """
-    _require_admin(current_user)
-    if not current_user.org_id:
-        raise HTTPException(status_code=404, detail={"code": "NO_ORG"})
+    _staff_desks(db, current_user)
     return {
         "token": create_stream_token(current_user.id, current_user.org_id),
         "expires_in": STREAM_TOKEN_TTL_SECONDS,
@@ -986,13 +1192,13 @@ def admin_stream_token(current_user: UserModel = Depends(get_current_user)) -> d
 
 @admin_router.get(
     "/stream",
-    summary="SSE stream of resolved/escalated ticket events for this organisation (admin only)",
+    summary="SSE stream of the ticket events of the caller's desks (support staff)",
 )
 def admin_stream(
     token: str = Query(..., description="Stream token from POST /admin/stream-token (EventSource cannot set headers)"),
     db: Session = Depends(get_db),
 ) -> StreamingResponse:
-    """Server-Sent Events feed of this org's ticket events (admins only).
+    """Server-Sent Events feed of ticket events for support staff.
 
     Accepts only the 60-second stream token, never a session token: this value
     sits in the URL and so in access logs.
@@ -1006,9 +1212,7 @@ def admin_stream(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail={"error": "User not found", "code": "USER_NOT_FOUND"},
         )
-    _require_admin(user)  # raises 403 if role != "admin"
-    if not user.org_id:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail={"code": "NO_ORG"})
+    _staff_desks(db, user)  # 403 for everyone else
     org_id: str = user.org_id
 
     # Only stream events created from now on — skip the backlog already persisted.
@@ -1021,7 +1225,7 @@ def admin_stream(
     )
 
     return StreamingResponse(
-        _sse_event_stream(org_id, start_after_id),
+        _sse_event_stream(org_id, start_after_id, user.id),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )

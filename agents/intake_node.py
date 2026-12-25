@@ -133,7 +133,7 @@ def _clean_vision_text(text: str) -> str:
 # ── Entity extraction ─────────────────────────────────────────────────────────
 
 
-def _extract_entities(text: str) -> dict[str, str]:
+def extract_entities(text: str) -> dict[str, str]:
     """Extract structured entities from ticket text using regex patterns.
 
     Extracts username (email address), date (first date or range), and
@@ -164,9 +164,11 @@ def _extract_entities(text: str) -> dict[str, str]:
                 a.isoformat() if a == b else f"{a.isoformat()} to {b.isoformat()}" for a, b in periods
             )
     entities["leave_type"] = _leave_type(text)
-    res = _RESOURCE_RE.search(text)
-    if res:
-        entities["resource"] = res.group("r").strip(" ,")
+    for pattern in (_RESOURCE_RE, _RESOURCE_BEFORE_RE):
+        named = [m.group("r").strip(" ,") for m in pattern.finditer(text)]
+        if thing := next((n for n in named if names_a_thing(n)), None):
+            entities["resource"] = thing
+            break
 
     text_lower = text.lower()
     for sw in sorted(_KNOWN_SOFTWARE):  # sorted for deterministic first-match
@@ -257,6 +259,23 @@ _RESOURCE_RE: re.Pattern[str] = re.compile(
     r"(?=,?\s+(?:for|so|because|as|since|by|to|in\s+order|please|asap|today|tomorrow)\b|[.;!?]|$)",
     re.IGNORECASE,
 )
+
+
+# "I need VPN access" → "VPN"
+_RESOURCE_BEFORE_RE: re.Pattern[str] = re.compile(
+    r"\b(?:need|want|get|have|request|give\s+me|grant\s+me|like)\s+(?:the\s+|an?\s+|my\s+|some\s+)?"
+    r"(?P<r>[A-Za-z0-9][\w&.'\- ]{0,60}?)\s+access\b", re.IGNORECASE)
+# Words that say nothing about which system is meant.
+_NO_NAME: frozenset[str] = frozenset(
+    "a an the my our your their some any more new other another this that it them these those of to in on for and or "
+    "system systems software program programs app apps application applications tool tools folder folders file files "
+    "something anything stuff things access read write only full remote temporary urgent immediate please work "
+    "have get be given need want".split())
+
+
+def names_a_thing(name: str) -> bool:
+    """False for "a new system": the employee hasn't said which one."""
+    return any(w not in _NO_NAME for w in re.findall(r"[\w&'-]+", name.lower()))
 
 
 # ── Date extraction ───────────────────────────────────────────────────────────
@@ -627,7 +646,7 @@ def intake_node(state: TicketState) -> TicketState:
         updates = {
             "created_at": state.get("created_at") or datetime.now(UTC),
             # An approved request is carried out exactly as the approver saw it.
-            "entities": state.get("entities") or _extract_entities(resume_text),
+            "entities": state.get("entities") or extract_entities(resume_text),
             "priority": state.get("priority") or _assign_priority(state["category"], resume_text),
             "status": "retrieving",
         }
@@ -679,7 +698,7 @@ def intake_node(state: TicketState) -> TicketState:
     confidence = apply_injection_guard(raw_text, apply_injection_guard(classify_text, raw_confidence))
 
     # ── Entities + priority ───────────────────────────────────────────────────
-    entities = _extract_entities(classify_text)
+    entities = extract_entities(classify_text)
     priority = _assign_priority(category, classify_text)
 
     updates: dict = {

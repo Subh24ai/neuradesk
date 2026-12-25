@@ -93,6 +93,7 @@ def co(override_db, db_engine, monkeypatch):
          patch("agents.knowledge_node.get_retriever", return_value=retriever), \
          patch("agents.action_node._post_enterprise", new_callable=AsyncMock, return_value={"success": True}) as company.post, \
          patch("api.approvals.send_notice", side_effect=lambda *a: company.mails.append(a)), \
+         patch("api.resume.send_notice", side_effect=lambda *a: company.mails.append(a)), \
          patch("api.approvals.send_escalation_alert", side_effect=lambda *a: company.mails.append(a)), \
          patch.object(main_mod, "send_ticket_notification"):
         yield company

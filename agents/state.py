@@ -41,11 +41,13 @@ class TicketState(TypedDict):
     retrieved_chunks: list[RetrievedChunk] | None
     resolution_template: str | None
     kb_grounded: bool | None             # True when a KB passage cleared the relevance threshold
+    kb_gap: bool | None                  # a question was asked and the documents have no answer
 
     # ── Action node output ────────────────────────────────────────────────
     action_taken: str | None             # e.g. "password_reset_executed"
     action_result: dict[str, Any] | None # raw API response
     action_confirmed: bool | None        # explicit confirmation for destructive ops
+    action_failed: bool | None           # the IT/HR system didn't carry it out; it can be tried again
     resolution: str | None              # human-readable resolution summary
 
     # ── Escalation node output ────────────────────────────────────────────
@@ -61,13 +63,18 @@ class TicketState(TypedDict):
     org_api_url: str | None          # per-org enterprise API base URL override
     org_api_secret: str | None       # its password, ENCRYPTED (state is traced); see core.secretbox
     support_email: str | None        # support team email for escalation alerts
+    hr_support_email: str | None     # the same for HR tickets
     user_email: str | None           # submitting user's email for notifications
     slack_webhook_url: str | None    # org Slack webhook, ENCRYPTED; see core.secretbox
     # {"possible", "leave_days", "access"}: who could approve and what needs nobody's approval.
     # {"granted_by": name}: approved, carry it out. Missing: nothing is approved.
     approval: dict[str, Any] | None
 
+    # ── Going on with an earlier run (see api/resume.py) ──────────────────
+    details_asked: int | None        # how often the employee was asked for a missing detail
+    retry: bool | None               # a failed action is being tried again; people were told already
+
     # ── Graph control ─────────────────────────────────────────────────────
-    status: Literal["triaging", "retrieving", "acting", "resolved", "escalated", "awaiting_confirmation", "awaiting_approval"]
+    status: Literal["triaging", "retrieving", "acting", "resolved", "escalated", "awaiting_confirmation", "awaiting_approval", "awaiting_details"]
     error: str | None
     trace_url: str | None
