@@ -22,8 +22,13 @@ def _split_long(paragraph: str, max_chars: int) -> list[str]:
     buf = ""
     for sentence in _SENTENCE_END.split(paragraph):
         while len(sentence) > max_chars:  # a single run-on "sentence" (e.g. PDF text)
-            pieces.append(sentence[:max_chars])
-            sentence = sentence[max_chars:]
+            if buf:  # what came before it stays before it
+                pieces.append(buf)
+                buf = ""
+            space = sentence.rfind(" ", 1, max_chars + 1)
+            cut = space if space > 0 else max_chars  # between words where possible
+            pieces.append(sentence[:cut])
+            sentence = sentence[cut:].lstrip()
         if buf and len(buf) + 1 + len(sentence) > max_chars:
             pieces.append(buf)
             buf = sentence
@@ -32,6 +37,12 @@ def _split_long(paragraph: str, max_chars: int) -> list[str]:
     if buf:
         pieces.append(buf)
     return pieces
+
+
+def split_text(text: str, max_chars: int) -> list[str]:
+    """Split a text into sections of at most ``max_chars``, at sentence ends where possible."""
+    clean = " ".join(text.split())
+    return [p for p in _split_long(clean, max_chars) if p.strip()]
 
 
 def chunk_text(text: str, max_chars: int = _MAX_CHUNK_CHARS) -> list[str]:
