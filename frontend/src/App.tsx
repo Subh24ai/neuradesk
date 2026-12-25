@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import Profile from './components/Profile'
-import AdminDashboard, { ADMIN_SECTIONS, type AdminSection } from './components/AdminDashboard'
+import AdminDashboard, { sectionsFor, type AdminSection } from './components/AdminDashboard'
 import AgentTimeline from './components/AgentTimeline'
 import Approvals, { type ApprovalList } from './components/Approvals'
 import { NeedsActionBanner, RecentTickets, WhatHappens } from './components/HomePanels'
@@ -9,7 +9,7 @@ import TicketForm, { clearDraft } from './components/TicketForm'
 import TicketHistory from './components/TicketHistory'
 import { Avatar, Count, Icon, Logo, type IconName } from './components/ui'
 import { api } from './lib/api'
-import type { Actions } from './lib/tickets'
+import { isStaff, type Actions } from './lib/tickets'
 import { authFromToken, clearAuth, loadAuth, minutesLeft, saveAuth, type Auth } from './lib/auth'
 import { go, useRoute } from './lib/route'
 import { SESSION_ENDED_EVENT, type SessionEndReason } from './lib/session'
@@ -113,7 +113,7 @@ export default function App() {
       const mine = await api<ApprovalList>('/approvals', token)
       if (stopped) return
       if (mine.ok) setToApprove(mine.data.is_approver ? mine.data.waiting.length : null)
-      if (me.data.role !== 'admin') { setToReview(0); return }
+      if (!isStaff(me.data.role)) { setToReview(0); return }
       const stats = await api<{ escalated: number }>('/admin/stats', token)
       if (!stopped && stats.ok) setToReview(stats.data.escalated)
     }
@@ -194,13 +194,14 @@ export default function App() {
     go('/')
   }
 
-  const isAdmin = auth?.role === 'admin'
+  const staff = isStaff(auth?.role)
+  const sections = sectionsFor(auth?.role ?? '')
   const wanted: View = isView(route[0]) ? route[0] : route[0] === 'account' ? 'profile' : 'new'
-  const view: View = (wanted === 'admin' && !isAdmin) || (wanted === 'request' && !route[1]) ? 'new' : wanted
-  const section: AdminSection = ADMIN_SECTIONS.find((s) => s.key === route[1])?.key ?? 'overview'
+  const view: View = (wanted === 'admin' && !staff) || (wanted === 'request' && !route[1]) ? 'new' : wanted
+  const section: AdminSection = sections.find((s) => s.key === route[1])?.key ?? 'overview'
   const title = {
     new: 'New request', request: 'Your request', tickets: 'My tickets', approvals: 'Approvals', profile: 'My profile',
-    admin: ADMIN_SECTIONS.find((s) => s.key === section)!.label,
+    admin: sections.find((s) => s.key === section)!.label,
   }[view]
 
   // A new page starts at the top, names itself in the tab, and takes the keyboard focus.
@@ -239,10 +240,10 @@ export default function App() {
         </a>
         <nav aria-label="Main" className="flex-1 space-y-1 overflow-y-auto px-3">
           {nav.map((n) => <NavLink key={n.view} {...n} active={view === n.view} />)}
-          {isAdmin && (
+          {staff && (
             <>
               <p className="px-3 pb-1 pt-6 text-sm text-white/60">Run the helpdesk</p>
-              {ADMIN_SECTIONS.map((s) => (
+              {sections.map((s) => (
                 <NavLink key={s.key} href={`#/admin/${s.key}`} icon={s.icon} label={s.label}
                   active={view === 'admin' && section === s.key} count={s.key === 'overview' ? toReview : undefined} />
               ))}
@@ -288,7 +289,7 @@ export default function App() {
             <AgentTimeline key={route[1]} ticketId={route[1]} token={auth.token} sentText={sent?.id === route[1] ? sent.text : undefined}
               onNew={startWith} onToast={notify} />
           ) : view === 'admin' ? (
-            <AdminDashboard token={auth.token} section={section} filter={route[2]} currentUserId={auth.userId} onToast={notify} onReviewCount={setToReview} />
+            <AdminDashboard token={auth.token} section={section} role={auth.role} filter={route[2]} currentUserId={auth.userId} onToast={notify} onReviewCount={setToReview} />
           ) : view === 'approvals' ? (
             <Approvals token={auth.token} onToast={notify} onCount={setToApprove} />
           ) : view === 'tickets' ? (
@@ -318,7 +319,7 @@ export default function App() {
         {/* Phone tab bar */}
         <nav aria-label="Main" className="pb-safe fixed inset-x-0 bottom-0 z-20 flex border-t border-line bg-white lg:hidden">
           {[...nav,
-            ...(isAdmin ? [{ view: 'admin' as View, href: '#/admin/overview', label: 'Admin', short: 'Admin', icon: 'shield' as IconName, count: toReview }] : []),
+            ...(staff ? [{ view: 'admin' as View, href: '#/admin/overview', label: 'Run the helpdesk', short: 'Helpdesk', icon: 'shield' as IconName, count: toReview }] : []),
             { view: 'profile' as View, href: '#/profile', label: 'My profile', short: 'Profile', icon: 'person' as IconName, count: 0 },
           ].map((n) => (
             <a key={n.view} href={n.href} aria-label={n.label} aria-current={view === n.view ? 'page' : undefined}

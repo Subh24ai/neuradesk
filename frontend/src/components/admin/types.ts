@@ -20,6 +20,9 @@ export interface TicketRow {
   due_at: string | null
   overdue: boolean
   helpful: boolean | null
+  desk: string
+  /** An action failed and can be tried again. */
+  can_retry: boolean
   approval: Approval | null
 }
 
@@ -35,10 +38,15 @@ export interface Stats {
   awaiting_confirmation: number
   cancelled: number
   awaiting_approval: number
+  awaiting_details: number
   rejected: number
   overdue: number
   /** Assigned to the signed-in admin and still open. */
   mine: number
+  /** Questions the documents didn't answer. */
+  gaps: number
+  /** The teams whose tickets this person sees. */
+  desks: string[]
   /** Answers to "Did this solve it?". */
   feedback: { yes: number; no: number; by_category: { category: string; yes: number; no: number }[] }
 }
@@ -54,6 +62,9 @@ export interface Member {
   is_active?: boolean
   created_at: string
 }
+
+/** Someone a ticket can be given to. */
+export interface Staff { id: string; name: string; desks: string[] }
 
 export const nameOf = (m: Member) => [m.first_name, m.last_name].filter(Boolean).join(' ') || m.email
 

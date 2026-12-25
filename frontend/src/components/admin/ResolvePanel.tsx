@@ -4,15 +4,17 @@ import { api } from '../../lib/api'
 import { categoryLabel, statusMeta } from '../../lib/tickets'
 import { relativeTime } from '../../lib/time'
 import { Button, Notice, buttonClass } from '../ui'
-import { nameOf, type Member, type TicketRow } from './types'
+import ArticleForm from './ArticleForm'
+import Sorting from './Sorting'
+import type { Staff, TicketRow } from './types'
 
-interface Comment { id: string; content: string; is_admin_note: boolean; created_at: string }
+interface Comment { id: string; content: string; is_admin_note: boolean; kind: string; author: string | null; created_at: string }
 
 const APPROVAL = { pending: 'Waiting for', approved: 'Approved by', rejected: 'Rejected by', expired: 'Not decided in time by', cancelled: 'Cancelled. It was with' }
 
 /** Everything a support person needs for one ticket: what was found, reply, messages. */
-export default function ResolvePanel({ ticket: t, admins, token, onDone, onChanged, onToast }: {
-  ticket: TicketRow; admins: Member[]; token: string; onDone: () => void; onChanged: () => void; onToast: Notify
+export default function ResolvePanel({ ticket: t, staff, desks, knownTeams, token, onDone, onChanged, onToast }: {
+  ticket: TicketRow; staff: Staff[]; desks: string[]; knownTeams: string[]; token: string; onDone: () => void; onChanged: () => void; onToast: Notify
 }) {
   const [reply, setReply] = useState(t.admin_note ?? '')
   const [saving, setSaving] = useState<string | null>(null)
@@ -25,7 +27,12 @@ export default function ResolvePanel({ ticket: t, admins, token, onDone, onChang
   const [posting, setPosting] = useState(false)
   const [assignee, setAssignee] = useState(t.assigned_to ?? '')
   const [assigning, setAssigning] = useState(false)
+  const [internal, setInternal] = useState(false)
+  const [retrying, setRetrying] = useState(false)
+  const [writing, setWriting] = useState(false)
   const path = `/admin/tickets/${t.ticket_id}`
+  const people = staff.filter((s) => s.desks.includes(t.desk))
+  const settled = ['escalated', 'resolved', 'failed', 'cancelled', 'rejected'].includes(t.status)
   const confirmed = !statusMeta(t.status).inProgress
 
   useEffect(() => {
@@ -48,6 +55,15 @@ export default function ResolvePanel({ ticket: t, admins, token, onDone, onChang
     onDone()
   }
 
+  async function retry() {
+    setRetrying(true)
+    const r = await api(`${path}/retry`, token, { method: 'POST', fallback: 'It could not be tried again.' })
+    setRetrying(false)
+    if (!r.ok) { onToast(r.error, 'error'); return }
+    onToast('Trying again. The result will show on this ticket.', 'success')
+    onDone()
+  }
+
   async function assign(id: string) {
     const before = assignee
     setAssignee(id)
@@ -55,15 +71,15 @@ export default function ResolvePanel({ ticket: t, admins, token, onDone, onChang
     const r = await api(`${path}/assignee`, token, { method: 'PUT', json: { user_id: id || null }, fallback: 'The ticket could not be assigned.' })
     setAssigning(false)
     if (!r.ok) { setAssignee(before); onToast(r.error, 'error'); return }
-    const person = admins.find((a) => a.id === id)
-    onToast(person ? `Assigned to ${nameOf(person)}.` : 'Assigned to nobody.', 'success')
+    const person = people.find((a) => a.id === id)
+    onToast(person ? `Assigned to ${person.name}.` : 'Assigned to nobody.', 'success')
     onChanged()
   }
 
   async function post() {
     if (!message.trim() || posting) return
     setPosting(true)
-    const r = await api<Comment>(`${path}/comments`, token, { method: 'POST', json: { content: message.trim() }, fallback: 'The message could not be sent.' })
+    const r = await api<Comment>(`${path}/comments`, token, { method: 'POST', json: { content: message.trim(), internal }, fallback: internal ? 'The note could not be saved.' : 'The message could not be sent.' })
     setPosting(false)
     if (!r.ok) { onToast(r.error, 'error'); return }
     setComments((p) => [...p, r.data])
@@ -74,6 +90,11 @@ export default function ResolvePanel({ ticket: t, admins, token, onDone, onChang
   return (
     <div className="reveal grid gap-x-10 gap-y-6 px-5 pb-6 pt-3 sm:px-6 lg:grid-cols-[minmax(0,1fr)_280px]">
       <div className="min-w-0 space-y-6">
+        {t.can_retry && (
+          <Notice tone="you" action={<Button variant="secondary" small icon="refresh" busy={retrying} disabled={saving !== null} onClick={retry}>Try again</Button>}>
+            {t.approval ? `${t.approval.summary}: your IT/HR system didn’t carry this out.` : `${categoryLabel(t.category)}: your IT/HR system didn’t carry this out.`} If it works now, the employee is told.
+          </Notice>
+        )}
         {t.status === 'awaiting_approval' ? (
           <Notice tone="you" action={<a href="#/approvals" className={buttonClass('secondary', true)}>Open approvals</a>}>
             This request waits for approval. Nothing happens until someone decides.
@@ -88,25 +109,39 @@ export default function ResolvePanel({ ticket: t, admins, token, onDone, onChang
             {confirmed && t.status !== 'escalated' && (
               <Button variant="secondary" busy={saving === 'escalated'} disabled={saving !== null} onClick={() => update('escalated')}>Move to your team</Button>
             )}
+            {t.status === 'resolved' && !writing && <Button variant="quiet" icon="book" onClick={() => setWriting(true)}>Save as article</Button>}
           </div>
+          {writing && (
+            <div className="mt-4">
+              <ArticleForm ticketId={t.ticket_id} question={t.raw_text ?? ''} reply={t.resolution ?? ''} token={token} knownTeams={knownTeams}
+                onSaved={() => { setWriting(false); onChanged() }} onCancel={() => setWriting(false)} onToast={onToast} />
+            </div>
+          )}
         </div>}
 
-        <section aria-label="Messages" className="border-t border-line pt-5">
-          <h3 className="text-sm font-semibold">Messages</h3>
-          <p className="text-sm text-ink-mute">Ask or share something without closing the ticket. The employee can read these.</p>
+        <section aria-label="Messages and notes" className="border-t border-line pt-5">
+          <h3 className="text-sm font-semibold">Messages and private notes</h3>
+          <p className="text-sm text-ink-mute">The employee reads messages. Private notes are only for your team.</p>
           {comments.length > 0 && (
             <ul className="mt-3 space-y-2">
               {comments.map((c) => (
-                <li key={c.id} className={`rounded-lg px-4 py-2.5 ${c.is_admin_note ? 'bg-person-50' : 'bg-brass-50'}`}>
-                  <p className="text-sm text-ink-mute"><span className="font-semibold text-ink-soft">{c.is_admin_note ? 'Your team' : 'Employee'}</span>, {relativeTime(c.created_at)}</p>
+                <li key={c.id} className={`rounded-lg px-4 py-2.5 ${c.kind === 'internal' ? 'border border-dashed border-line-strong bg-white' : c.is_admin_note ? 'bg-person-50' : 'bg-brass-50'}`}>
+                  <p className="text-sm text-ink-mute"><span className="font-semibold text-ink-soft">{c.author ?? 'Employee'}</span>{c.kind === 'internal' && ' (private note)'}, {relativeTime(c.created_at)}</p>
                   <p className="mt-0.5 whitespace-pre-line break-words">{c.content}</p>
                 </li>
               ))}
             </ul>
           )}
-          <form className="mt-3 flex gap-2" onSubmit={(e) => { e.preventDefault(); post() }}>
-            <input type="text" value={message} maxLength={2000} onChange={(e) => setMessage(e.target.value)} aria-label="Message to the employee" placeholder="Write a message" className="field min-w-0 flex-1" />
-            <Button type="submit" variant="secondary" busy={posting} disabled={!message.trim()}>Send</Button>
+          <form className="mt-3" onSubmit={(e) => { e.preventDefault(); post() }}>
+            <div className="flex gap-2">
+              <input type="text" value={message} maxLength={2000} onChange={(e) => setMessage(e.target.value)} aria-label={internal ? 'Private note for your team' : 'Message to the employee'}
+                placeholder={internal ? 'Write a note only your team can read' : 'Write a message to the employee'} className={`field min-w-0 flex-1 ${internal ? '!border-dashed' : ''}`} />
+              <Button type="submit" variant="secondary" busy={posting} disabled={!message.trim()}>{internal ? 'Save note' : 'Send'}</Button>
+            </div>
+            <label className="mt-2 inline-flex min-h-[32px] items-center gap-2 text-sm font-medium">
+              <input type="checkbox" checked={internal} disabled={posting} onChange={(e) => setInternal(e.target.checked)} className="h-4 w-4 accent-brand-600" />
+              Private note
+            </label>
           </form>
         </section>
       </div>
@@ -117,8 +152,8 @@ export default function ResolvePanel({ ticket: t, admins, token, onDone, onChang
           <dd>
             <select id={`assignee-${t.ticket_id}`} value={assignee} disabled={assigning} onChange={(e) => assign(e.target.value)} className="field">
               <option value="">Nobody</option>
-              {assignee && !admins.some((a) => a.id === assignee) && <option value={assignee}>{t.assigned_to_name ?? 'Someone else'}</option>}
-              {admins.map((a) => <option key={a.id} value={a.id}>{nameOf(a)}</option>)}
+              {assignee && !people.some((a) => a.id === assignee) && <option value={assignee}>{t.assigned_to_name ?? 'Someone else'}</option>}
+              {people.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
             </select>
           </dd>
         </div>
@@ -129,11 +164,13 @@ export default function ResolvePanel({ ticket: t, admins, token, onDone, onChang
           </div>
         )}
         {t.helpful !== null && <div><dt className="font-semibold">Did this solve it?</dt><dd className="text-ink-soft">The employee said {t.helpful ? 'yes' : 'no'}.</dd></div>}
-        <div>
-          <dt className="font-semibold">NeuraDesk thinks this is</dt>
-          <dd className="text-ink-soft">{categoryLabel(t.category) ?? 'Not sorted'}{t.confidence != null && ` (${Math.round(t.confidence * 100)}% sure)`}</dd>
-        </div>
-        {t.escalation_reason && t.status !== 'awaiting_approval' && <div><dt className="font-semibold">Why it needs a person</dt><dd className="text-ink-soft">{t.escalation_reason}</dd></div>}
+        {settled ? <Sorting ticket={t} token={token} desks={desks} onChanged={onChanged} onMoved={onDone} onToast={onToast} /> : (
+          <div>
+            <dt className="font-semibold">NeuraDesk thinks this is</dt>
+            <dd className="text-ink-soft">{categoryLabel(t.category) ?? 'Not sorted'}{t.confidence != null && ` (${Math.round(t.confidence * 100)}% sure)`}</dd>
+          </div>
+        )}
+        {t.escalation_reason && t.status !== 'awaiting_approval' && <div><dt className="font-semibold">{t.status === 'awaiting_details' ? 'What we asked the employee' : 'Why it needs a person'}</dt><dd className="text-ink-soft">{t.escalation_reason}</dd></div>}
         {t.resolution && (
           <div>
             <dt className="font-semibold">{t.status === 'escalated' && t.helpful === false ? 'Earlier answer, which didn’t help' : t.status === 'escalated' ? 'Draft answer, not shown to the employee' : 'Current reply'}</dt>

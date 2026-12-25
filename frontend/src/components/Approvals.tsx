@@ -48,7 +48,7 @@ function Waiting({ a, token, onDecided, onToast }: { a: Item; token: string; onD
       <p className="mt-1 flex flex-wrap gap-x-4 gap-y-0.5 text-sm text-ink-mute">
         <span>{a.requester_name}{a.requester_name !== a.requester_email && ` (${a.requester_email})`}</span>
         <span>Asked {relativeTime(a.created_at)}</span>
-        <span>Sent to {a.sent_to === 'Any admin' ? 'any admin' : a.sent_to}</span>
+        <span>Sent to {a.sent_to}</span>
         <span>Passed on {relativeTime(a.expires_at)}</span>
       </p>
       <blockquote className="mt-3 max-w-[68ch] whitespace-pre-line break-words border-l-2 border-line pl-4 text-ink-soft">{a.request_text}</blockquote>

@@ -1,9 +1,17 @@
 import { useState, type FormEvent } from 'react'
 import type { Notify } from '../../App'
 import { api } from '../../lib/api'
+import { ROLE_LABEL } from '../../lib/tickets'
 import { relativeTime } from '../../lib/time'
 import { Avatar, Button, ConfirmButton, CopyButton, Field } from '../ui'
 import { nameOf, type Invite, type Member } from './types'
+
+const ROLES: [string, string][] = [
+  ['member', 'Sends requests and sees their own tickets.'],
+  ['it_support', 'Answers IT tickets.'],
+  ['hr_support', 'Answers HR tickets and approves leave. Admins then no longer see HR tickets.'],
+  ['admin', 'Answers tickets and manages people, documents and settings.'],
+]
 
 function MemberRow({ m, members, isSelf, token, onToast, onChanged }: {
   m: Member; members: Member[]; isSelf: boolean; token: string; onToast: Notify; onChanged: () => void
@@ -11,6 +19,7 @@ function MemberRow({ m, members, isSelf, token, onToast, onChanged }: {
   const [busy, setBusy] = useState(false)
   const [team, setTeam] = useState<string | null>(null)
   const [choosing, setChoosing] = useState(false)
+  const [changingRole, setChangingRole] = useState(false)
   const manager = members.find((x) => x.id === m.manager_id)
   const active = m.is_active !== false
   const name = [m.first_name, m.last_name].filter(Boolean).join(' ')
@@ -24,6 +33,7 @@ function MemberRow({ m, members, isSelf, token, onToast, onChanged }: {
     onToast(done, 'success')
     setTeam(null)
     setChoosing(false)
+    setChangingRole(false)
     onChanged()
   }
 
@@ -44,7 +54,7 @@ function MemberRow({ m, members, isSelf, token, onToast, onChanged }: {
             <p className="truncate text-sm text-ink-mute">{name ? m.email : `Joined ${relativeTime(m.created_at)}`}</p>
           </div>
         </div>
-        <p className="w-full pl-[54px] text-sm sm:w-20 sm:pl-0 font-semibold text-ink-soft">{active ? (m.role === 'admin' ? 'Admin' : 'Member') : 'Deactivated'}</p>
+        <p className="w-full pl-[54px] text-sm sm:w-20 sm:pl-0 font-semibold text-ink-soft">{active ? ROLE_LABEL[m.role] : 'Deactivated'}</p>
         <div className="flex flex-wrap items-center gap-2 pl-[42px] sm:w-[370px] xl:w-[490px] sm:justify-end sm:pl-0">
           {active ? (
             <>
@@ -60,10 +70,7 @@ function MemberRow({ m, members, isSelf, token, onToast, onChanged }: {
               )}
               {!isSelf && (
                 <>
-                  <Button variant="secondary" small disabled={busy}
-                    onClick={() => update({ role: m.role === 'admin' ? 'member' : 'admin' }, m.role === 'admin' ? `${who} is now a member.` : `${who} is now an admin.`)}>
-                    {m.role === 'admin' ? 'Make member' : 'Make admin'}
-                  </Button>
+                  {!changingRole && <Button variant="secondary" small disabled={busy} onClick={() => setChangingRole(true)}>Change role</Button>}
                   <ConfirmButton label="Deactivate" ariaLabel={`Deactivate ${who}`} question={`Sign ${m.first_name || 'them'} out and block access?`} confirmLabel="Deactivate" busy={busy}
                     onConfirm={() => update({ is_active: false }, `${who} was deactivated and signed out.`)} />
                 </>
@@ -72,6 +79,20 @@ function MemberRow({ m, members, isSelf, token, onToast, onChanged }: {
           ) : !isSelf && <Button variant="secondary" small busy={busy} onClick={() => update({ is_active: true }, `${who} can sign in again.`)}>Reactivate</Button>}
         </div>
       </div>
+      {active && changingRole && (
+        <fieldset className="reveal mt-3 sm:pl-[54px]" disabled={busy}>
+          <legend className="mb-1.5 text-sm font-semibold">What can {who} do?</legend>
+          <div className="space-y-1.5">
+            {ROLES.map(([role, hint]) => (
+              <label key={role} className="flex items-start gap-2.5 text-sm">
+                <input type="radio" name={`role-${m.id}`} checked={m.role === role} onChange={() => update({ role }, `${who}: ${ROLE_LABEL[role]}.`)} className="mt-0.5 h-4 w-4 accent-brand-600" />
+                <span><span className="font-semibold">{ROLE_LABEL[role]}.</span> <span className="text-ink-mute">{hint}</span></span>
+              </label>
+            ))}
+          </div>
+          <Button variant="quiet" small className="mt-2" onClick={() => setChangingRole(false)}>Close</Button>
+        </fieldset>
+      )}
       {active && choosing && (
         <div className="reveal mt-3 flex flex-wrap items-end gap-2 sm:pl-[54px]">
           <div className="min-w-0 basis-full sm:max-w-[320px] sm:flex-1 sm:basis-0">
@@ -79,9 +100,9 @@ function MemberRow({ m, members, isSelf, token, onToast, onChanged }: {
             <select id={`manager-${m.id}`} value={manager?.id ?? ''} disabled={busy} className="field"
               onChange={(e) => {
                 const next = members.find((x) => x.id === e.target.value)
-                update({ manager_id: next?.id ?? null }, next ? `${nameOf(next)} now approves requests from ${who}.` : `Admins now approve requests from ${who}.`)
+                update({ manager_id: next?.id ?? null }, next ? `${nameOf(next)} now approves requests from ${who}.` : `Requests from ${who} no longer go to a manager.`)
               }}>
-              <option value="">Any admin</option>
+              <option value="">Nobody in particular (HR support or admins)</option>
               {members.filter((x) => x.id !== m.id && (x.is_active !== false || x.id === m.manager_id)).map((x) => <option key={x.id} value={x.id}>{nameOf(x)}</option>)}
             </select>
           </div>

@@ -8,6 +8,7 @@ export type TicketStatus =
   | 'processing'
   | 'awaiting_confirmation'
   | 'awaiting_approval'
+  | 'awaiting_details'
   | 'resolved'
   | 'escalated'
   | 'failed'
@@ -59,6 +60,7 @@ export const STATUS_META: Record<TicketStatus, StatusMeta> = {
   pending: { label: 'Queued', tone: 'working', inProgress: true },
   processing: { label: 'Working on it', tone: 'working', inProgress: true },
   awaiting_confirmation: { label: 'Needs your OK', tone: 'you', needsAction: true },
+  awaiting_details: { label: 'Needs your answer', tone: 'you', needsAction: true },
   awaiting_approval: { label: 'Waiting for approval', tone: 'person', waitsForPerson: true },
   resolved: { label: 'Resolved', tone: 'done' },
   escalated: { label: 'With support team', tone: 'person', waitsForPerson: true },
@@ -85,10 +87,20 @@ export const CATEGORY_LABEL: Record<string, string> = {
 
 /** Support teams as people know them; the server uses short codes. */
 const TEAM_LABEL: Record<string, string> = {
+  'hr-support': 'HR team',
   'sre-oncall': 'On-call engineers',
   'tier-2-support': 'Second-line support',
   'tier-1-support': 'First-line support',
 }
+
+export const DESK_LABEL: Record<string, string> = { it: 'IT', hr: 'HR' }
+
+export const PRIORITY_LABEL: Record<string, string> = { CRITICAL: 'Critical', HIGH: 'High', MEDIUM: 'Medium', LOW: 'Low' }
+
+export const ROLE_LABEL: Record<string, string> = { member: 'Member', it_support: 'IT support', hr_support: 'HR support', admin: 'Admin' }
+
+/** Answers tickets of at least one team. */
+export const isStaff = (role: string | undefined) => role === 'admin' || role === 'it_support' || role === 'hr_support'
 
 export const teamLabel = (group: string | null | undefined) =>
   group ? (TEAM_LABEL[group] ?? group) : TEAM_LABEL['tier-1-support']
@@ -105,6 +117,13 @@ export async function decideTicket(ticketId: string, token: string, decision: De
   // session guard sign the person out now, not at their next click.
   if (r.ok && r.data.status === 'resolved' && ['account_lock', 'account_delete'].includes(r.data.category ?? '')) await api('/auth/me', token)
   return r
+}
+
+/** Answer NeuraDesk's question; the request then goes on by itself. */
+export async function answerQuestion(ticketId: string, token: string, text: string): Promise<ApiResult<TicketSummary>> {
+  const sent = await api(`/tickets/${ticketId}/comments`, token, { method: 'POST', json: { content: text }, fallback: 'Your answer could not be sent.' })
+  if (!sent.ok) return sent as ApiResult<TicketSummary>
+  return api<TicketSummary>(`/tickets/${ticketId}`, token)
 }
 
 /** Are requests carried out for this organisation: for real, simulated, or by a person. */

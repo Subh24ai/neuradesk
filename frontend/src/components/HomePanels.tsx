@@ -8,19 +8,19 @@ const REFRESH_MS = 5000
 
 interface TicketList { tickets: TicketSummary[]; total: number }
 
-/** Shown while a request waits for this person's OK. */
+/** Shown while a request waits for this person's OK or answer. */
 export function NeedsActionBanner({ token }: { token: string }) {
   const [count, setCount] = useState(0)
   useEffect(() => {
     let stopped = false
-    api<TicketList>('/tickets/?status=awaiting_confirmation&limit=1', token).then((r) => { if (!stopped && r.ok) setCount(r.data.total) })
+    api<TicketList>('/tickets/?status=awaiting_confirmation,awaiting_details&limit=1', token).then((r) => { if (!stopped && r.ok) setCount(r.data.total) })
     return () => { stopped = true }
   }, [token])
   if (count === 0) return null
   return (
     <div className="mb-8">
       <Notice tone="you" action={<a href="#/tickets/status/action" className={buttonClass('secondary', true)}>Review</a>}>
-        <strong className="font-semibold">{count === 1 ? 'One request needs' : `${count} requests need`} your OK.</strong> Nothing has been changed yet.
+        <strong className="font-semibold">{count === 1 ? 'One request waits' : `${count} requests wait`} for you.</strong> Nothing has been changed yet.
       </Notice>
     </div>
   )
@@ -78,7 +78,7 @@ export function RecentTickets({ token }: { token: string }) {
 
 const AUTOMATIC = [
   ['Done straight away', 'Password resets, outage reports, and questions your organisation’s documents answer.'],
-  ['After approval', 'Leave and access, once your manager or an admin says yes. Your organisation may let some through.'],
+  ['After approval', 'Leave and access, once your manager, HR or an admin says yes. Your organisation may let some through.'],
   ['Only with your OK', 'Removing access, or locking or deleting an account.'],
   ['Passed to a person', 'Anything we’re unsure about, with everything we found.'],
 ]

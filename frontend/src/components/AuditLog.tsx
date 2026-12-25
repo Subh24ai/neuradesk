@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { api } from '../lib/api'
-import { CATEGORY_LABEL, statusMeta } from '../lib/tickets'
+import { CATEGORY_LABEL, DESK_LABEL, PRIORITY_LABEL, ROLE_LABEL, statusMeta } from '../lib/tickets'
 import { audienceLabel, type Audience } from './AudiencePicker'
 import { Button, Empty, Loading, Notice, Pager, SearchBox } from './ui'
 
@@ -52,7 +52,7 @@ function describe(e: AuditEvent): string {
     case 'invite_code.regenerated': return 'replaced the organisation’s invite code'
     case 'invite.created': return `created an invite${e.target ? ` (${e.target})` : ''}`
     case 'invite.revoked': return `withdrew an invite${e.target ? ` (${e.target})` : ''}`
-    case 'member.role': return `made ${who} ${d.after === 'admin' ? 'an admin' : 'a member'}`
+    case 'member.role': return `changed the role of ${who} to ${ROLE_LABEL[String(d.after)] ?? d.after}`
     case 'member.team': return d.after ? `put ${who} in team ${d.after}` : `removed ${who} from team ${d.before}`
     case 'member.manager': return d.after ? `made ${d.after} the manager of ${who}` : `removed ${d.before} as manager of ${who}`
     case 'member.access': return d.after === 'active' ? `reactivated ${who}` : `deactivated ${who}`
@@ -61,6 +61,10 @@ function describe(e: AuditEvent): string {
     case 'kb.deleted': return `deleted the document “${who}”`
     case 'ticket.updated': return `set a ticket from ${who} to ${statusMeta(String(d.status)).label.toLowerCase()}${d.replied ? ' and replied' : ''}`
     case 'ticket.comment': return `sent a message on a ticket from ${who}`
+    case 'ticket.note': return `wrote a private note on a ticket from ${who}`
+    case 'ticket.sorted': return `changed a ticket from ${who}: ${sorted(d)}`
+    case 'ticket.no_answer': return `closed a request from ${who}: our question wasn’t answered`
+    case 'action.retried': return `tried a request for ${who} again: ${request}`
     case 'ticket.assigned': return e.target ? `assigned a ticket to ${who}` : 'took a ticket away from its assignee'
     case 'ticket.reopened': return 'reopened their ticket'
     case 'ticket.overdue': return 'reminded the team of an overdue ticket'
@@ -68,7 +72,7 @@ function describe(e: AuditEvent): string {
     case 'approval.approved': return `approved a request from ${who}: ${request}`
     case 'approval.rejected': return `rejected a request from ${who}: ${request}`
     case 'approval.auto': return `let a request from ${who} through without approval, by your rules: ${request}`
-    case 'approval.passed_on': return 'passed a request to the admins: the manager didn’t decide in time'
+    case 'approval.passed_on': return 'passed a request on to HR or the admins: the manager didn’t decide in time'
     case 'approval.expired': return 'passed a request to the support team: nobody decided in time'
     case 'retention.deleted': return `deleted old data: ${[d.tickets && `${d.tickets} tickets`, d.screenshots && `${d.screenshots} screenshots`].filter(Boolean).join(' and ')}`
     case 'action.done': return `carried out a request for ${who}: ${request}`
@@ -76,6 +80,12 @@ function describe(e: AuditEvent): string {
     case 'action.cancelled': return `cancelled their request: ${request}`
     default: return e.action
   }
+}
+
+/** "kind to Leave, team to HR" */
+function sorted(d: Record<string, unknown>): string {
+  const names: [string, string, Record<string, string>][] = [['category', 'kind', CATEGORY_LABEL], ['priority', 'priority', PRIORITY_LABEL], ['desk', 'team', DESK_LABEL]]
+  return names.filter(([key]) => Array.isArray(d[key])).map(([key, label, words]) => { const to = String((d[key] as unknown[])[1]); return `${label} to ${words[to] ?? to}` }).join(', ')
 }
 
 function asAudience(d: Record<string, unknown>): Audience {

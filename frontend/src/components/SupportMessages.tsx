@@ -4,7 +4,7 @@ import { PERSON_REFRESH_MS, useRefresh } from '../lib/refresh'
 import { relativeTime } from '../lib/time'
 import { Button } from './ui'
 
-interface Message { id: string; content: string; is_admin_note: boolean; created_at: string }
+interface Message { id: string; content: string; is_admin_note: boolean; kind: string; created_at: string }
 
 /**
  * The messages between the employee and the support team. While `waiting` for the team,
@@ -41,7 +41,7 @@ export default function SupportMessages({ ticketId, token, waiting }: { ticketId
       <ul aria-live="polite" className="mt-2 space-y-2 empty:hidden">
         {messages.map((m) => (
           <li key={m.id} className={`rounded-lg px-4 py-3 ${m.is_admin_note ? 'bg-person-50' : 'bg-mist'}`}>
-            <p className="text-sm text-ink-mute"><span className="font-semibold text-ink-soft">{m.is_admin_note ? 'Support' : 'You'}</span>, {relativeTime(m.created_at)}</p>
+            <p className="text-sm text-ink-mute"><span className="font-semibold text-ink-soft">{m.kind === 'question' ? 'NeuraDesk' : m.is_admin_note ? 'Support' : 'You'}</span>, {relativeTime(m.created_at)}</p>
             <p className="mt-0.5 whitespace-pre-line break-words">{m.content}</p>
           </li>
         ))}

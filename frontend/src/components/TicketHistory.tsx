@@ -27,7 +27,7 @@ const REFRESH_MS = 4000
 
 const FILTERS: { key: string; label: string; statuses: string[] }[] = [
   { key: 'all', label: 'All', statuses: [] },
-  { key: 'action', label: 'Needs your OK', statuses: ['awaiting_confirmation'] },
+  { key: 'action', label: 'Waiting for you', statuses: ['awaiting_confirmation', 'awaiting_details'] },
   { key: 'in_progress', label: 'Working on it', statuses: ['pending', 'processing'] },
   { key: 'approval', label: 'Waiting for approval', statuses: ['awaiting_approval'] },
   { key: 'resolved', label: 'Resolved', statuses: ['resolved'] },
@@ -81,9 +81,10 @@ function Row({ t, token, open, onToggle, onDecide, deciding, error, onRetry, onC
       {open && (
         <div className="reveal px-5 pb-6 pt-2 sm:px-6">
           <div className="max-w-[68ch]">
-            <Outcome ticket={t} deciding={deciding} error={error} onDecide={onDecide} onRetry={onRetry} />
+            <Outcome ticket={t} token={token} deciding={deciding} error={error} onDecide={onDecide} onRetry={onRetry} onChanged={onChanged} />
             <Feedback ticket={t} token={token} onChanged={onChanged} />
-            <SupportMessages ticketId={t.ticket_id} token={token} waiting={t.status === 'escalated'} />
+            {/* An open question is asked above, with room for the answer. */}
+            {t.status !== 'awaiting_details' && <SupportMessages ticketId={t.ticket_id} token={token} waiting={t.status === 'escalated'} />}
             {t.trace_url && (
               <a href={t.trace_url} target="_blank" rel="noreferrer" className="link mt-4 inline-flex items-center gap-1.5 text-sm">
                 See how the agents worked <Icon name="external" className="h-3.5 w-3.5" weight={2} />

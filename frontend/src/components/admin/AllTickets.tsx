@@ -7,7 +7,7 @@ import { relativeTime } from '../../lib/time'
 import { Button, Empty, Filters, Icon, Loading, Notice, Pager, SearchBox, Status } from '../ui'
 import Due from './Due'
 import ResolvePanel from './ResolvePanel'
-import type { Member, Stats, TicketRow } from './types'
+import type { Staff, Stats, TicketRow } from './types'
 import { useOpenTicket } from './useOpenTicket'
 
 const LIMIT = 20
@@ -18,7 +18,7 @@ const FILTERS: { key: string; label: string; statuses: string[]; param?: [string
   { key: 'overdue', label: 'Overdue', statuses: ['escalated'], param: ['overdue', 'true'], count: (s) => s.overdue },
   { key: 'mine', label: 'Assigned to me', statuses: ['escalated'], param: ['assigned', 'me'], count: (s) => s.mine },
   { key: 'approval', label: 'Waiting for approval', statuses: ['awaiting_approval'], count: (s) => s.awaiting_approval },
-  { key: 'waiting', label: 'Waiting for employee', statuses: ['awaiting_confirmation'], count: (s) => s.awaiting_confirmation },
+  { key: 'waiting', label: 'Waiting for employee', statuses: ['awaiting_confirmation', 'awaiting_details'], count: (s) => s.awaiting_confirmation + s.awaiting_details },
   { key: 'progress', label: 'Working on it', statuses: ['pending', 'processing'], count: (s) => s.pending + s.processing },
   { key: 'resolved', label: 'Resolved', statuses: ['resolved'], count: (s) => s.resolved },
   { key: 'failed', label: 'Failed', statuses: ['failed'], count: (s) => s.failed },
@@ -27,10 +27,10 @@ const FILTERS: { key: string; label: string; statuses: string[]; param?: [string
 ]
 
 // The same statuses, worded for the support team.
-const STATUS_LABEL: Record<string, string> = { escalated: 'Needs your team', awaiting_confirmation: 'Waiting for employee' }
+const STATUS_LABEL: Record<string, string> = { escalated: 'Needs your team', awaiting_confirmation: 'Waiting for employee', awaiting_details: 'Waiting for employee' }
 
-export default function AllTickets({ token, stats, admins, filter: wanted, version, onToast, onChanged }: {
-  token: string; stats: Stats | null; admins: Member[]; filter?: string; version: number; onToast: Notify; onChanged: () => void
+export default function AllTickets({ token, stats, staff, knownTeams, filter: wanted, version, onToast, onChanged }: {
+  token: string; stats: Stats | null; staff: Staff[]; knownTeams: string[]; filter?: string; version: number; onToast: Notify; onChanged: () => void
 }) {
   const filter = FILTERS.find((f) => f.key === wanted) ?? FILTERS[0]
   const [tickets, setTickets] = useState<TicketRow[]>([])
@@ -80,7 +80,7 @@ export default function AllTickets({ token, stats, admins, filter: wanted, versi
         : loading ? <Loading /> : rows.length === 0 ? (
           q || filter.key !== 'all'
             ? <Empty icon="search" title={q ? `Nothing matches “${q}”` : 'No tickets in this view'} action={<Button variant="secondary" onClick={() => { setQuery(''); setQ(''); go('/admin/tickets') }}>Show all tickets</Button>} />
-            : <Empty icon="ticket" title="No tickets yet">Requests from everyone in your organisation appear here.</Empty>
+            : <Empty icon="ticket" title="No tickets yet">Requests for your team appear here.</Empty>
         ) : (
           <ul className="panel divide-y divide-line overflow-hidden">
             {rows.map((t) => {
@@ -95,13 +95,14 @@ export default function AllTickets({ token, stats, admins, filter: wanted, versi
                         <span className="break-all">{t.user_email ?? 'Unknown employee'}</span>
                         {t.category && <span>{categoryLabel(t.category)}</span>}
                         <span>{relativeTime(t.created_at)}</span>
+                        {t.desk === 'hr' && <span>HR</span>}
                         <Due ticket={t} />
                       </span>
                     </span>
                     <span className="hidden pt-0.5 sm:block"><Status status={t.status} label={STATUS_LABEL[t.status]} /></span>
                     <Icon name="chevron" className={`mt-1 h-4 w-4 text-ink-mute transition-transform duration-200 ${isOpen ? 'rotate-180' : ''}`} weight={2} />
                   </button>
-                  {isOpen && <ResolvePanel ticket={t} admins={admins} token={token} onChanged={onChanged} onToast={onToast} onDone={() => { close(); onChanged() }} />}
+                  {isOpen && <ResolvePanel ticket={t} staff={staff} desks={stats?.desks ?? []} knownTeams={knownTeams} token={token} onChanged={onChanged} onToast={onToast} onDone={() => { close(); onChanged() }} />}
                 </li>
               )
             })}

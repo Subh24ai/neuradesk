@@ -25,23 +25,26 @@ const POLL_MS = 4000
 const TITLE: Record<string, string> = {
   resolved: 'Done', awaiting_confirmation: 'This needs your OK', escalated: 'A person is taking over',
   failed: 'This didn’t go through', cancelled: 'Request cancelled',
-  awaiting_approval: 'Waiting for approval', rejected: 'Not approved',
+  awaiting_details: 'We need one more detail', awaiting_approval: 'Waiting for approval', rejected: 'Not approved',
 }
 
 /** The stops of a request, from what each agent reported and how it ended. */
 function stopsFor(seen: Record<string, Record<string, string>>, ticket: TicketSummary | null): Stop[] {
   const ended = ticket !== null && !statusMeta(ticket.status).inProgress
-  const at = ended ? 3 : ['intake_node', 'knowledge_node', 'action_node'].findIndex((n) => !seen[n])
-  const state = (i: number): Stop['state'] => (at === -1 || i < at ? 'done' : i === at ? 'active' : 'todo')
+  // After an answer or an approval it goes on: every step was seen, and the last one runs again.
+  const next = ['intake_node', 'knowledge_node', 'action_node'].findIndex((n) => !seen[n])
+  const at = ended ? 3 : next === -1 ? 2 : next
+  const state = (i: number): Stop['state'] => (i < at ? 'done' : i === at ? 'active' : 'todo')
   const kind = categoryLabel(ticket?.category ?? seen.intake_node?.category)
   const last: Record<string, Pick<Stop, 'title' | 'note' | 'state'>> = {
     resolved: { title: seen.action_node?.action_taken === 'knowledge_answer' ? 'Answer found' : 'Done', state: 'done' },
     awaiting_confirmation: { title: 'Waiting for your OK', note: 'Nothing has been changed yet', state: 'you' },
     escalated: { title: 'Passed to a person', note: ticket?.assignee_group ? teamLabel(ticket.assignee_group) : 'The support team', state: 'person' },
+    awaiting_details: { title: 'Waiting for your answer', note: 'Nothing has been changed yet', state: 'you' },
     awaiting_approval: { title: 'Waiting for approval', note: ticket?.approval ? `From ${ticket.approval.who}` : undefined, state: 'person' },
     rejected: { title: 'Not approved', note: 'Nothing was changed', state: 'failed' },
     failed: { title: 'Stopped', note: 'It was not finished', state: 'failed' },
-    cancelled: { title: 'Cancelled by you', note: 'Nothing was changed', state: 'done' },
+    cancelled: { title: 'Cancelled', note: 'Nothing was changed', state: 'done' },
   }
   return [
     { key: 'read', title: state(0) === 'done' ? 'Request read' : 'Reading your request', note: state(0) === 'done' ? kind : 'Working out what you need', state: state(0) },
@@ -180,9 +183,9 @@ export default function AgentTimeline({ ticketId, token, sentText, onNew, onToas
         </div>
         {ended && (
           <div aria-live="polite" className="reveal border-t border-line px-5 py-6 text-[17px] leading-relaxed sm:px-7">
-            <Outcome ticket={ticket} deciding={deciding} error={decideError} onDecide={decide} onRetry={onNew} />
+            <Outcome ticket={ticket} token={token} deciding={deciding} error={decideError} onDecide={decide} onRetry={onNew} onChanged={show} />
             <Feedback ticket={ticket} token={token} onChanged={show} />
-            <SupportMessages ticketId={ticketId} token={token} waiting={withPerson} />
+            {ticket.status !== 'awaiting_details' && <SupportMessages ticketId={ticketId} token={token} waiting={withPerson} />}
             {ticket.trace_url && (
               <a href={ticket.trace_url} target="_blank" rel="noreferrer" className="link mt-4 inline-flex items-center gap-1.5 text-sm">
                 See how the agents worked <Icon name="external" className="h-3.5 w-3.5" weight={2} />
