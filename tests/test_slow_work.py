@@ -49,25 +49,20 @@ async def test_only_so_many_tickets_run_at_once(monkeypatch) -> None:
     running, most = 0, 0
 
     async def process(ticket_id: str, **_) -> dict:
-        nonlocal running, most
+        nonlocal running, most, done
         running += 1
         most = max(most, running)
         assert len(claimed) - done <= limit
         await asyncio.sleep(0.02)
         running -= 1
+        done += 1
         return {"status": "resolved"}
 
     done, limit = 0, get_settings().max_tickets_at_once
     monkeypatch.setattr(main_mod, "_claim_ticket", lambda t: claimed.append(t) or True)
     monkeypatch.setattr(main_mod, "_process_ticket", process)
 
-    async def run(i: int) -> dict | None:
-        nonlocal done
-        result = await main_mod._claim_and_run(f"t{i}")
-        done += 1
-        return result
-
-    results = await asyncio.gather(*(run(i) for i in range(3 * limit)))
+    results = await asyncio.gather(*(main_mod._claim_and_run(f"t{i}") for i in range(3 * limit)))
     assert most == limit and len(claimed) == 3 * limit
     assert all(r == {"status": "resolved"} for r in results)
 

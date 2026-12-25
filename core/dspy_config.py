@@ -20,6 +20,10 @@ _cfg = get_settings()
 # Older DSPy versions did this when imported; everything that runs the agents needs it.
 configure_logging()
 
+# DSPy keeps every question and answer in ~/.dspy_cache by default: the texts of all
+# companies' tickets, for ever. Answers are reused from memory only.
+dspy.configure_cache(enable_disk_cache=False, enable_memory_cache=True, memory_max_entries=1000)
+
 
 class _Adapter(dspy.ChatAdapter):
     """DSPy's normal format, with provider errors passed on unchanged.

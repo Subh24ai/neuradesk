@@ -114,3 +114,12 @@ def test_the_app_uses_the_private_client_when_tracing_is_on(trace_content: str, 
     out = subprocess.run([sys.executable, "-c", code], env=env, cwd=Path(__file__).parent.parent,
                          capture_output=True, text=True, timeout=120, check=True)
     assert out.stdout.split()[-2:] == [expected, expected]
+
+
+def test_the_ai_library_writes_no_tickets_to_disk() -> None:
+    """DSPy's own cache would keep every ticket in the home folder."""
+    import dspy
+
+    import core.dspy_config  # noqa: F401 - sets it up
+
+    assert dspy.cache.enable_memory_cache and not dspy.cache.enable_disk_cache
