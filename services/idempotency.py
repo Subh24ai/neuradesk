@@ -5,7 +5,7 @@ although the first attempt may have worked. Each call therefore carries an
 ``Idempotency-Key``: the first call with a key does the work, and every repeat gets
 the first answer back, so leave is recorded once and one password is issued.
 
-A real IT/HR system should behave the same way; see docs/ARCHITECTURE.md.
+A real IT/HR system should behave the same way; see README.md, "Connect your IT/HR system".
 Results are kept in memory, which is enough for a mock.
 """
 

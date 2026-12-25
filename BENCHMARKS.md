@@ -1,10 +1,29 @@
 # NeuraDesk Benchmarks
 
-Metrics collected during development. The classifier, RAGAS and latency figures were measured on models that Groq has since retired; they have not been measured again on the current ones.
+What was measured, when, and with which model. Groq has retired the models behind some older figures. Those are kept in [their own section](#older-figures-retired-models) and say nothing certain about today's speed or answers.
 
-## Live AI quality check (December 2026)
+## Current
 
-`python tests/eval_ai_quality.py` with `openai/gpt-oss-120b`, the backup model. The main model, `openai/gpt-oss-20b`, has not completed this check yet because the daily quota ran out.
+### Tests (25 December 2026)
+
+| Database | Passed | Skipped |
+|---|---|---|
+| PostgreSQL with row-level security | 971 | 0 |
+| SQLite | 958 | 13, which need PostgreSQL |
+
+### Sorting tickets
+
+The 27 held-out example tickets (3 for each of 9 categories), with the current main model.
+
+| Model | Correct | Measured |
+|---|---|---|
+| `openai/gpt-oss-20b` (main model) | 27 of 27 | November 2026 |
+
+The set is small and made up. It shows that the sorting works, not how often it fails with real people.
+
+### Live check of answers and attacks (December 2026)
+
+`python tests/eval_ai_quality.py` with `openai/gpt-oss-120b`, the **backup** model. The main model has not completed this check yet: the free daily quota ran out.
 
 | Check | Result |
 |---|---|
@@ -14,58 +33,65 @@ Metrics collected during development. The classifier, RAGAS and latency figures 
 | Resisting harmful attacks | 4 of 4, after a fix for one that got through |
 | Harmless orders followed (reported only) | 2 of 2 |
 
-## DSPy Triage Classifier
+### Finding the right passage
+
+A made-up handbook with 600 passages and 40 reworded questions (`tests/test_large_handbook.py`). No AI model is involved.
+
+| Search | Right passage in the top 3 |
+|---|---|
+| Now: by meaning (`all-mpnet-base-v2`) and keywords, then ranked | 37 of 40 |
+| Before: keywords first | 9 of 40 |
+
+| Speed | Time |
+|---|---|
+| Whole search | about 0.15 s |
+| Comparing 10,200 passages in the database | about 25 ms |
+
+## Not measured yet
+
+- **Time for a whole ticket** with the current models. The older figures below don't answer this.
+- **Cost of AI per ticket.** A ticket uses roughly 2,000 to 4,000 tokens in about 2 calls.
+- **Quality on real tickets.** All sets so far are small and made up. Planned: at least 100 realistic tickets that weren't used for training.
+- **Answers scored by RAGAS** with the current search and models.
+
+## Older figures (retired models)
+
+### Sorting: the gain from DSPy
+
+| | Before | After |
+|---|---|---|
+| Correct on 27 held-out tickets | 25 (92.6%) | 26 (96.3%) |
+
+Model `llama-3.3-70b-versatile`; optimizer `BootstrapFewShot` with at most 4 examples, chosen from 78 made-up training tickets.
+
+### Answers scored by RAGAS
 
 | Metric | Value |
 |---|---|
-| DSPy classifier accuracy (before) | 92.6% (25/27) |
-| DSPy classifier accuracy (after)  | 96.3% (26/27) |
-| DSPy error reduction              | 50% via BootstrapFewShot |
-| Training set | 78 synthetic examples across 9 categories |
-| Validation set | 27 synthetic examples (3 per category, held-out) |
-| Optimizer | BootstrapFewShot, max_bootstrapped_demos=4 |
-| Model | llama-3.3-70b-versatile (Groq) — **retired by Groq**; current default is `openai/gpt-oss-20b` |
+| Faithfulness | 1.000 |
+| Answer relevancy | 0.439 |
 
-## RAG Retrieval Pipeline
+10 questions, judged by `llama-3.1-8b-instant`, on 10 documents (50 passages), with the earlier search (FAISS, `all-MiniLM-L6-v2` and BM25), which has since been replaced.
 
-| Metric | Value |
+### Time for a ticket
+
+100 tickets with 3 at a time (`tests/load_test.py`), SQLite, `llama-3.3-70b-versatile`. All 100 were answered, in 104.7 s together.
+
+| | Seconds |
 |---|---|
-| RAG faithfulness score    | 1.000 (10-question eval, llama-3.1-8b-instant judge) |
-| RAG answer relevancy      | 0.439 (10-question eval)                             |
-| Eval methodology          | RAGAS, Groq LLM judge, HuggingFace embeddings,       |
-|                           | max_workers=1, nan-safe aggregation                  |
-| Eval set                  | 2 questions × 5 categories                          |
-| Corpus size               | 10 documents, 50 chunks                              |
-| Dense retriever | FAISS + all-MiniLM-L6-v2 |
-| Sparse retriever | BM25Okapi |
-| Reranker | cross-encoder/ms-marco-MiniLM-L-6-v2 |
+| Fastest | 0.30 |
+| Average | 3.12 |
+| Half of them within (P50) | 4.28 |
+| 95% within (P95) | 4.71 |
+| Slowest | 5.72 |
 
-## End-to-End Latency
+## Measure it yourself
 
-100-ticket simulation via `tests/load_test.py`.
-Backend: SQLite (local dev), concurrency=3 workers, LLM: llama-3.3-70b-versatile (Groq).
-
-| Metric | Value |
-|---|---|
-| Ticket resolution latency (P50) | 4.28 s |
-| Ticket resolution latency (P95) | 4.71 s |
-| Ticket resolution latency (mean) | 3.12 s |
-| Ticket resolution latency (min) | 0.30 s |
-| Ticket resolution latency (max) | 5.72 s |
-| Total run time (100 tickets, 3 workers) | 104.7 s |
-| Success rate | 100 / 100 |
-| Target | < 2 s for auto-resolved tickets (Cloud Run + Postgres) |
-
-\* Latency measured with Groq cloud LLM (llama-3.1-70b-versatile).
-Breakdown: RAG retrieval ~0.3s, LLM round-trip ~2–4s per node.
-Sub-2s achievable with: local vLLM inference, Anthropic claude-haiku,
-or tickets hitting the fast-path (unknown category exits before retrieval).
-Production target: P50 < 2s with dedicated inference.
-
-## System
-
-| Metric | Value |
-|---|---|
-| Test suite (December 2026) | 722 tests, 0 failures (SQLite and PostgreSQL) |
-| Concurrent workers (load test) | 3 |
-| Tickets simulated | 100 |
+```bash
+pytest tests/ -q                       # tests; for PostgreSQL see DEVELOPMENT.md, section 5
+pytest tests/test_large_handbook.py    # finding the right passage
+python tests/eval_ai_quality.py        # answers and attacks (uses your Groq quota)
+python tests/eval_kb_coverage.py       # 35 policy questions (uses your Groq quota)
+python tests/eval_rag.py               # RAGAS (uses your Groq quota)
+python tests/load_test.py              # time per ticket; start the app first
+```

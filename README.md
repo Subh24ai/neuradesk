@@ -14,6 +14,8 @@ NeuraDesk routes every incoming ticket through four specialized LangGraph agents
 
 ## Architecture
 
+The way of a ticket. More diagrams (system, safety checks, ticket states, data, roles) and the reasons behind the design are in **[ARCHITECTURE.md](ARCHITECTURE.md)**.
+
 ```mermaid
 graph TD
     EMP([Employee]) -->|text or screenshot| API[Web app + FastAPI<br/>JWT sign-in · saves the ticket as pending]
@@ -42,7 +44,7 @@ graph TD
     LLM -.- C
     B -.->|several requests in one ticket:<br/>the others become new tickets| API
     S -->|leave dates or the name<br/>of the system are missing| ASK{NeuraDesk asks<br/>the employee}
-    ASK -->|answer: goes on with it| D
+    ASK -->|answer: goes on with it| C
     ASK -->|two unclear answers| F
     ASK -->|no answer in 7 days| X
     S -->|policy question answered<br/>no API call| E
@@ -59,7 +61,7 @@ graph TD
 
     F -->|email · Slack| H([IT team or HR team<br/>Helpdesk dashboard])
     H -->|person replies and resolves| E
-    H -->|Try again: same action,<br/>never carried out twice| ENT
+    H -->|Try again: same action,<br/>same Idempotency-Key| ENT
     H -->|good reply saved as an article| KB[(Company's documents)]
     KB -.-> C
     E -->|employee: this didn't solve it| H
@@ -72,7 +74,7 @@ graph TD
 **Key:**
 - Solid arrows — the path of a ticket
 - Dashed arrows — extra tickets and outside connections (A2A and MCP never run actions)
-- Many companies share one installation: each sees only its own tickets, people and policies, and can connect its own IT/HR system, Slack and support email ([how it works](docs/ARCHITECTURE.md#7-multi-tenancy-one-installation-many-companies))
+- Many companies share one installation: each sees only its own tickets, people and policies, and can connect its own IT/HR system, Slack and support email ([how it works](ARCHITECTURE.md#7-multi-tenancy-one-installation-many-companies))
 - Every action targets the signed-in employee only; a confirmed account lock or deletion also turns off their NeuraDesk sign-in
 
 | Agent | Role |
@@ -80,7 +82,7 @@ graph TD
 | **Intake** | Reads screenshots, classifies with DSPy (category, priority, confidence), extracts dates and names, splits tickets holding several requests, all with one AI call |
 | **Knowledge** | Finds the matching passages in the organisation's own policies (by meaning and by keywords, then reranked) and writes an answer only if they cover the question |
 | **Action** | Runs the safety checks, then calls the ITSM, HR or IAM API; destructive operations wait for confirmation |
-| **Escalation** | Assigns the support group by priority, gives the reason in plain language, and alerts people by email and Slack |
+| **Escalation** | Hands the ticket to the IT team (by priority) or the HR team, gives the reason in plain language, and alerts people by email and Slack |
 
 ## Stack
 
@@ -110,7 +112,7 @@ graph TD
 - ✅ Separate IT and HR teams — people with the IT support or HR support role see only their own team's tickets; once someone has HR support, admins no longer see HR tickets
 - ✅ Private notes and corrections — support staff leave notes the employee never sees, and correct the category, priority or team
 - ✅ Learns from unanswered questions — a list of what the documents didn't answer; a good reply becomes an article in one step
-- ✅ "Try again" for an action the company's system didn't carry out — with the same key, so it can't happen twice
+- ✅ "Try again" for an action the company's system didn't carry out — with the same `Idempotency-Key`, so a system that stores the keys doesn't act twice
 - ✅ Approvals — leave and access wait for the employee's manager, HR support or an admin, never for the employee; admins can let short leave or listed systems through, and undecided requests are passed on
 - ✅ Tickets are conversations — employees reply and reopen, admins assign tickets to each other, and the team is told when an answer is overdue
 - ✅ "Did this solve it?" under every answer — admins see the results per kind of request
@@ -123,7 +125,7 @@ graph TD
 - ✅ JWT auth + session management (GET /auth/sessions, remote revocation), limits on guessing passwords and emailed codes that hold even when guesses are sent in parallel, JSON-lines audit log, structured errors
 - ✅ AI quality checks on GitHub — a pull request that changes the AI is tested on real questions and attacks before it is merged (needs the `GROQ_API_KEY` secret); RAGAS suite for deeper runs
 - ✅ Prompt injection defence — attack phrases in several languages send a ticket to a person; orders hidden in documents are removed and the admin is warned; answers can't carry unknown links or ask for a password
-- ✅ No repeated actions — every action carries a stable `Idempotency-Key`, so a retry never resets a password or records leave twice
+- ✅ No repeated actions — every action carries a stable `Idempotency-Key`, so a system that stores the keys never resets a password or records leave twice
 - ✅ Backup AI model — if the main model fails or is out of quota, the next one answers; each company has a daily AI limit, after which tickets go to its team
 - ✅ Document permissions — a policy can be for everyone, certain teams or admins only; others never get answers from it
 - ✅ Made for teams — two admins can't answer the same ticket unnoticed, and support's answers appear on the employee's open ticket without reloading
@@ -131,150 +133,270 @@ graph TD
 - ✅ Updates without lost tickets — on a normal shutdown the server finishes the tickets it is working on
 - ✅ Activity log and error alerts — admins see who did what; the operator gets an email or Slack message when something breaks
 
-## Quickstart
+## Run NeuraDesk
 
-**Prerequisites:** Python 3.11, Node.js 20+, a [Groq API key](https://console.groq.com/keys). Docker is optional (only needed for Postgres).
+| | What happens to "reset my password" or "I need leave" | Start with |
+|---|---|---|
+| **Real use** | Your own IT/HR system carries it out. Until you connect one, a person on your team gets the ticket. Nothing is simulated | [Steps 1–5](#1-install-once) |
+| **Demo** | Only simulated by a mock, and every reply says so. Good for a first look | [Demo mode](#demo-mode) |
+| **Server** | As real use, with HTTPS, work emails and rate limits | [On a server](#on-a-server) |
 
-**1. One-time setup**
+**You need:** Python 3.11, Node.js 20+, Docker (for PostgreSQL) and a [Groq API key](https://console.groq.com/keys). All commands run from the repo root unless noted.
+
+### 1. Install (once)
+
 ```bash
 git clone https://github.com/Subh24ai/neuradesk.git
 cd neuradesk
 
 python3.11 -m venv .venv && source .venv/bin/activate
 pip install --upgrade pip && pip install -e ".[dev]"
-cd frontend && npm install && cd ..
-
-cp .env.example .env
-# Required: GROQ_API_KEY, ENTERPRISE_API_SECRET, API_SECRET_KEY
-# Optional: A2A_API_KEY (only needed to expose the agent-to-agent endpoints)
+(cd frontend && npm install)
 ```
 
-> New to the codebase? See **[DEVELOPMENT.md](DEVELOPMENT.md)** for the full dev
-> workflow, architecture internals, testing, and database migrations.
+### 2. Settings for real use
 
-**2. Choose a database**
-
-- **No Docker (quickest):** use a local SQLite file. Set this in `.env`:
-  ```bash
-  DATABASE_URL=sqlite:///./neuradesk_local.db
-  ```
-- **Postgres in Docker:** keep the default `DATABASE_URL` from `.env.example` and start the database:
-  ```bash
-  docker-compose up -d db        # wait until `docker ps` shows it "(healthy)"
-  ```
-
-**3. Run it — three terminals, each from the repo root**
 ```bash
-# Terminal 1 — mock enterprise APIs (port 8001)
-source .venv/bin/activate
-uvicorn services.enterprise_api:app --port 8001
+cp .env.example .env      # skip this if you already have a .env, and only change the lines below
 
-# Terminal 2 — backend (port 8000). The migrate step is safe to run every time.
+# Run this twice: one key for API_SECRET_KEY, another for SETTINGS_ENCRYPTION_KEY
+python -c "import secrets; print(secrets.token_urlsafe(48))"
+```
+
+Set these lines in `.env`. Never commit or share this file.
+
+```bash
+# Nothing is simulated
+DEMO_MODE=false
+# From console.groq.com
+GROQ_API_KEY=
+# First key: signs the sign-ins
+API_SECRET_KEY=
+# Second key: encrypts saved passwords. Don't change it later
+SETTINGS_ENCRYPTION_KEY=
+DATABASE_URL=postgresql://neuradesk:neuradesk@localhost:5432/neuradesk
+
+# Real emails: codes, alerts, answers. Example for Gmail, with an app password
+SMTP_HOST=smtp.gmail.com
+SMTP_PORT=587
+SMTP_USER=you@gmail.com
+SMTP_PASS=
+SMTP_FROM=you@gmail.com
+# Who hears about server errors
+ALERT_EMAIL=you@gmail.com
+```
+
+The two `ENTERPRISE_API_…` lines belong to the mock. Real use ignores them.
+
+### 3. Start it (two terminals)
+
+```bash
+# Once: start the database. It keeps running in the background
+docker compose up -d db              # wait until `docker ps` says "(healthy)"
+
+# Terminal 1: backend, port 8000
 source .venv/bin/activate
 python -m scripts.migrate_db && uvicorn api.main:app --reload --port 8000 --timeout-graceful-shutdown 5
 
-# Terminal 3 — frontend (port 3000)
+# Terminal 2: web app, port 3000
 cd frontend && npm run dev
 ```
-`.env.example` sets `DEMO_MODE=true`: password resets, access, leave and account changes are **only simulated** by the mock, and the app and every reply say so. With `DEMO_MODE=false` (the default when it isn't set) they go to a person until an admin connects a real system in **Settings**.
 
-Both Python services read `ENTERPRISE_API_SECRET` from `.env`, so they always match — don't override it on the command line.
+Open **http://localhost:3000**. Don't start port 8001: that is the mock.
 
-**4. Use it:** open **http://localhost:3000** and create an organization (you become its admin). With no SMTP configured, no email is sent — on the "Check your email" screen click **"Test server: show the code"** and type the 6-digit code. Then submit a ticket such as *"I forgot my password"*.
+Check it:
 
-**Try every agent:** upload the four sample policies in [`samples/knowledge_base/`](samples/knowledge_base/) (Run the helpdesk → Knowledge base) and follow the ticket list in its [README](samples/knowledge_base/README.md).
-
-**Backend services in Docker instead** (Postgres + backend + mock APIs, migrations run automatically):
 ```bash
-docker-compose up --build
+curl http://localhost:8000/health/deep       # "status":"ok", and "row_security":"on"
+python -m scripts.send_test_alert            # sends a real email to ALERT_EMAIL
 ```
-Then run only Terminal 3 (`cd frontend && npm run dev`) and open http://localhost:3000.
 
-**Troubleshooting:** `http proxy error … ECONNREFUSED` in the frontend terminal means the backend (Terminal 2) isn't running. Check Terminal 2 for errors — usually the database in `DATABASE_URL` isn't reachable.
+The first start downloads the search models (about 530 MB).
 
-**Submit your first ticket:**
+### 4. Set up your company in the browser
+
+1. **Create your organisation** on the sign-up page. You become its admin. The code arrives by email; without `SMTP_…` settings, click **Test server: show the code**.
+2. **Knowledge base:** upload your policies (PDF, DOCX, TXT or MD). Answers come only from these. No policies at hand? Use the ones in [`samples/knowledge_base/`](samples/knowledge_base/).
+3. **People:** create an invite for each person. Then give roles (IT support, HR support) and set managers, who approve leave and access.
+4. **Settings:** connect your IT/HR system (step 5), Slack and a support email; choose what needs no approval and how long tickets are kept.
+5. **Send a request** as an employee: *"I need annual leave"*. NeuraDesk asks for the dates, a manager or HR approves, and your system or your HR team does the rest.
+
+### 5. Connect your IT/HR system
+
+Until this is done, password resets, access and leave go to a person. NeuraDesk has no ready-made connector for products such as ServiceNow, Jira or Okta. Your system, or a small service in front of it, must accept these calls:
+
+| `POST` | JSON it receives |
+|---|---|
+| `/itsm/reset-password` | `user_id`, `email` |
+| `/itsm/provision-access` | `user_id`, `resource`, `role` |
+| `/itsm/create-incident` | `user_id`, `description`, `severity` |
+| `/itsm/notify-manager` | `user_id`, `message` (software requests) |
+| `/hr/approve-leave` | `user_id`, `start_date`, `end_date`, `days`, `leave_type` |
+| `/iam/revoke-access` | `user_id`, `resource`, `reason` |
+| `/iam/lock-account` | `user_id`, `reason` |
+| `/iam/delete-account` | `user_id`, `reason`, `confirm` |
+
+- `user_id` is the work email of the signed-in employee.
+- Check the header `Authorization: Bearer <your password>`. `X-NeuraDesk-Org-Id` names the company.
+- Answer `{"success": true}`. With `{"success": false}` or an error, a person gets the ticket and can press **Try again**.
+- NeuraDesk may repeat a call after a timeout, with the same `Idempotency-Key` header. Store that key with its result and return the result, instead of acting twice.
+
+Test your service first, then save its address and password under **Run the helpdesk → Settings → IT/HR system**:
+
 ```bash
-# Step 1 — register. With no SMTP configured, the OTP is returned inline as
-# "dev_otp" (dev convenience only). Capture it with jq:
+curl -X POST https://itsm.example.com/itsm/reset-password \
+  -H "Authorization: Bearer YOUR-PASSWORD" -H "Idempotency-Key: test-1" \
+  -H "Content-Type: application/json" \
+  -d '{"user_id": "ada@example.com", "email": "ada@example.com"}'
+```
+
+On your own computer `http://localhost:…` works too; a server accepts only public `https://` addresses.
+
+### Demo mode
+
+The same as above with `DEMO_MODE=true` in `.env` (the default of `.env.example`, which also sets the mock's `ENTERPRISE_API_SECRET`) and a third terminal for the mock:
+
+```bash
+source .venv/bin/activate
+uvicorn services.enterprise_api:app --port 8001
+```
+
+No Docker? Use a local file as the database, for a first look only: `DATABASE_URL=sqlite:///./neuradesk_local.db`.
+
+To change from demo to real use, set `DEMO_MODE=false` and restart the backend. Accounts and tickets stay, so use a new organisation or database for real people.
+
+### Everything in Docker
+
+```bash
+(cd frontend && npm run build)            # the backend serves the web app from this build
+docker compose up --build db backend      # real use: needs DEMO_MODE=false in .env
+docker compose up --build                 # demo: also starts the mock
+```
+
+Open **http://localhost:8000**.
+
+### On a server
+
+One image holds the API and the web app. It needs PostgreSQL 16 with pgvector and a proxy or load balancer with an HTTPS certificate in front of it. Put the settings in `.env.production.local` (ignored by git; no quotes and no comments behind values):
+
+```bash
+APP_ENV=production
+DEMO_MODE=false
+DB_ROW_SECURITY=required
+DATABASE_URL=postgresql://USER:PASSWORD@DB-HOST:5432/neuradesk
+API_SECRET_KEY=
+SETTINGS_ENCRYPTION_KEY=
+GROQ_API_KEY=
+SMTP_HOST=
+SMTP_PORT=587
+SMTP_USER=
+SMTP_PASS=
+SMTP_FROM=
+ALERT_EMAIL=
+ALLOWED_ORIGINS=https://helpdesk.example.com
+TRUSTED_PROXY_HOPS=1
+```
+
+```bash
+docker build -t neuradesk .
+docker run --rm --env-file .env.production.local neuradesk python -m scripts.migrate_db
+docker run -d --name neuradesk --restart unless-stopped --stop-timeout 30 \
+  -p 8000:8000 --env-file .env.production.local neuradesk
+curl http://localhost:8000/health/deep
+```
+
+In production, people need a work email to sign up, and codes come only by email. The image is still large; see [DEVELOPMENT.md](DEVELOPMENT.md#10-deployment) for this, updates and several containers.
+
+## Command Reference
+
+**Every day**
+
+```bash
+docker compose up -d db                  # if the database isn't running
+# Terminal 1
+source .venv/bin/activate
+python -m scripts.migrate_db && uvicorn api.main:app --reload --port 8000 --timeout-graceful-shutdown 5
+# Terminal 2
+cd frontend && npm run dev
+```
+
+Stop a terminal with `Ctrl + C`, and the database with `docker compose stop db` (the data stays).
+
+**After `git pull`**
+
+```bash
+source .venv/bin/activate
+pip install -e ".[dev]"                  # new Python packages
+(cd frontend && npm install)             # new web packages
+python -m scripts.migrate_db             # bring the database up to date
+```
+
+Then restart both terminals.
+
+**Database**
+
+```bash
+docker ps                                # should show neuradesk-db-1 "(healthy)"
+python -m scripts.migrate_db             # safe for an empty, old or current database
+alembic current                          # which version the database has
+docker compose exec -T db pg_dump -U neuradesk -Fc neuradesk > neuradesk-backup.dump   # backup
+```
+
+A backup holds real tickets and people: keep it out of the repository and don't share it.
+
+**Operating it**
+
+```bash
+curl http://localhost:8000/health        # the backend runs
+curl http://localhost:8000/health/deep   # database, search and AI key are fine
+python -m scripts.send_test_alert        # do error alerts and emails arrive?
+python -m scripts.set_usage_limit acme 200000    # AI tokens per day for the company "acme"
+```
+
+**Send a ticket without the browser** (needs `jq`; the code is only returned while no email server is set)
+
+```bash
 OTP=$(curl -s -X POST http://localhost:8000/auth/register \
   -H "Content-Type: application/json" \
   -d '{"email": "you@company.com", "password": "testpass123", "first_name": "Ada", "last_name": "Lovelace", "org_name": "Acme Inc"}' | jq -r .dev_otp)
 
-# Step 2 — verify the OTP to activate the account and get an 8-hour JWT:
 TOKEN=$(curl -s -X POST http://localhost:8000/auth/verify-otp \
   -H "Content-Type: application/json" \
   -d "{\"email\": \"you@company.com\", \"otp\": \"$OTP\"}" | jq -r .access_token)
 
 curl -s -X POST http://localhost:8000/tickets \
-  -H "Authorization: Bearer $TOKEN" \
-  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
   -d '{"text": "I forgot my password"}' | jq .
-```
 
-## Command Reference
-
-All commands run from the repo root (`neuradesk/`) unless noted.
-
-**Every day — start the app (3 terminals)**
-```bash
-# Terminal 1 — mock enterprise APIs (port 8001)
-source .venv/bin/activate
-uvicorn services.enterprise_api:app --port 8001
-
-# Terminal 2 — backend (port 8000)
-source .venv/bin/activate
-python -m scripts.migrate_db && uvicorn api.main:app --reload --port 8000 --timeout-graceful-shutdown 5
-
-# Terminal 3 — frontend (port 3000)
-cd frontend && npm run dev
-```
-Open **http://localhost:3000**. Stop any terminal with `Ctrl + C`.
-
-**After `git pull` (new code)**
-```bash
-source .venv/bin/activate
-pip install -e ".[dev]"              # new Python dependencies
-(cd frontend && npm install)          # new frontend dependencies
-python -m scripts.migrate_db          # bring the database schema up to date
-```
-Then restart Terminals 1–3.
-
-**Database**
-```bash
-docker-compose up -d db               # start Postgres (if DATABASE_URL points to it)
-docker ps                             # should show neuradesk-db-1 "(healthy)"
-python -m scripts.migrate_db          # safe for empty, old or current databases
-alembic current                       # which migration the database is at
-```
-No Docker? Set `DATABASE_URL=sqlite:///./neuradesk_local.db` in `.env` and skip `docker-compose`.
-
-**Check it's working**
-```bash
-curl http://localhost:8000/health        # backend is running
-curl http://localhost:8000/health/deep   # database + knowledge base + LLM key all OK
-curl http://localhost:8001/docs          # mock enterprise API is running
+curl -s "http://localhost:8000/tickets/?limit=1" -H "Authorization: Bearer $TOKEN" | jq '.tickets[0]'   # the result, some seconds later
 ```
 
 **Tests and code quality**
+
 ```bash
-pytest tests/ -v                      # 700+ backend tests (offline; no API key needed)
+pytest tests/ -v                      # 971 tests: 958 run on SQLite, 13 need PostgreSQL. No API key needed
 ruff check .                          # Python lint (same as CI)
 (cd frontend && npx tsc --noEmit)     # TypeScript type check
-(cd frontend && npm run build)        # production frontend build
-python tests/eval_rag.py              # RAGAS quality eval (needs GROQ_API_KEY)
-python tests/eval_ai_quality.py       # small live check of the AI: sorting, answers, attacks (needs GROQ_API_KEY)
-python tests/load_test.py             # load test (start Terminals 1–2 first)
+(cd frontend && npm run build)        # production build of the web app
+python tests/eval_ai_quality.py       # live check of the AI: sorting, answers, attacks (uses your Groq quota)
+python tests/eval_rag.py              # RAGAS evaluation (uses your Groq quota)
 ```
 
+How to run everything on PostgreSQL: [DEVELOPMENT.md, section 5](DEVELOPMENT.md#5-testing).
+
 **Troubleshooting**
+
 | Symptom | Fix |
 |---|---|
-| Frontend shows `http proxy error … ECONNREFUSED` | Backend (Terminal 2) isn't running — check it for errors |
-| Backend hangs or fails at `migrate_db` | Database unreachable: run `docker ps`; restart Docker Desktop, or switch to SQLite |
-| `column … does not exist` errors | Run `python -m scripts.migrate_db` |
-| `This PostgreSQL has no pgvector` | Run `docker compose up -d --build db`; your data stays (see DEVELOPMENT.md, section 7) |
-| Every ticket escalates as "unknown" | Groq model retired or key invalid — check Terminal 2 logs for `404`/`401` |
-| `Address already in use` | Another process uses the port: `lsof -i :8000` then stop it |
+| The page shows `http proxy error … ECONNREFUSED` | The backend (Terminal 1) isn't running; look there for errors |
+| `Address already in use` | Another program uses the port: `lsof -i :8000`, then stop it |
+| The backend hangs or fails at `migrate_db` | The database can't be reached: `docker ps`, or restart Docker Desktop |
+| `column … does not exist` | Run `python -m scripts.migrate_db` |
+| `This PostgreSQL has no pgvector` | `docker compose up -d --build db`; your data stays ([DEVELOPMENT.md, section 7](DEVELOPMENT.md#7-database--migrations)) |
+| "Your organisation hasn't connected its IT/HR system" | Expected in real use without step 5: a person does it |
+| Replies say "only simulated" | `DEMO_MODE=true` is still set; change it and restart the backend |
+| No email arrives | Check `SMTP_…` with `python -m scripts.send_test_alert`. Gmail needs an app password |
+| Every ticket goes to a person | Look in Terminal 1: `429` means the Groq quota is used up, `401` a wrong key, `404` a retired model |
 
 ## Project Structure
 
@@ -298,6 +420,9 @@ neuradesk/
 ├── tracing/             # LangSmith @traceable helpers, trace URL utilities
 ├── tests/               # pytest suite — agents, API, RAG, security
 ├── frontend/            # React + TypeScript web app
+├── ARCHITECTURE.md      # Diagrams and design decisions
+├── DEVELOPMENT.md       # Guide for developers
+├── BENCHMARKS.md        # What was measured
 ├── Dockerfile           # Production image: builds the web app and serves it with the API
 └── docker-compose.yml   # PostgreSQL · backend · enterprise mock API
 ```
@@ -401,13 +526,11 @@ neuradesk/
 | `GET` | `/health` | — | Liveness probe |
 | `GET` | `/health/deep` | — | Readiness probe — verifies DB, RAG index, and LLM provider config; reports whether row-level security is on |
 
-### Enterprise Mock API — port 8001
+### Mock IT/HR system (demo mode only) — port 8001
 
 All endpoints require `Authorization: Bearer <ENTERPRISE_API_SECRET>` and append to `services/audit.jsonl`.
 
-A company's own system (set in **Run the helpdesk → Settings**) must offer the same endpoints. It receives that company's password as the bearer token and the company's ID in the `X-NeuraDesk-Org-Id` header.
-
-Every call also has an `Idempotency-Key` header. NeuraDesk may send the same call again after a timeout, always with the same key, so a company's own system should store the key with its result and return that result instead of acting twice. When it answers `"success": false`, the ticket goes to a person. The mock API does this and marks such a reply with `Idempotent-Replayed: true`.
+A company's own system offers the same endpoints; what it receives and must answer is in [Connect your IT/HR system](#5-connect-your-ithr-system). For a repeated `Idempotency-Key` the mock returns the first result, marked with `Idempotent-Replayed: true`.
 
 | Method | Endpoint | Destructive | Description |
 |---|---|---|---|
@@ -469,18 +592,14 @@ for VPN setup."
 
 ## Benchmarks
 
-| Metric | Value |
-|---|---|
-| Ticket resolution latency (P50) | 4.28s (Groq LLM) |
-| Ticket resolution latency (P95) | 4.71s (Groq LLM) |
-| Concurrent users tested | 10 (3 workers) |
-| Success rate | 100/100 |
-| RAG faithfulness score (RAGAS)        | 1.000 (10-question eval, llama-3.1-8b-instant judge) |
-| RAG answer relevancy (RAGAS)          | 0.439 (10-question eval, llama-3.1-8b-instant judge) |
-| DSPy classifier accuracy — zero-shot  | 92.6% (25/27) |
-| DSPy classifier accuracy — compiled   | 96.3% (26/27) |
+| What | Result | When |
+|---|---|---|
+| Tests | 971 pass on PostgreSQL, 958 on SQLite (13 need PostgreSQL) | December 2026 |
+| Sorting tickets, `openai/gpt-oss-20b` | 27 of 27 made-up tickets | November 2026 |
+| Harmful attacks resisted, `openai/gpt-oss-120b` (backup model) | 4 of 4 | December 2026 |
+| Right passage in the top 3 of a 600-passage handbook | 37 of 40 reworded questions | December 2026 |
 
-Figures above were measured with Groq `llama-3.3-70b-versatile` / `llama-3.1-8b-instant`, which Groq has since retired. The default is now `openai/gpt-oss-20b`, which scored **27/27 (100%)** on the same 27-ticket triage validation set (Nov 2026); latency and RAGAS figures still need re-measuring on the new model. See [BENCHMARKS.md](BENCHMARKS.md) for the original breakdown.
+The time per ticket and the RAGAS scores were measured with models that Groq has since retired and still have to be measured again. All figures and what is missing: [BENCHMARKS.md](BENCHMARKS.md).
 
 ## Known Limitations
 
@@ -595,7 +714,7 @@ Figures above were measured with Groq `llama-3.3-70b-versatile` / `llama-3.1-8b-
 
 - If a server process is killed, the tickets it was working on are marked as failed within a few minutes and the employee is asked to send them again
 
-- No ready-made connector for a real ITSM/HR product yet: a company's system must offer the endpoints listed above. Until one is connected, those requests go to a person (`services/enterprise_api.py` is a mock for demo mode)
+- No ready-made connector for a real ITSM/HR product yet: a company's system must offer [these endpoints](#5-connect-your-ithr-system). Until one is connected, those requests go to a person (`services/enterprise_api.py` is a mock for demo mode)
 - A general question goes to HR when its words are about pay, leave, health, contracts or a conflict. That can be wrong; support staff can move a ticket
 - Admins still see in the activity log that somebody asked for leave (no dates or text), and a company's backups hold every ticket
 - Response targets count all hours, day and night: office hours and holidays aren't known
@@ -604,7 +723,7 @@ Figures above were measured with Groq `llama-3.3-70b-versatile` / `llama-3.1-8b-
 - The default backup model is also on Groq: it covers a failing model or a used-up quota, not an outage of Groq itself. Add a model from another provider for that (`LLM_FALLBACK_MODELS`)
 - No filter catches every prompt injection. A false statement in a company's own document reads like any other policy, so only admins can upload documents and only support staff can write articles, and no text can make NeuraDesk skip its safety checks
 - Audit log: RotatingFileHandler, 10 MB max, 5 backups (~60 MB cap)
-- RAG answer relevancy 0.44 — corpus too small; improves with more KB documents
+- Speed, AI cost per ticket and answer quality still have to be measured on the current models ([BENCHMARKS.md](BENCHMARKS.md))
 - Emails are sent from one platform-wide SMTP account; companies can't use their own sender yet
 - Row-level security needs PostgreSQL; on SQLite only the application's queries keep companies apart
 - The MCP server can look up any company's ticket by ID, so run it only on a trusted machine
