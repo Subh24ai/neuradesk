@@ -22,6 +22,7 @@ from agents.escalation_node import escalation_node
 from agents.intake_node import intake_node
 from agents.knowledge_node import knowledge_node
 from agents.state import TicketState
+from core.threads import slow_node
 from tracing.langsmith import get_trace_url, print_trace_url
 
 log = structlog.get_logger(__name__)
@@ -82,10 +83,11 @@ def build_graph(checkpointer: Any | None = None) -> StateGraph:
     """Construct and compile the NeuraDesk LangGraph workflow."""
     builder: StateGraph = StateGraph(TicketState)
 
-    builder.add_node("intake_node", intake_node)
-    builder.add_node("knowledge_node", knowledge_node)
+    # These wait for an AI model, a search or a mail server: never in the shared threads.
+    builder.add_node("intake_node", slow_node(intake_node))
+    builder.add_node("knowledge_node", slow_node(knowledge_node))
     builder.add_node("action_node", action_node)
-    builder.add_node("escalation_node", escalation_node)
+    builder.add_node("escalation_node", slow_node(escalation_node))
 
     builder.set_entry_point("intake_node")
     builder.add_edge("intake_node", "knowledge_node")
@@ -113,7 +115,7 @@ def build_initial_state(
     channel: str = "text",
     org_id: str | None = None,
     org_name: str | None = None,
-    org_kb_docs: list[dict] | None = None,
+    org_kb_docs: list[str] | None = None,
     org_has_kb: bool = False,
     org_api_url: str | None = None,
     org_api_secret: str | None = None,

@@ -4,10 +4,10 @@ import asyncio
 import os
 import time
 import uuid
-from collections.abc import AsyncGenerator, Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine
 from contextlib import asynccontextmanager, nullcontext, suppress
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, TypeVar
 
 import structlog
 from dotenv import load_dotenv
@@ -54,9 +54,11 @@ from api.models import (
     TicketResponse,
     TokenBlocklistModel,
     UserModel,
+    UserSessionModel,
     engine,
     get_db,
     release_db,
+    require_pgvector,
 )
 from api.org import escalation_email, has_other_active_admin, org_router
 from api.row_security import enable_row_security, is_active, limit_to_org, one_at_a_time
@@ -67,11 +69,13 @@ from core.dspy_config import configure_dspy
 from core.llm import has_key
 from core.llm import models as llm_models
 from core.ratelimit import client_ip, make_limiter
+from core.threads import in_slow_thread, start_slow, ticket_slot
 from core.usage import metered
 from storage.gcs import upload_image_b64
 from tracing.langsmith import get_trace_url
 
 _cfg = get_settings()
+T = TypeVar("T")
 
 load_dotenv()
 log = structlog.get_logger(__name__)
@@ -99,9 +103,6 @@ _GRAPH_EXECUTION_TIMEOUT: int = _cfg.graph_execution_timeout
 
 # How often the stale-ticket recovery job runs (seconds).
 _STALE_TICKET_POLL_SECONDS: int = _cfg.stale_ticket_poll_seconds
-
-# How often each worker polls the FAISS sentinel file for cross-worker index updates.
-_FAISS_RELOAD_POLL_SECONDS: int = _cfg.faiss_reload_poll_seconds
 
 
 # Shown to the employee when a run dies, times out or crashes. Technical detail
@@ -163,6 +164,15 @@ def _delete_old_audit_entries() -> None:
         audit.delete_old_entries(db, _cfg.audit_retention_days)
 
 
+def _delete_expired_sign_ins() -> None:
+    """Remove sessions and signed-out tokens that have expired: they are refused by their date alone."""
+    with SessionLocal() as db:
+        now = datetime.now(UTC)
+        for model in (UserSessionModel, TokenBlocklistModel):
+            db.query(model).filter(model.expires_at < now).delete(synchronize_session=False)
+        db.commit()
+
+
 # The loops below share the event loop with every request, so their database work runs
 # in threads: waiting for a connection on the event loop would stop the whole server.
 
@@ -174,35 +184,11 @@ async def _stale_ticket_recovery_loop() -> None:
             await asyncio.to_thread(_recover_stale_tickets)
         except Exception:
             log.exception("stale_ticket_recovery.loop_error")
-        try:
-            await asyncio.to_thread(_delete_old_audit_entries)
-        except Exception:
-            log.exception("audit.cleanup_error")
-
-
-async def _faiss_reload_loop() -> None:
-    """Per-worker sentinel poller: reload the in-process FAISS retriever when
-    another worker has persisted an updated index after a KB upload.
-
-    Each worker maintains its own last_ts so a freshly-started worker whose
-    __init__ already loaded from disk does not immediately trigger a redundant
-    reload on the first poll.
-    """
-    from pathlib import Path
-    sentinel_path = Path(os.environ.get("FAISS_RELOAD_SENTINEL", "faiss_reload.sentinel"))
-    last_ts: float = 0.0
-    while True:
-        await asyncio.sleep(_FAISS_RELOAD_POLL_SECONDS)
-        try:
-            if sentinel_path.exists():
-                ts = float(sentinel_path.read_text().strip())
-                if ts > last_ts:
-                    from rag.retriever import get_retriever
-                    get_retriever().reload()
-                    last_ts = ts
-                    log.info("faiss_reload.triggered", sentinel_ts=ts)
-        except Exception:
-            log.exception("faiss_reload.loop_error")
+        for clean_up in (_delete_old_audit_entries, _delete_expired_sign_ins):
+            try:
+                await asyncio.to_thread(clean_up)
+            except Exception:
+                log.exception("cleanup.loop_error", job=clean_up.__name__)
 
 
 # How often the worker scans for unclaimed tickets, and how long it waits before
@@ -227,12 +213,32 @@ def _unclaimed_ticket_ids() -> list[str]:
 
 
 # Tickets being worked on right now, whoever asked for them.
-_in_work: set[asyncio.Task[dict]] = set()
+_in_work: set[asyncio.Task[Any]] = set()
 
 
 async def _run_ticket(ticket_id: str, **options: Any) -> dict:
-    """Process a ticket in a task of its own, so it outlives the connection that asked for it."""
-    task = asyncio.create_task(_process_ticket(ticket_id, **options))
+    """Process a claimed ticket in a task of its own, so it outlives the connection that asked for it."""
+    return await _outlive_the_caller(_process_ticket(ticket_id, **options))
+
+
+async def _claim_and_run(ticket_id: str, **options: Any) -> dict | None:
+    """Wait until there is room for one more ticket, then claim and process it.
+
+    The time limit counts from the claim, so a waiting ticket stays "pending". Returns
+    None when someone else claimed it first.
+    """
+    async def _run() -> dict | None:
+        async with ticket_slot():
+            if not await asyncio.to_thread(_claim_ticket, ticket_id):
+                return None
+            return await _process_ticket(ticket_id, **options)
+
+    return await _outlive_the_caller(_run())
+
+
+async def _outlive_the_caller(work: Coroutine[Any, Any, T]) -> T:
+    """Go on when the caller is cancelled, and let shutdown wait for it."""
+    task = asyncio.create_task(work)
     _in_work.add(task)
     task.add_done_callback(_in_work.discard)
     return await asyncio.shield(task)
@@ -260,32 +266,32 @@ async def _pending_ticket_worker() -> None:
     A few tickets run at once, so one slow AI answer doesn't hold up everyone behind
     it. A ticket is only claimed when it can start: the time limit counts from the claim.
     """
-    running: set[asyncio.Task[None]] = set()
+    running: dict[str, asyncio.Task[None]] = {}
 
     async def _run(tid: str) -> None:
         try:
-            await _run_ticket(tid)
+            await _claim_and_run(tid)
         except Exception:
             log.exception("pending_worker.process_error", ticket_id=tid)
+        finally:
+            running.pop(tid, None)
 
     try:
         while True:
             if len(running) >= _cfg.background_ticket_concurrency:
-                await asyncio.wait(running, return_when=asyncio.FIRST_COMPLETED)
+                await asyncio.wait(running.values(), return_when=asyncio.FIRST_COMPLETED)
             else:
                 await asyncio.sleep(_PENDING_TICKET_POLL_SECONDS)
             try:
                 for tid in await asyncio.to_thread(_unclaimed_ticket_ids):
                     if len(running) >= _cfg.background_ticket_concurrency:
                         break
-                    if await asyncio.to_thread(_claim_ticket, tid):
-                        task = asyncio.create_task(_run(tid))
-                        running.add(task)
-                        task.add_done_callback(running.discard)
+                    if tid not in running:  # it may still be waiting for its turn
+                        running[tid] = asyncio.create_task(_run(tid))
             except Exception:
                 log.exception("pending_worker.loop_error")
     finally:
-        for waiting in running:  # the tickets themselves go on: see _finish_tickets_in_work
+        for waiting in list(running.values()):  # the tickets themselves go on: see _finish_tickets_in_work
             waiting.cancel()
 
 
@@ -296,6 +302,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     """
     global langgraph_graph
     install_alerts()
+    require_pgvector(engine)
     with one_at_a_time(engine):
         Base.metadata.create_all(bind=engine)
         enable_row_security(engine)
@@ -312,13 +319,12 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             log.info("app.startup", db_url=str(engine.url), checkpointer="none")
 
         recovery_task = asyncio.create_task(_stale_ticket_recovery_loop())
-        faiss_reload_task = asyncio.create_task(_faiss_reload_loop())
         pending_worker_task = asyncio.create_task(_pending_ticket_worker())
         try:
             yield
         finally:
             log.info("app.shutdown")
-            for task in (recovery_task, faiss_reload_task, pending_worker_task):
+            for task in (recovery_task, pending_worker_task):
                 task.cancel()
                 with suppress(asyncio.CancelledError):
                     await task
@@ -1096,7 +1102,7 @@ async def _process_ticket(
         async def _run() -> None:
             if over_limit:
                 log.warning("ticket.usage_limit_reached", ticket_id=ticket_id, org_id=initial_state["org_id"])
-                handed_over = await asyncio.to_thread(
+                handed_over = await in_slow_thread(
                     escalation_node, {**initial_state, "escalation_reason": LIMIT_REACHED_MESSAGE}
                 )
                 final_state.update(handed_over)
@@ -1134,9 +1140,8 @@ async def _process_ticket(
         # Owner email on resolution (escalations notify from escalation_node).
         if result["status"] == "resolved" and user_email and not result.pop("kept", False):
             try:
-                asyncio.get_running_loop().run_in_executor(
-                    None, send_ticket_notification,
-                    user_email, ticket_id, result["status"],
+                start_slow(
+                    send_ticket_notification, user_email, ticket_id, result["status"],
                     result["resolution"], result["escalation_reason"],
                 )
             except Exception:
@@ -1271,9 +1276,8 @@ async def websocket_ticket(
                     "output": _public_node_output(node_output),
                 })
 
-        if await asyncio.to_thread(_claim_ticket, ticket_id):
-            result = await _run_ticket(ticket_id, on_node=_send_node)
-        else:
+        result = await _claim_and_run(ticket_id, on_node=_send_node)
+        if result is None:
             result = await _observe_ticket(ticket_id, websocket)
 
         try:
