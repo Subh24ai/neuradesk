@@ -34,6 +34,7 @@ def _state(intent: str = "password_reset", **changes) -> dict:
     return {
         "ticket_id": "t-1", "user_id": "sam@example.com", "org_id": "org-1", "raw_text": _TEXTS[intent],
         "category": intent, "intent": intent, "confidence": 0.95, "status": "acting",
+        "approval": {"granted_by": "Kim"} if intent in ("access_request", "leave_approval") else None,
         "entities": {"start_date": "2027-03-01", "end_date": "2027-03-01"} if intent == "leave_approval" else {},
         **changes,
     }
@@ -80,7 +81,7 @@ def test_without_a_system_the_ai_is_not_told_that_the_action_ran(no_demo) -> Non
 def _follow_up(reply: str, **state) -> dict:
     """The knowledge step for a password reset when the AI answers ``reply``."""
     retriever = MagicMock()
-    retriever.search.return_value = [{"source": "kb", "content": "A temporary password is emailed.", "score": 5.0}]
+    retriever.search.return_value = [{"source": "org-kb:1", "content": "A temporary password is emailed.", "score": 5.0}]
     with patch("agents.knowledge_node.get_retriever", return_value=retriever), \
          patch("agents.knowledge_node.with_fallback", return_value=reply):
         return knowledge_node(_state(**state))
@@ -93,6 +94,8 @@ def _follow_up(reply: str, **state) -> dict:
     "Your manager has approved the request.",
     "We've sent you a link.",
     "Your new password was generated automatically.",
+    "Your request has been recorded and will be routed to your manager within 2 business days.",
+    "You will be emailed a link.",
 ])
 def test_the_ai_cannot_claim_that_something_else_happened(claim: str) -> None:
     """Only the action's own result may be reported, whatever the AI writes."""
@@ -109,6 +112,24 @@ def test_the_ai_cannot_claim_that_something_else_happened(claim: str) -> None:
 ])
 def test_rules_from_the_policy_stay(rule: str) -> None:
     assert _follow_up(rule)["resolution_template"] == rule
+
+
+def test_an_approved_request_is_not_told_to_wait_for_approval() -> None:
+    """Approval happens in NeuraDesk before the action, whatever a policy says about it."""
+    out = _follow_up("Managers must approve leave within 2 days. Tell your team before you go.",
+                     intent="leave_approval", category="leave_approval", raw_text="leave on 1 March", approval=None,
+                     entities={"start_date": "2027-03-01", "end_date": "2027-03-01"})
+    assert out["resolution_template"] == "Tell your team before you go."
+
+
+def test_sample_policies_are_not_presented_as_the_organisations_own() -> None:
+    """The bundled samples must not add 'your organisation's documents say' to an action."""
+    retriever = MagicMock()
+    retriever.search.return_value = [{"source": "leave-policy.md", "content": "Give 5 days notice.", "score": 5.0}]
+    with patch("agents.knowledge_node.get_retriever", return_value=retriever), \
+         patch("agents.knowledge_node.with_fallback", return_value="Give 5 days notice.") as ai:
+        assert not knowledge_node(_state())["kb_grounded"]
+    ai.assert_not_called()
 
 
 @pytest.mark.asyncio

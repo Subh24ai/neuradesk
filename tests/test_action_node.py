@@ -88,6 +88,7 @@ class TestActionNode:
         state = _base_state(
             intent="access_request",
             category="access_request",
+            approval={"granted_by": "Kim"},
         )
 
         with patch(
@@ -108,6 +109,7 @@ class TestActionNode:
             intent="leave_approval",
             category="leave_approval",
             action_confirmed=None,
+            approval={"granted_by": "Kim"},
             raw_text="Annual leave from 22 December to 24 December please",
             entities={"date": "22 December to 24 December",
                       "start_date": "2026-12-22", "end_date": "2026-12-24"},
@@ -348,9 +350,9 @@ async def test_privileged_access_requests_go_to_a_human(text: str) -> None:
 
 
 @pytest.mark.asyncio
-async def test_standard_access_request_is_still_automatic() -> None:
-    """Ordinary access (a shared drive, a Jira project) is still provisioned automatically."""
-    state = _base_state(intent="access_request", category="access_request",
+async def test_approved_standard_access_is_carried_out() -> None:
+    """Ordinary access (a shared drive, a Jira project) is provisioned once someone approved it."""
+    state = _base_state(intent="access_request", category="access_request", approval={"granted_by": "Kim"},
                         raw_text="I need access to the Finance shared drive for the Q3 audit")
     with patch("agents.action_node._post_enterprise", return_value={"status": "ok"}) as mock_post:
         result = await action_node(state)

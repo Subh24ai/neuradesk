@@ -30,8 +30,8 @@ log = structlog.get_logger(__name__)
 
 def _should_escalate(state: TicketState) -> Literal["escalation_node", "__end__"]:
     """Routing function executed after action_node."""
-    if state.get("status") == "awaiting_confirmation":
-        return "__end__"  # halt graph; user must confirm via POST /tickets/{id}/confirm-action
+    if state.get("status") in ("awaiting_confirmation", "awaiting_approval"):
+        return "__end__"  # a person must say yes first; then the ticket runs again
     if state.get("status") == "escalated":
         return "escalation_node"
     if state.get("status") == "resolved":
@@ -124,6 +124,7 @@ def build_initial_state(
     user_email: str | None = None,
     slack_webhook_url: str | None = None,
     ticket_id: str | None = None,
+    approval: dict[str, Any] | None = None,
 ) -> TicketState:
     """Construct a blank TicketState ready to be fed into the graph.
 
@@ -164,6 +165,7 @@ def build_initial_state(
         "support_email": support_email,
         "user_email": user_email,
         "slack_webhook_url": slack_webhook_url,
+        "approval": approval,
         "status": "triaging",
         "error": None,
         "trace_url": None,

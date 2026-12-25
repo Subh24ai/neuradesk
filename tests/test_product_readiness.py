@@ -100,8 +100,10 @@ def test_member_cannot_get_stream_token(test_client) -> None:
 # ── Leave: never record without dates, never auto-approve long leave ─────────
 
 
-def _leave_state(text: str, entities: dict, *, grounded: bool = False, template: str | None = None) -> dict:
+def _leave_state(text: str, entities: dict, *, grounded: bool = False, template: str | None = None,
+                 approval: dict | None = None) -> dict:
     return {
+        "approval": approval,
         "ticket_id": "t-l", "user_id": "ada@corp.com", "created_at": datetime.now(UTC), "trace_id": "tr",
         "channel": "text", "raw_text": text, "raw_image_b64": None, "extracted_text": None,
         "category": "leave_approval", "intent": "leave_approval", "priority": "LOW", "confidence": 0.95,
@@ -136,21 +138,23 @@ async def test_leave_question_without_dates_is_answered_from_policy() -> None:
 
 
 @pytest.mark.asyncio
-async def test_long_leave_goes_to_a_human() -> None:
-    """Three months off is not auto-recorded."""
+async def test_long_leave_waits_for_approval() -> None:
+    """Three months off is not recorded by itself, whatever the organisation lets through."""
     state = _leave_state("leave from 1 January to 31 March",
-                         {"date": "1 January to 31 March", "start_date": "2027-01-01", "end_date": "2027-03-31"})
+                         {"date": "1 January to 31 March", "start_date": "2027-01-01", "end_date": "2027-03-31"},
+                         approval={"possible": True, "leave_days": 10})
     with patch("agents.action_node._post_enterprise") as post:
         out = await action_node(state)  # type: ignore[arg-type]
     post.assert_not_called()
-    assert out["status"] == "escalated"
+    assert out["status"] == "awaiting_approval"
 
 
 @pytest.mark.asyncio
-async def test_normal_leave_is_still_recorded() -> None:
-    """A three-day request with dates still goes straight to HR."""
+async def test_approved_leave_is_recorded() -> None:
+    """A three-day request with dates goes to HR once someone approved it."""
     state = _leave_state("leave 22 to 24 December",
-                         {"date": "22 to 24 December", "start_date": "2026-12-22", "end_date": "2026-12-24"})
+                         {"date": "22 to 24 December", "start_date": "2026-12-22", "end_date": "2026-12-24"},
+                         approval={"granted_by": "Kim"})
     with patch("agents.action_node._post_enterprise", return_value={"success": True}) as post:
         out = await action_node(state)  # type: ignore[arg-type]
     post.assert_called_once()

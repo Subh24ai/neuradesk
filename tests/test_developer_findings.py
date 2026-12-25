@@ -173,8 +173,10 @@ def test_ticket_limit_counts_people_not_addresses() -> None:
     """Colleagues behind one office address don't use up each other's limit."""
     from starlette.requests import Request
 
+    import api.auth
+
     def caller(token: str) -> str:
-        return main_mod._caller(Request({"type": "http", "client": ("1.2.3.4", 1), "headers": [
+        return api.auth.caller(Request({"type": "http", "client": ("1.2.3.4", 1), "headers": [
             (b"authorization", f"Bearer {token}".encode())]}))
 
     one, two = (create_access_token(u, f"{u}@qa.ai", "o", "Org", "member") for u in ("u1", "u2"))

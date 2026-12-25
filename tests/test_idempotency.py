@@ -98,7 +98,7 @@ async def test_retry_after_lost_answer_sends_the_same_key(monkeypatch):
 async def _keys_for(ticket_id: str, resource: str) -> list[str]:
     state = {**build_initial_state("access please", "a@corp.com", ticket_id=ticket_id),
              "category": "access_request", "intent": "access_request", "confidence": 0.9,
-             "entities": {"resource": resource}}
+             "entities": {"resource": resource}, "approval": {"granted_by": "Kim"}}
     with patch("agents.action_node._post_enterprise", new_callable=AsyncMock, return_value={"success": True}) as post:
         await mod.action_node(state)
     return [c.kwargs["idempotency_key"] for c in post.await_args_list]

@@ -219,6 +219,22 @@ Log in to NeuraDesk to view the full details.
     _send(email, subject, text, html)
 
 
+def send_notice(email: str, subject: str, heading: str, body: str) -> None:
+    """A short plain message: an approval, an assignment, a reminder."""
+    text = f"NeuraDesk — {heading}\n\n{body}\n"
+    html = f"""
+    <div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;
+                max-width:520px;margin:40px auto;padding:32px;
+                background:#fff;border-radius:12px;border:1px solid #e2e8f0;">
+      <h2 style="margin:0 0 4px;color:#4f46e5;font-size:20px;">NeuraDesk</h2>
+      <p style="margin:0 0 16px;color:#4f46e5;font-size:14px;font-weight:600;">{_esc(heading)}</p>
+      <div style="color:#334155;font-size:14px;white-space:pre-wrap;">{_esc(body)}</div>
+    </div>
+    """
+    # A name can hold a line break, which would end the subject header.
+    _send(email, " ".join(subject.split()), text, html)
+
+
 def send_admin_reply(email: str, ticket_id: str, message: str | None, *, resolved: bool) -> None:
     """Tell the ticket owner that a person resolved their ticket or wrote to them."""
     if resolved:

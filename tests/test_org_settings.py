@@ -256,7 +256,7 @@ def test_slack_failure_does_not_log_the_webhook(caplog) -> None:
     bad = httpx.Response(404, request=httpx.Request("POST", SLACK))
     with patch("notifications.slack.httpx.post", return_value=bad):
         send_slack_escalation(SLACK, "t", "r", "g", "LOW", "Alpha")
-    assert "slack.escalation_failed" in caplog.text and "T000" not in caplog.text
+    assert "slack.failed" in caplog.text and "T000" not in caplog.text
 
 
 def test_old_plain_text_webhooks_still_work_and_new_ones_fit() -> None:

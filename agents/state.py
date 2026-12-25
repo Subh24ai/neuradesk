@@ -63,8 +63,11 @@ class TicketState(TypedDict):
     support_email: str | None        # support team email for escalation alerts
     user_email: str | None           # submitting user's email for notifications
     slack_webhook_url: str | None    # org Slack webhook, ENCRYPTED; see core.secretbox
+    # {"possible", "leave_days", "access"}: who could approve and what needs nobody's approval.
+    # {"granted_by": name}: approved, carry it out. Missing: nothing is approved.
+    approval: dict[str, Any] | None
 
     # ── Graph control ─────────────────────────────────────────────────────
-    status: Literal["triaging", "retrieving", "acting", "resolved", "escalated", "awaiting_confirmation"]
+    status: Literal["triaging", "retrieving", "acting", "resolved", "escalated", "awaiting_confirmation", "awaiting_approval"]
     error: str | None
     trace_url: str | None

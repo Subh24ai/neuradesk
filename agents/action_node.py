@@ -28,6 +28,9 @@ _DESTRUCTIVE_INTENTS: frozenset[str] = frozenset({
     "access_revoke", "account_lock", "account_delete",
 })
 
+# Someone other than the employee must allow these.
+NEEDS_APPROVAL: frozenset[str] = frozenset({"leave_approval", "access_request"})
+
 # Maps DSPy-classified intent labels to enterprise API endpoint paths.
 _ENDPOINT_MAP: dict[str, str] = {
     "password_reset": "/itsm/reset-password",
@@ -283,8 +286,8 @@ def _leave_gate(state: TicketState, entities: dict[str, str]) -> TicketState | N
     """Decide whether a leave request may be recorded automatically.
 
     Returns None to let the request through, or the final state when it must not
-    be recorded: no dates (a question, or a request we can't act on), dates that
-    are in the past or run backwards, or a length above ``max_auto_leave_days`` working days.
+    be recorded: no dates (a question, or a request we can't act on), or dates that
+    are in the past or run backwards.
     """
     start, end = entities.get("start_date"), entities.get("end_date")
     if not start:
@@ -331,18 +334,46 @@ def _leave_gate(state: TicketState, entities: dict[str, str]) -> TicketState | N
             ),
             "status": "escalated",
         }
-    days = _working_days(start, end or start)
-    if days > _cfg.max_auto_leave_days:
+    return None
+
+
+def approval_summary(intent: str, entities: dict[str, str]) -> str:
+    """What the approver is asked to allow, in the exact terms of what will be carried out."""
+    if intent == "leave_approval":
+        return f"{entities.get('leave_type', 'annual').capitalize()} leave {_leave_dates(entities)}"
+    return f"Access to {_join_names(_requested_resources(entities))}"
+
+
+def _approval_gate(state: TicketState, intent: str, entities: dict[str, str]) -> TicketState | None:
+    """Stop leave and access requests until someone else has approved them (None: go on).
+
+    The organisation's own rules may let short leave or listed systems through.
+    """
+    approval = state.get("approval") or {}
+    if intent not in NEEDS_APPROVAL or approval.get("granted_by"):
+        return None
+    if intent == "leave_approval":
+        days = _working_days(entities["start_date"], entities.get("end_date") or entities["start_date"])
+        allowed = days <= (approval.get("leave_days") or 0)
+    else:
+        listed = {name.casefold() for name in approval.get("access") or []}
+        allowed = all(r.casefold() in listed for r in _requested_resources(entities))
+    if allowed:
+        log.info("action_node.auto_approved", ticket_id=state.get("ticket_id"), intent=intent)
+        return None
+    # Nothing was done: the answer written for afterwards must not be shown yet.
+    waiting = {**state, "resolution": None, "action_result": None, "error": None}
+    if not approval.get("possible"):
         return {
-            **state,
+            **waiting,
             "escalated": True,
             "escalation_reason": (
-                f"Leave of {days} working days is longer than can be recorded automatically "
-                f"({_cfg.max_auto_leave_days}), so a person will review it."
+                "This needs someone's approval, and nobody else in your organisation can give it yet. "
+                "Nothing has been changed; your support team will follow up."
             ),
             "status": "escalated",
-        }
-    return None
+        }  # type: ignore[return-value]
+    return {**waiting, "status": "awaiting_approval"}  # type: ignore[return-value]
 
 
 def _today() -> date:
@@ -410,15 +441,19 @@ def _fmt_day(iso: str) -> str:
     return f"{d.day} {d.strftime('%b %Y')}"
 
 
-def _leave_reply(entities: dict[str, str]) -> str:
-    """Confirm exactly what was recorded, so a misread date is visible at once."""
-    kind = entities.get("leave_type", "annual")
+def _leave_dates(entities: dict[str, str]) -> str:
+    """'from 22 Dec 2026 to 24 Dec 2026 (3 working days)'."""
     start, end = entities.get("start_date", ""), entities.get("end_date") or entities.get("start_date", "")
     days = _working_days(start, end)
     when = f"on {_fmt_day(start)}" if start == end else f"from {_fmt_day(start)} to {_fmt_day(end)}"
-    plural = "day" if days == 1 else "days"
+    return f"{when} ({days} working {'day' if days == 1 else 'days'})"
+
+
+def _leave_reply(entities: dict[str, str]) -> str:
+    """Confirm exactly what was recorded, so a misread date is visible at once."""
+    kind = entities.get("leave_type", "annual")
     return (
-        f"Your {kind} leave {when} ({days} working {plural}) has been recorded. "
+        f"Your {kind} leave {_leave_dates(entities)} has been recorded. "
         "If the dates are wrong, send a new request with the correct dates and let your manager know."
     )
 
@@ -632,7 +667,13 @@ async def action_node(state: TicketState) -> TicketState:
             "status": "escalated",
         }  # type: ignore[return-value]
 
-    # 3c. Nothing to carry the action out with. Checked before asking for confirmation:
+    # 3c. Approval gate: leave and access wait for a manager or an admin.
+    approval_gate = _approval_gate(state, intent, entities)
+    if approval_gate is not None:
+        return approval_gate
+    granted_by: str | None = (state.get("approval") or {}).get("granted_by")
+
+    # 3d. Nothing to carry the action out with. Checked before asking for confirmation:
     #     nobody should confirm something that can't happen.
     actions = available_actions(state.get("org_api_url"))
     if actions == "none":
@@ -640,7 +681,7 @@ async def action_node(state: TicketState) -> TicketState:
         return {
             **state,
             "escalated": True,
-            "escalation_reason": _NOT_CONNECTED,
+            "escalation_reason": f"Approved by {granted_by}. {_NOT_CONNECTED}" if granted_by else _NOT_CONNECTED,
             "status": "escalated",
         }  # type: ignore[return-value]
 
@@ -686,7 +727,8 @@ async def action_node(state: TicketState) -> TicketState:
     if guidance:
         # What the documents say in general, not something that happened to this request.
         guidance = f"Your organisation's documents say: {guidance}"
-    resolution: str = " ".join(filter(None, (done, guidance, DEMO_NOTE if actions == "demo" else "")))
+    approved = f"Approved by {granted_by}." if granted_by else ""
+    resolution: str = " ".join(filter(None, (approved, done, guidance, DEMO_NOTE if actions == "demo" else "")))
 
     # 6. Call the enterprise API for the mapped intent.
     endpoint: str | None = _ENDPOINT_MAP.get(intent)
