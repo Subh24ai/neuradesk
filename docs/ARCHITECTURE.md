@@ -13,12 +13,12 @@ flowchart TD
     subgraph LangGraph["LangGraph Workflow: TicketState"]
         IN[intake_node<br/>vision · DSPy classifier · injection guard<br/>category · intent · priority · confidence · entities]
         KN[knowledge_node<br/>BM25 + FAISS + cross-encoder, then LLM<br/>retrieved_chunks · kb_grounded · resolution_template]
-        AC[action_node<br/>safety gates, then the company's IT/HR system]
+        AC[action_node<br/>safety gates, then the company's IT/HR system<br/>or, in demo mode, a labelled simulation]
         ES[escalation_node<br/>escalation_reason · assignee_group]
 
         IN -->|always| KN
         KN -->|always| AC
-        AC -->|status=escalated<br/>a safety gate stopped it, or the API failed| ES
+        AC -->|status=escalated<br/>a safety gate stopped it, no system is connected, or the API failed| ES
     end
 
     AC -->|status=resolved| DONE([Ticket resolved<br/>resolution + trace_url])
@@ -28,7 +28,7 @@ flowchart TD
     ES --> HQ([Human queue<br/>email · Slack · admin dashboard])
     HQ -->|admin resolves| DONE
 
-    LangSmith[(LangSmith<br/>every node traced)]
+    LangSmith[(LangSmith<br/>every node traced<br/>IDs, status, timings, tokens only)]
     IN & KN & AC & ES -.-> LangSmith
 ```
 
@@ -45,6 +45,9 @@ The action node checks this before dispatching — it never auto-executes.
 | **Account removal** | Confirmed `account_lock` / `account_delete` | Deactivates the NeuraDesk sign-in and revokes its sessions; refused for an organisation's only admin |
 | **Leave dates** | No dates, past or reversed dates, or more than `MAX_AUTO_LEAVE_DAYS` | Escalates instead of recording leave (a question without dates is answered from policy) |
 | **Cross-user and privileged requests** | Names another person, or asks for admin/production access | Escalates; the action target is always the signed-in submitter |
+| **No IT/HR system connected** | An action is needed, but the company has connected no system and `DEMO_MODE` is off | Escalates and says that nothing was changed; no confirmation is asked for |
+| **Demo mode** | `DEMO_MODE=true` | Actions are simulated by the mock. The app shows a banner and every reply ends with a note. The server refuses to start with it in production |
+| **Several requests** | The AI finds further requests in a ticket | Only text the employee typed can become a ticket of its own. A rephrased, unclear or longer list goes to a person whole |
 | **Company separation** | Any request for another company's ticket, member, policy or invite | `404`, as if it did not exist |
 | **Company-entered addresses** | Saving an IT/HR address, and again before every call | In production only public `https://` addresses are called; otherwise the ticket escalates |
 | **Two people, one ticket** | Two admins answer, an admin answers while the agents work, or "Cancel" meets "Go ahead" | The first one counts. A second admin is told (`409 TICKET_CHANGED`); the agents never replace a person's answer |
@@ -57,8 +60,9 @@ The action node checks this before dispatching — it never auto-executes.
 | **Daily AI limit** | The company used its allowance | New tickets go to its team without an AI call; confirmed actions still run |
 | **Confidence threshold** | `confidence < 0.6` after intake | `action_node` escalates before any enterprise API call |
 | **Unknown category** | `category == "unknown"` | Answered from the organisation's knowledge base when it covers the question; otherwise escalated. No API call either way |
-| **API error escalation** | Any `httpx` exception in action node | Sets `status="escalated"`, `error=str(exc)`, routes to escalation node |
+| **API error escalation** | Any `httpx` exception in action node | Sets `status="escalated"`, `error=str(exc)`, routes to escalation node. The same when the system answers `success: false` |
 | **LangSmith silent-execution ban** | Project-wide | Every node decorated with `@traceable` — untraceable execution is a failing test |
+| **Private traces** | Every trace, unless `TRACE_CONTENT=true` | `tracing/private.py` removes ticket text, emails, screenshots, documents, answers and error messages before anything is sent |
 
 ---
 
@@ -131,7 +135,7 @@ All companies share one database and one set of servers. Users, tickets, policy 
 | Tickets, members, invites | Employees see their own tickets; admins see their organisation's. Another company's ID returns `404`, so an ID can't be probed |
 | Policies | Loaded from the database for each ticket (`_load_org_context` in `api/main.py`), limited to the documents this person may use, and searched alongside the bundled samples. They are never added to the shared FAISS index |
 | Live admin feed | Events are stored and streamed by `org_id` |
-| IT/HR system | An admin can save the company's own address and password. Calls carry `X-NeuraDesk-Org-Id`. A company with none uses `ENTERPRISE_API_BASE_URL` |
+| IT/HR system | An admin can save the company's own address and password. Calls carry `X-NeuraDesk-Org-Id`. For a company with none, a person handles the request (in demo mode the mock at `ENTERPRISE_API_BASE_URL`) |
 | Escalation alerts | The company's Slack and support email, else its longest-standing admin. `SUPPORT_EMAIL` is used only for tickets without an organisation |
 
 **Protecting each company's password**
