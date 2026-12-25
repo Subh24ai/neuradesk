@@ -135,7 +135,9 @@ if all pass:
    reply ends with `DEMO_NOTE`. An answer with `success: false` escalates.
 
 Replies may state only what the system's answer proves ("has accepted your password
-reset"), never that an email arrived or that a manager agreed.
+reset"), never that an email arrived or that a manager agreed. Advice from the knowledge
+base is introduced as what the documents say, and `_drop_claimed_events` removes
+sentences that claim something else happened.
 
 > ⚠️ **Never** set the enterprise `user_id` from `entities` / ticket text. That
 > was the critical authorization bug fixed in v1.3 — regressing it lets any user

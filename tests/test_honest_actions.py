@@ -77,6 +77,50 @@ def test_without_a_system_the_ai_is_not_told_that_the_action_ran(no_demo) -> Non
     assert seen and "has already" not in seen[0][1].content
 
 
+def _follow_up(reply: str, **state) -> dict:
+    """The knowledge step for a password reset when the AI answers ``reply``."""
+    retriever = MagicMock()
+    retriever.search.return_value = [{"source": "kb", "content": "A temporary password is emailed.", "score": 5.0}]
+    with patch("agents.knowledge_node.get_retriever", return_value=retriever), \
+         patch("agents.knowledge_node.with_fallback", return_value=reply):
+        return knowledge_node(_state(**state))
+
+
+@pytest.mark.parametrize("claim", [
+    # Written by the real model in a live check.
+    "Use the temporary password that was sent to your personal email address to sign in, then change it immediately.",
+    "A temporary password has been emailed to you.",
+    "Your manager has approved the request.",
+    "We've sent you a link.",
+    "Your new password was generated automatically.",
+])
+def test_the_ai_cannot_claim_that_something_else_happened(claim: str) -> None:
+    """Only the action's own result may be reported, whatever the AI writes."""
+    out = _follow_up(f"{claim} Remember the temporary password expires after 24 hours.")
+    assert out["resolution_template"] == "Remember the temporary password expires after 24 hours."
+    assert not _follow_up(claim)["kb_grounded"]  # nothing left: the standard reply is used
+
+
+@pytest.mark.parametrize("rule", [
+    "Change the temporary password at your first sign-in.",
+    "Once a temporary password has been sent, it is valid for 24 hours.",
+    "New passwords must have 14 characters.",
+    "Software is installed within two working days.",
+])
+def test_rules_from_the_policy_stay(rule: str) -> None:
+    assert _follow_up(rule)["resolution_template"] == rule
+
+
+@pytest.mark.asyncio
+async def test_policy_text_is_marked_as_policy(no_demo) -> None:
+    """A rule such as 'resets are recorded' must not read like a report of what was done."""
+    state = _state(org_api_url="https://itsm.example.com", kb_grounded=True, resolution_template="Every reset is recorded.")
+    with patch("agents.action_node._enterprise_target", new_callable=AsyncMock, return_value=("https://itsm.example.com", "s")), \
+         patch("agents.action_node._post_enterprise", new_callable=AsyncMock, return_value={"success": True}):
+        out = await action_node(state)
+    assert "Your organisation's documents say: Every reset is recorded." in out["resolution"]
+
+
 # ── Demo mode ────────────────────────────────────────────────────────────────
 
 @pytest.mark.asyncio

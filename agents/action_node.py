@@ -683,6 +683,9 @@ async def action_node(state: TicketState) -> TicketState:
         if intent not in _DESTRUCTIVE_INTENTS and state.get("kb_grounded") and state.get("resolution_template")
         else ""
     )
+    if guidance:
+        # What the documents say in general, not something that happened to this request.
+        guidance = f"Your organisation's documents say: {guidance}"
     resolution: str = " ".join(filter(None, (done, guidance, DEMO_NOTE if actions == "demo" else "")))
 
     # 6. Call the enterprise API for the mapped intent.

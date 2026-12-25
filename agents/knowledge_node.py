@@ -93,6 +93,23 @@ def _drop_invented_balances(reply: str) -> str:
     return "".join(kept).strip()
 
 
+# Follow-up advice for an action may explain the rules, but not claim that something else
+# happened ("the temporary password that was sent to you"): only the IT/HR system knows.
+_DONE = r"(?:sent|e-?mailed|mailed|delivered|issued|created|generated|approved|granted|completed|processed|activated|reset|notified|installed)"
+_CLAIMED_EVENT = re.compile(
+    rf"\b(?:was|were|is\s+being|has|have|had|(?:we|you)['’]ve|we)"
+    rf"\s+(?:(?:just|now|already|automatically|successfully|been)\s+)*{_DONE}\b",
+    re.I,
+)
+_NOT_YET = re.compile(r"\b(?:if|when|once|unless|until|after|before)\b", re.I)
+
+
+def _drop_claimed_events(reply: str) -> str:
+    """Remove sentences saying that something was sent, approved, created etc."""
+    parts = re.split(r"(?<=[.!?])(\s+)|(\n+)", reply)
+    return "".join(p for p in parts if p and not (_CLAIMED_EVENT.search(p) and not _NOT_YET.search(p))).strip()
+
+
 def _day(iso: str) -> str:
     """'2026-12-07' → '7 Dec' (raw value if unparseable)."""
     try:
@@ -238,7 +255,8 @@ def knowledge_node(state: TicketState) -> TicketState:
                 "for this employee. Give only follow-up guidance from the excerpts that applies to "
                 "exactly this case (rules, limits, what to do next). It is done: do not tell them to "
                 "submit, request, record or log it anywhere else (no other system, portal or ticket), "
-                "do not restate what was done, and never contradict it. If the excerpts contain no "
+                "do not restate what was done, and never contradict it. Nothing else is known to have "
+                "happened: never say that something was sent, created or approved. If the excerpts contain no "
                 f"such guidance, reply exactly {_NO_GUIDANCE}."
             )
         )
@@ -256,6 +274,8 @@ def knowledge_node(state: TicketState) -> TicketState:
         resolution: str = _drop_invented_balances(raw_reply)
         if resolution != raw_reply:
             log.warning("knowledge_node.invented_balance_removed", ticket_id=state.get("ticket_id"))
+        if not answering:
+            resolution = _drop_claimed_events(resolution)
         resolution = drop_unknown_links(resolution, context)
         if asks_for_secret(resolution):
             # Whatever led to it, the rest of such an answer can't be trusted either.
