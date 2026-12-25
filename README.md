@@ -4,7 +4,7 @@
 
 [![Python 3.11](https://img.shields.io/badge/python-3.11-blue)](https://python.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
-[![Tests](https://img.shields.io/badge/tests-897%20passing-brightgreen)](tests/)
+[![Tests](https://img.shields.io/badge/tests-971%20passing-brightgreen)](tests/)
 
 ## What It Does
 
@@ -35,26 +35,33 @@ graph TD
         D --> S
         S -->|passed| APPR
         APPR -->|no, or allowed<br/>by the company's rules| GATE
-        S -->|not covered · low confidence · about someone else<br/>privileged access · leave dates missing or past<br/>no IT/HR system connected| F
+        S -->|not covered · low confidence · about someone else<br/>privileged access · leave dates in the past<br/>no IT/HR system connected| F
     end
 
     LLM[AI model<br/>a backup takes over if it fails] -.- B
     LLM -.- C
     B -.->|several requests in one ticket:<br/>the others become new tickets| API
+    S -->|leave dates or the name<br/>of the system are missing| ASK{NeuraDesk asks<br/>the employee}
+    ASK -->|answer: goes on with it| D
+    ASK -->|two unclear answers| F
+    ASK -->|no answer in 7 days| X
     S -->|policy question answered<br/>no API call| E
     GATE -->|no| ENT[The company's own IT/HR system<br/>in demo mode: a labelled simulation]
     GATE -->|yes| WAIT{Employee confirms?}
     WAIT -->|confirm: resumes with the same triage| ENT
     WAIT -->|cancel| X([Closed<br/>nothing changed])
-    APPR -->|yes| BOSS{Manager or admin<br/>approves?}
+    APPR -->|yes| BOSS{Manager, HR or admin<br/>approves?}
     BOSS -->|yes: exactly this request<br/>is carried out| ENT
     BOSS -->|no, with a reason| X
     BOSS -->|nobody decides in time| H
     ENT -->|done| E([Resolved<br/>live timeline · email])
     ENT -->|API error after retries| F
 
-    F -->|email · Slack| H([Human queue<br/>Admin dashboard])
-    H -->|admin replies and resolves| E
+    F -->|email · Slack| H([IT team or HR team<br/>Helpdesk dashboard])
+    H -->|person replies and resolves| E
+    H -->|Try again: same action,<br/>never carried out twice| ENT
+    H -->|good reply saved as an article| KB[(Company's documents)]
+    KB -.-> C
     E -->|employee: this didn't solve it| H
 
     EXT1([External agent]) -.->|A2A: HTTP / SSE| C
@@ -99,7 +106,12 @@ graph TD
 - ✅ Multimodal input — plain text and base-64 encoded screenshots (PNG, JPEG, GIF or WebP, up to 1 MB)
 - ✅ A2A protocol endpoint on the Knowledge Agent (agent-to-agent interop)
 - ✅ Production safety — destructive actions gated behind explicit confirmation; **every** enterprise action targets only the authenticated submitter (identity comes from the JWT, never from free-text in the ticket), and cross-user requests escalate to a human
-- ✅ Approvals — leave and access wait for the employee's manager or an admin, never for the employee; admins can let short leave or listed systems through, and undecided requests are passed on
+- ✅ Asks when something is missing — "I need leave" gets "Which dates do you need?", and the request goes on with the answer
+- ✅ Separate IT and HR teams — people with the IT support or HR support role see only their own team's tickets; once someone has HR support, admins no longer see HR tickets
+- ✅ Private notes and corrections — support staff leave notes the employee never sees, and correct the category, priority or team
+- ✅ Learns from unanswered questions — a list of what the documents didn't answer; a good reply becomes an article in one step
+- ✅ "Try again" for an action the company's system didn't carry out — with the same key, so it can't happen twice
+- ✅ Approvals — leave and access wait for the employee's manager, HR support or an admin, never for the employee; admins can let short leave or listed systems through, and undecided requests are passed on
 - ✅ Tickets are conversations — employees reply and reopen, admins assign tickets to each other, and the team is told when an answer is overdue
 - ✅ "Did this solve it?" under every answer — admins see the results per kind of request
 - ✅ Data retention — each company can have screenshots and closed tickets deleted after a number of days; off until an admin sets it
@@ -323,18 +335,18 @@ neuradesk/
 | `GET` | `/tickets/summary` | JWT | The caller's ticket counts by status |
 | `GET` | `/tickets/{id}` | JWT | Full ticket state by ID |
 | `GET` | `/tickets/{id}/comments` | JWT | The messages on one of the caller's tickets |
-| `POST` | `/tickets/{id}/comments` | JWT | Write to the support team. `409 TICKET_CLOSED` on a closed ticket |
+| `POST` | `/tickets/{id}/comments` | JWT | Write to the support team, or answer NeuraDesk's question (`awaiting_details`): the ticket then goes on. `409 TICKET_CLOSED` on a closed ticket |
 | `POST` | `/tickets/{id}/reopen` | JWT | Reopen a resolved or failed ticket within `REOPEN_DAYS` (30) and say what is wrong; a person takes over |
 | `PUT` | `/tickets/{id}/feedback` | JWT | "Did this solve it?" — `{"helpful": true}` or `false` |
 | `WS` | `/ws/{ticket_id}` | JWT (first message) | Stream per-node status events in real time |
 | `POST` | `/tickets/{id}/confirm-action` | JWT | Execute a confirmed destructive action — resumes from the original triage (never re-classifies). Account lock/delete also turns off the NeuraDesk sign-in; `409 LAST_ADMIN` for an organisation's only admin |
-| `POST` | `/tickets/{id}/cancel` | JWT | Cancel a request that waits for confirmation or approval — closes the ticket as `cancelled`, nothing is changed |
+| `POST` | `/tickets/{id}/cancel` | JWT | Cancel a request that waits for confirmation, approval or an answer — closes the ticket as `cancelled`, nothing is changed |
 
 **Approvals**
 
 | Method | Endpoint | Auth | Description |
 |---|---|---|---|
-| `GET` | `/approvals` | JWT | Leave and access requests waiting for the caller, and the latest decisions. Managers see those sent to them, admins all but their own |
+| `GET` | `/approvals` | JWT | Leave and access requests waiting for the caller, and the latest decisions. Managers see those sent to them. Those without a manager are seen by HR support (leave) or the admins (access, and leave while nobody has HR support), never one's own |
 | `POST` | `/approvals/{id}/decision` | JWT | `{"approve": true}`, or `false` with a `comment` the employee can read. `403 SELF_APPROVAL` for one's own request, `409 APPROVAL_CLOSED` when it was already decided |
 
 **Organisation**
@@ -345,19 +357,27 @@ neuradesk/
 | `GET` | `/orgs/settings` | JWT (admin) | The organisation's IT/HR system, Slack, support email, approval rules, response targets and retention periods — secrets only as set / not set |
 | `PATCH` | `/orgs/settings` | JWT (admin) | Change them; omitted fields stay, `null` clears one |
 | `GET` | `/orgs/members` | JWT (admin) | Verified members of the organisation |
-| `PATCH` | `/orgs/members/{user_id}` | JWT (admin) | Change a member's role, team or manager, or deactivate / reactivate them. Not your own account, and one active admin must remain |
+| `PATCH` | `/orgs/members/{user_id}` | JWT (admin) | Change a member's role (`member`, `it_support`, `hr_support`, `admin`), team or manager, or deactivate / reactivate them. Not your own account, and one active admin must remain |
 | `POST` | `/orgs/invite/regenerate` | JWT (admin) | Replace the organisation's own code. People join with the single-use codes from `/admin/invites`, not with this one |
 
-**Admin — always limited to the admin's own organisation**
+**Support staff and admins — always limited to their own organisation**
+
+"Staff" means IT support, HR support or admin, each limited to the tickets of their own team (`404` for the others). Admins cover IT, and HR as long as nobody has the HR support role.
 
 | Method | Endpoint | Auth | Description |
 |---|---|---|---|
-| `GET` | `/admin/tickets` | JWT (admin) | All tickets of the organisation — `limit`, `offset`, `status`, `assigned` (`me` or `nobody`), `overdue` and `q` (search) |
-| `GET` | `/admin/stats` | JWT (admin) | Ticket statistics, overdue tickets and the answers to "Did this solve it?" |
-| `PATCH` | `/admin/tickets/{ticket_id}` | JWT (admin) | Set the status and add a reply; when resolving, the reply becomes the ticket's resolution. The employee is emailed. Send the status you were looking at as `expected_status` to get `409 TICKET_CHANGED` instead of replacing an answer someone else just gave |
-| `PUT` | `/admin/tickets/{ticket_id}/assignee` | JWT (admin) | Give a ticket to an admin (`{"user_id": …}`, `null` for nobody); they are emailed |
-| `GET` | `/admin/tickets/{ticket_id}/comments` | JWT (admin) | The messages on a ticket |
-| `POST` | `/admin/tickets/{ticket_id}/comments` | JWT (admin) | Add a note — the employee can see it and is emailed |
+| `GET` | `/admin/tickets` | JWT (staff) | Tickets of the caller's teams — `limit`, `offset`, `status`, `desk` (`it` or `hr`), `assigned` (`me` or `nobody`), `overdue` and `q` (search) |
+| `GET` | `/admin/stats` | JWT (staff) | Ticket statistics, overdue tickets and the answers to "Did this solve it?" |
+| `PATCH` | `/admin/tickets/{ticket_id}` | JWT (staff) | Set the status and add a reply; when resolving, the reply becomes the ticket's resolution. The employee is emailed. Send the status you were looking at as `expected_status` to get `409 TICKET_CHANGED` instead of replacing an answer someone else just gave |
+| `GET` | `/admin/staff` | JWT (staff) | Who a ticket can be given to |
+| `PATCH` | `/admin/tickets/{ticket_id}/sorting` | JWT (staff) | Correct `category`, `priority` or `desk`. Nothing is carried out. `409 TICKET_BUSY` while NeuraDesk or an approver still works on it |
+| `POST` | `/admin/tickets/{ticket_id}/retry` | JWT (staff) | Carry out an action that failed again, with the same `Idempotency-Key`. `409 NOTHING_TO_RETRY` if there is none |
+| `POST` | `/admin/tickets/{ticket_id}/article` | JWT (staff) | Save an answer as a document: `title`, `content`, `audience`, `teams` |
+| `GET` | `/admin/kb/gaps` | JWT (staff) | Questions the documents didn't answer, or whose answer didn't help |
+| `POST` | `/admin/kb/gaps/{ticket_id}/dismiss` | JWT (staff) | Take one off the list |
+| `PUT` | `/admin/tickets/{ticket_id}/assignee` | JWT (staff) | Give a ticket to someone of its team (`{"user_id": …}`, `null` for nobody); they are emailed |
+| `GET` | `/admin/tickets/{ticket_id}/comments` | JWT (staff) | The messages and private notes on a ticket |
+| `POST` | `/admin/tickets/{ticket_id}/comments` | JWT (staff) | Write to the employee, who is emailed; with `"internal": true` a private note only staff can read |
 | `GET` | `/admin/kb` | JWT (admin) | The organisation's policy documents |
 | `POST` | `/admin/kb` | JWT (admin) | Add a policy document as text. `audience` is `everyone`, `admins` or `teams` (then list `teams`) |
 | `POST` | `/admin/kb/upload` | JWT (admin) | Add one from a PDF, TXT, MD or DOCX file (10 MB at most), with the same `audience` fields |
@@ -368,8 +388,8 @@ neuradesk/
 | `DELETE` | `/admin/invites/{invite_id}` | JWT (admin) | Revoke an invite that hasn't been used |
 | `GET` | `/admin/usage` | JWT (admin) | AI use today and this month, and the daily limit |
 | `GET` | `/admin/audit` | JWT (admin) | Who did what, newest first — `limit`, `offset`, `action` and `q` (search) |
-| `POST` | `/admin/stream-token` | JWT (admin) | 60-second token that can only open the admin stream |
-| `GET` | `/admin/stream` | Stream token (query) | SSE stream of ticket events (admin) — durable, DB-backed, correct across multiple workers |
+| `POST` | `/admin/stream-token` | JWT (staff) | 60-second token that can only open the admin stream |
+| `GET` | `/admin/stream` | Stream token (query) | SSE stream of ticket events of the caller's teams — durable, DB-backed, correct across multiple workers |
 
 **External agents and health**
 
@@ -561,23 +581,35 @@ Figures above were measured with Groq `llama-3.3-70b-versatile` / `llama-3.1-8b-
 | ✅ Tickets and screenshots were kept for ever | Each company can set after how many days they are deleted |
 | ✅ After an action, a reply could quote a bundled sample policy as "your organisation's documents", or say that something "will be routed" or "has been recorded" | Only the company's own documents are quoted, and such sentences are removed |
 
+### Fixed in v1.10 (missing workflows)
+
+| Issue | Fix |
+|---|---|
+| ✅ "I need leave" without dates went to a person | NeuraDesk asks, at most twice, and goes on with the answer |
+| ✅ Every admin could read sick leave and pay questions, and nobody could answer tickets without being an admin | IT support and HR support roles; HR tickets are private to HR support |
+| ✅ Colleagues could only write what the employee also reads, and a wrong category stayed wrong | Private notes; category, priority and team can be corrected |
+| ✅ The same unanswered question came back again and again | List of unanswered questions; a reply becomes an article |
+| ✅ When a company's system was down, a person had to do the work by hand | "Try again" |
+
 ### Remaining
 
 - If a server process is killed, the tickets it was working on are marked as failed within a few minutes and the employee is asked to send them again
 
 - No ready-made connector for a real ITSM/HR product yet: a company's system must offer the endpoints listed above. Until one is connected, those requests go to a person (`services/enterprise_api.py` is a mock for demo mode)
+- A general question goes to HR when its words are about pay, leave, health, contracts or a conflict. That can be wrong; support staff can move a ticket
+- Admins still see in the activity log that somebody asked for leave (no dates or text), and a company's backups hold every ticket
 - Response targets count all hours, day and night: office hours and holidays aren't known
 - An approver can't change a request (other dates, say), only reject it with a reason
 - Deleting old tickets doesn't reach database backups, emails already sent or server logs
 - The default backup model is also on Groq: it covers a failing model or a used-up quota, not an outage of Groq itself. Add a model from another provider for that (`LLM_FALLBACK_MODELS`)
-- No filter catches every prompt injection. A false statement in a company's own document reads like any other policy, so only admins can upload, and no text can make NeuraDesk skip its safety checks
+- No filter catches every prompt injection. A false statement in a company's own document reads like any other policy, so only admins can upload documents and only support staff can write articles, and no text can make NeuraDesk skip its safety checks
 - Audit log: RotatingFileHandler, 10 MB max, 5 backups (~60 MB cap)
 - RAG answer relevancy 0.44 — corpus too small; improves with more KB documents
 - Emails are sent from one platform-wide SMTP account; companies can't use their own sender yet
 - Row-level security needs PostgreSQL; on SQLite only the application's queries keep companies apart
 - The MCP server can look up any company's ticket by ID, so run it only on a trusted machine
 - Cross-user / delegated actions escalate to a human — no admin "act on behalf of" role yet
-- Leave dates written as numbers (`22/12/2026`) aren't read, because day and month can be swapped; the ticket goes to a person
+- Leave dates written as numbers (`22/12/2026`) aren't read, because day and month can be swapped; NeuraDesk asks for them with the month as a word
 - Groq's free tier (8,000 tokens a minute, and a daily number of requests per model that depends on your account) slows back-to-back tickets. When every model is used up, tickets go to a person
 
 ## Roadmap
@@ -595,6 +627,7 @@ Figures above were measured with Groq `llama-3.3-70b-versatile` / `llama-3.1-8b-
 - ✅ **v1.7 production safety** — no repeated actions, backup AI model and usage limits, prompt-injection defence, document permissions, row-level security, activity log, error alerts, AI quality checks on GitHub — 705 tests green
 - ✅ **v1.8 new design and team use** — every page redesigned, profile pages, safe parallel use by several admins and companies, protected email codes, clean updates — 722 tests green
 - ✅ **v1.9 complete workflow** — approvals, replies and reopening, assignment and response targets, feedback on answers, data retention — 897 tests green
+- ✅ **v1.10 missing workflows** — questions for missing details, IT and HR teams, private notes and corrections, learning from unanswered questions, "Try again" — 971 tests green
 
 ---
 

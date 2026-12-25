@@ -23,12 +23,15 @@ flowchart TD
 
     AC -->|status=resolved| DONE([Ticket resolved<br/>resolution + trace_url])
     AC -->|status=awaiting_confirmation| WAIT([Graph ends<br/>employee confirms or cancels])
-    AC -->|status=awaiting_approval| APPR([Graph ends<br/>manager or admin decides])
+    AC -->|status=awaiting_approval| APPR([Graph ends<br/>manager, HR support or admin decides])
+    AC -->|status=awaiting_details| ASK([Graph ends<br/>employee answers a question])
+    ASK -->|answer: starts again at the action agent| AC
     APPR -->|approved<br/>graph reruns with the stored request| IN
     WAIT -->|confirm-action<br/>graph reruns with the saved triage| IN
     WAIT -->|cancel| CAN([Cancelled])
     ES --> HQ([Human queue<br/>email · Slack · admin dashboard])
-    HQ -->|admin resolves| DONE
+    HQ -->|staff resolve| DONE
+    HQ -->|Try again| AC
 
     LangSmith[(LangSmith<br/>every node traced<br/>IDs, status, timings, tokens only)]
     IN & KN & AC & ES -.-> LangSmith
@@ -46,7 +49,8 @@ The action node checks this before dispatching — it never auto-executes.
 | **Destructive action gate** | `intent` ∈ `{access_revoke, account_lock, account_delete}` | Requires `action_confirmed=True` in state; otherwise stops at `status="awaiting_confirmation"` until the employee confirms or cancels |
 | **Account removal** | Confirmed `account_lock` / `account_delete` | Deactivates the NeuraDesk sign-in and revokes its sessions; refused for an organisation's only admin |
 | **Leave dates** | No dates, or past or reversed dates | Escalates instead of recording leave (a question without dates is answered from policy) |
-| **Approval gate** | `intent` ∈ `{leave_approval, access_request}` | Stops at `status="awaiting_approval"` until the employee's manager or another admin approves, unless the company's own rules allow it. Nobody can approve their own request; if nobody else can, it escalates |
+| **Approval gate** | `intent` ∈ `{leave_approval, access_request}` | Stops at `status="awaiting_approval"` until the employee's manager, HR support (leave) or another admin approves, unless the company's own rules allow it. Nobody can approve their own request; if nobody else can, it escalates |
+| **Missing detail** | Leave without readable dates, access or software without a name | Asks the employee (`status="awaiting_details"`), at most twice, then a person takes over. Closed after `DETAILS_DAYS` without an answer |
 | **Cross-user and privileged requests** | Names another person, or asks for admin/production access | Escalates; the action target is always the signed-in submitter |
 | **No IT/HR system connected** | An action is needed, but the company has connected no system and `DEMO_MODE` is off | Escalates and says that nothing was changed; no confirmation is asked for |
 | **Demo mode** | `DEMO_MODE=true` | Actions are simulated by the mock. The app shows a banner and every reply ends with a note. The server refuses to start with it in production |
@@ -141,9 +145,9 @@ All companies share one database and one set of servers. Users, tickets, policy 
 
 | Area | How |
 |---|---|
-| Tickets, members, invites | Employees see their own tickets; admins see their organisation's. Another company's ID returns `404`, so an ID can't be probed |
+| Tickets, members, invites | Employees see their own tickets; support staff see their team's (section 15). Another company's ID returns `404`, so an ID can't be probed |
 | Policies | Loaded from the database for each ticket (`_load_org_context` in `api/main.py`), limited to the documents this person may use. Their passages and vectors are stored with the `org_id` and have row-level security too |
-| Live admin feed | Events are stored and streamed by `org_id` |
+| Live admin feed | Events are stored and streamed by `org_id` and team |
 | IT/HR system | An admin can save the company's own address and password. Calls carry `X-NeuraDesk-Org-Id`. For a company with none, a person handles the request (in demo mode the mock at `ENTERPRISE_API_BASE_URL`) |
 | Escalation alerts | The company's Slack and support email, else its longest-standing admin. `SUPPORT_EMAIL` is used only for tickets without an organisation |
 
@@ -234,3 +238,36 @@ Leave and access need a yes from someone other than the employee. What the appro
 Each company chooses how many days screenshots and closed tickets are kept; until then nothing is deleted. A ticket goes together with its messages, approvals, stored screenshot and the agent graph's saved state.
 
 **What stays:** the activity log (until `AUDIT_RETENTION_DAYS`), which holds names of people and kinds of request but no ticket text, plus database backups, emails already sent and logs, which NeuraDesk can't reach.
+
+---
+
+### 15. An IT team and an HR team
+
+Every ticket has a `desk`, `it` or `hr`, set by `core/desks.py`: leave is always HR, a general question is HR when its words are about pay, leave, health, contracts or a conflict, and everything else is IT. `api/desks.py` is the one place that says who handles a desk. Lists, search, numbers, single tickets, the live feed, emails, assignment and approvals all ask it.
+
+| Role | IT tickets | HR tickets | People, documents, settings |
+|---|---|---|---|
+| Admin | yes | only while nobody has HR support | yes |
+| IT support | yes | no | no |
+| HR support | no | yes, and decides leave | no |
+| Member | own | own | no |
+
+**Why:** a small company with one admin must keep working without setting anything up, and a company with HR staff expects sick leave to be private from its IT people. A ticket of the other team answers `404`, as another company's does.
+
+**Trade-offs:** words can be misleading. Doubtful ones count as HR, because a needless look by HR does less harm than the opposite, and staff can move a ticket. The leave of the only HR person is decided by the admins. Slack and a shared support mailbox only learn that there is an HR ticket, not what it says.
+
+---
+
+### 16. Going on from where a ticket stopped
+
+A question to the employee and "Try again" both use `tickets.resume` (`api/resume.py`): what the next run needs, stored with the ticket. The ticket goes back into the normal queue and starts at the action agent, so nothing is sorted or paid for twice.
+
+- **Question:** the answer is read by the same rules as the request. It can add dates or a name; it can't change who the action is for or what kind of action it is.
+- **Try again:** the same action with the same `Idempotency-Key`, so a system that did carry it out the first time doesn't do it again. The original response target stays.
+
+---
+
+### 17. Learning from unanswered questions
+
+A question the documents didn't answer, or whose answer didn't help, is marked with `tickets.kb_gap`. Support staff turn a reply into an article, which is stored and searched like any uploaded document and passes the same check for hidden orders. The text is never published automatically: a reply to one person can hold private details.
+
