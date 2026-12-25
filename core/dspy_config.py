@@ -20,6 +20,10 @@ _cfg = get_settings()
 # Older DSPy versions did this when imported; everything that runs the agents needs it.
 configure_logging()
 
+# DSPy keeps every question and answer in ~/.dspy_cache by default: the texts of all
+# companies' tickets, for ever. Answers are reused from memory only.
+dspy.configure_cache(enable_disk_cache=False, enable_memory_cache=True, memory_max_entries=1000)
+
 
 class _Adapter(dspy.ChatAdapter):
     """DSPy's normal format, with provider errors passed on unchanged.
@@ -60,7 +64,7 @@ class _History(list):  # type: ignore[type-arg]
 def _build(name: str, api_key: str) -> dspy.LM:
     """One DSPy model per name and key."""
     # No retries here: with_fallback() waits or moves to the backup model.
-    lm = dspy.LM(name, api_key=api_key, timeout=_cfg.llm_timeout, max_tokens=1000, num_retries=0)
+    lm = dspy.LM(name, api_key=api_key, timeout=_cfg.llm_timeout, temperature=0.0, max_tokens=1000, num_retries=0)
     lm.history = _History()
     return lm
 

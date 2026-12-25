@@ -14,8 +14,8 @@ product overview and API reference, see [README.md](README.md).
 | Docker + Docker Compose | recent | optional — SQLite works without it |
 | A Groq API key | — | default LLM provider; swappable to Anthropic/OpenAI |
 
-First run downloads two sentence-transformers models (~120 MB total) into
-`~/.cache/huggingface`: the embedder (`all-MiniLM-L6-v2`) and cross-encoder
+First run downloads two sentence-transformers models (~530 MB total) into
+`~/.cache/huggingface`: the embedder (`all-mpnet-base-v2`) and cross-encoder
 (`ms-marco-MiniLM-L-6-v2`). After that, everything runs offline.
 
 ---
@@ -99,7 +99,7 @@ intake_node → knowledge_node → action_node → [escalation_node] → END
 | Node | File | Responsibility |
 |---|---|---|
 | `intake_node` | `agents/intake_node.py` | Vision OCR (image tickets) → DSPy triage (one AI call, which also finds further requests) → category, intent, priority, confidence, entities |
-| `knowledge_node` | `agents/knowledge_node.py` | Hybrid FAISS + BM25 + cross-encoder retrieval → grounded resolution (top-3 chunks; long tickets are searched in sections, top-5) |
+| `knowledge_node` | `agents/knowledge_node.py` | Search by meaning and by keywords + cross-encoder → grounded resolution (top-3 chunks; long tickets are searched in sections, top-5) |
 | `action_node` | `agents/action_node.py` | Safety gates, then the enterprise API call |
 | `escalation_node` | `agents/escalation_node.py` | Human handoff + email/Slack notifications |
 
@@ -301,7 +301,7 @@ requests that change the AI. It needs a `GROQ_API_KEY` secret in the repository
 | `ALLOWED_ORIGINS` | `localhost:5173,4173` | CORS allowlist (comma-separated) |
 | `GCS_BUCKET` | — | screenshot upload target; unset → uploads skipped |
 | `ORG_CREATION_SECRET` | — | if set, creating a new org requires this token |
-| `INCLUDE_SAMPLE_KB` | `true` | serve the bundled demo policies to orgs that uploaded none |
+| `INCLUDE_SAMPLE_KB` | `true` | serve the bundled made-up policies to orgs that uploaded none; only works together with `DEMO_MODE=true` |
 | `KB_SAMPLE_FALLBACK` | `false` | if an org's own docs don't match, answer from the samples instead of escalating |
 | `LANGCHAIN_TRACING_V2` / `LANGCHAIN_API_KEY` / `LANGCHAIN_PROJECT` | `false` / — / `neuradesk-dev` | LangSmith tracing. `tracing/private.py` lets only IDs, category, status, timings and token counts through |
 | `TRACE_CONTENT` | `false` | `true` also sends ticket texts, screenshots, emails and documents to LangSmith. Only for debugging with invented data |
@@ -327,8 +327,8 @@ requests that change the AI. It needs a `GROQ_API_KEY` secret in the repository
 | `RAG_VERIFY_FLOOR` | `-9.0` | Passages between this and `RAG_SCORE_THRESHOLD` are checked by the LLM instead of discarded (see `tests/eval_kb_coverage.py`) |
 | `AUDIT_LOG_PATH` | `services/audit.jsonl` | Where the mock enterprise API writes its audit log |
 | `AUDIT_LOG_MAX_BYTES` / `AUDIT_LOG_BACKUP_COUNT` | `10485760` (10 MB) / `5` | Size at which the audit log rotates / how many old files are kept |
-| `FAISS_INDEX_PATH` | `faiss_index.bin` | Saved search index; its documents go next to it in `faiss_index.docs.json` |
-| `FAISS_RELOAD_SENTINEL` | `faiss_reload.sentinel` | File touched when the saved index changes, so every running worker reloads it. Workers must share this path |
+| `MAX_TICKETS_AT_ONCE` | `10` | Tickets one server process works on at once; more wait as "pending" |
+| `EMBED_MODEL` | `all-mpnet-base-v2` | Finds passages by meaning. After a change, run `python -m scripts.migrate_db` |
 
 All tunable constants (timeouts, retry delays, RAG thresholds,
 `escalation_confidence_threshold`) live in `core/config.py` and are overridable
@@ -344,6 +344,7 @@ via same-named uppercase env vars.
 python -m scripts.migrate_db
 ```
 
+It also prepares documents for search that were uploaded before that existed.
 It handles all three cases (see `scripts/migrate_db.py`): an **empty** database
 gets the full schema created from the models and is stamped at head; an
 **Alembic-versioned** database is upgraded (`alembic upgrade head`); an
@@ -371,6 +372,33 @@ alembic downgrade -1          # roll back one
 output so the chain stays linear (single head). Models live in `api/models.py`;
 keep the ORM model and the migration in sync.
 
+### PostgreSQL needs pgvector
+
+The document search stores its vectors in PostgreSQL with the pgvector extension.
+`docker/postgres/Dockerfile` adds it to the `postgres:16-alpine` image this project has
+always used, so an existing database keeps working. Managed databases such as Amazon RDS
+offer the extension already. To update an existing installation:
+
+```bash
+# 1. Backup
+docker compose exec -T db pg_dump -U neuradesk -Fc neuradesk > neuradesk-backup.dump
+# 2. Same data, database image with pgvector (the app is offline for some seconds)
+docker compose up -d --build db
+# 3. New table and indexes; prepares the documents
+python -m scripts.migrate_db
+```
+
+To go back, with the new code still in place, and then start the old code:
+
+```bash
+alembic downgrade s9m0n1o2p3q4
+docker compose exec db psql -U neuradesk -c "DROP EXTENSION vector"
+```
+
+Don't use the ready-made `pgvector/pgvector` image with an existing data folder: it is
+based on Debian, which sorts text in another order than Alpine, so indexes would be wrong.
+(For a new, empty database, as in the GitHub checks, it is fine.)
+
 ---
 
 ## 8. Extending the system
@@ -393,22 +421,25 @@ keep the ORM model and the migration in sync.
 
 Each organisation brings **its own** policies. Admins upload them with
 `POST /admin/kb` (text) or `POST /admin/kb/upload` (PDF/TXT/MD/DOCX, ≤ 10 MB);
-they are stored per org in `org_knowledge_docs` and loaded **per ticket** for that
-org only — they are never added to the shared index, so one org's documents can
-never answer another org's ticket.
+they are stored per org in `org_knowledge_docs`. Right after the upload each document is
+split into passages and embedded once (`api/kb_search.py`, table `kb_passages`). Both
+tables have `org_id` and row-level security, and a search only looks in the documents
+this person may read.
 
 How retrieval treats them (`HybridRetriever.search`):
 
-1. Uploaded docs are split into one passage per paragraph (`rag.loader.chunk_text`;
-   long PDF pages are sentence-split, ≤ 900 chars) so every section of a long
-   handbook is searchable, then BM25-prefiltered and cross-encoder reranked.
+1. One passage per paragraph (`rag.loader.chunk_text`; long PDF pages are split at
+   sentences, ≤ 900 chars). The database returns the 20 passages closest in meaning
+   (pgvector) and the 20 best by keywords; a cross-encoder reranks them. On SQLite the
+   same search runs in Python, which is meant for tests and small trials.
 2. **The org's documents are authoritative.** If the best org passage clears
    `RAG_SCORE_THRESHOLD`, only org passages are used — never blended with sample
    text that could contradict the org's policy.
 3. Org has docs but none match → the ticket escalates to a human (set
    `KB_SAMPLE_FALLBACK=true` to answer from the bundled samples instead).
-4. Org has uploaded nothing → the bundled demo policies in `rag/data/` are used
-   (`INCLUDE_SAMPLE_KB=false` disables them entirely for production).
+4. Org has uploaded nothing → a person gets the ticket. With `DEMO_MODE=true` the
+   made-up policies in `rag/data/` answer instead (`INCLUDE_SAMPLE_KB=false` turns
+   that off too).
 
 The `rag/data/*.md` files are **fictional sample policies** for demos and tests;
 edit them only to change the demo corpus.
@@ -486,7 +517,7 @@ neuradesk/
 ├── api/             # FastAPI app: auth, tickets, WebSocket, admin, A2A, models
 ├── core/            # config, LLM factory, DSPy config, injection guard, secret encryption, outbound address checks
 ├── services/        # mock ITSM/HR/IAM enterprise APIs + audit log
-├── rag/             # hybrid retriever (FAISS + BM25 + cross-encoder) + loader + data/
+├── rag/             # embeddings, reranking, text splitting + data/
 ├── dspy_modules/    # DSPy triage signature + compiled classifier + training data
 ├── notifications/   # Slack webhook alerts
 ├── storage/         # GCS image upload

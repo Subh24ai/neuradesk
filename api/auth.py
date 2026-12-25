@@ -1175,7 +1175,7 @@ def update_me(
     first, last = req.first_name.strip(), req.last_name.strip()
     if not first or not last:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail={"error": "First and last name are required", "code": "NAME_REQUIRED"},
         )
     user.first_name, user.last_name = first, last

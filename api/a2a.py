@@ -30,6 +30,7 @@ from agents.knowledge_node import knowledge_node
 from agents.state import TicketState
 from core.config import get_settings
 from core.security import input_guard
+from core.threads import in_slow_thread
 
 log = structlog.get_logger(__name__)
 _cfg = get_settings()
@@ -69,7 +70,7 @@ def get_a2a_key(
 _AGENT_CARD: dict[str, Any] = {
     "name": "NeuraDesk Knowledge Agent",
     "description": (
-        "Resolves IT and HR support queries using hybrid FAISS + BM25 "
+        "Resolves IT and HR support queries using hybrid semantic + keyword "
         "retrieval over the NeuraDesk knowledge base. Returns a grounded "
         "one-sentence resolution together with the source chunks."
     ),
@@ -243,8 +244,7 @@ async def task_send(
         }
 
     try:
-        loop = asyncio.get_running_loop()
-        answer, chunks = await loop.run_in_executor(None, _run_knowledge_query, query)
+        answer, chunks = await in_slow_thread(_run_knowledge_query, query)
     except Exception as exc:
         log.exception("a2a.task_send.error", task_id=task_id)
         return {

@@ -42,6 +42,7 @@ _RULES: dict[str, tuple[str | None, str]] = {
     "users": (f"org_id = {_ORG}", "SELECT, UPDATE"),
     "tickets": (f"org_id = {_ORG}", "SELECT, INSERT, UPDATE, DELETE"),
     "org_knowledge_docs": (f"org_id = {_ORG}", "SELECT, INSERT, UPDATE, DELETE"),
+    "kb_passages": (f"org_id = {_ORG}", "SELECT, INSERT, UPDATE, DELETE"),
     "invites": (f"org_id = {_ORG}", "SELECT, INSERT, UPDATE, DELETE"),
     "admin_events": (f"org_id = {_ORG}", "SELECT, INSERT, DELETE"),
     "audit_events": (f"org_id = {_ORG}", "SELECT, INSERT"),  # entries can't be changed or removed

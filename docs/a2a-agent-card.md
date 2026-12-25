@@ -11,7 +11,7 @@ natural-language IT/HR queries to receive grounded, knowledge-base-backed answer
 ```json
 {
   "name": "NeuraDesk Knowledge Agent",
-  "description": "Resolves IT and HR support queries using hybrid FAISS + BM25 retrieval over the NeuraDesk knowledge base. Returns a grounded one-sentence resolution together with the source chunks.",
+  "description": "Resolves IT and HR support queries using hybrid semantic + keyword retrieval over the NeuraDesk knowledge base. Returns a grounded one-sentence resolution together with the source chunks.",
   "url": "http://<host>",
   "version": "1.0.0",
   "documentationUrl": "/docs",
@@ -72,7 +72,7 @@ Both task endpoints need the header `Authorization: Bearer <A2A_API_KEY>`. Set `
 
 ## What it can answer
 
-- Answers come from the bundled sample policies only. A company's own documents are never used, because the caller isn't signed in to a company.
+- Answers come from the bundled sample policies only, and only with `DEMO_MODE=true`; otherwise questions are passed to a person. A company's own documents are never used, because the caller isn't signed in to a company.
 - If nothing matches, the task is `completed` with the text "No answer found in the knowledge base."
 - A question that looks like a prompt-injection attempt is `completed` with "This question can't be answered automatically.", without asking the AI.
 - The agent only answers. It can't run actions such as a password reset.

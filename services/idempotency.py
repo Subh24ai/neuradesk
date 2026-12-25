@@ -78,7 +78,7 @@ async def idempotency_middleware(
                 return JSONResponse(
                     {"detail": {"error": "This Idempotency-Key was used for a different request",
                                 "code": "IDEMPOTENCY_KEY_REUSED"}},
-                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 )
             log.info("enterprise.idempotent_replay", path=request.url.path)
             return _replay(entry)

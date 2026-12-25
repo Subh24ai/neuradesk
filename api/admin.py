@@ -35,6 +35,7 @@ from api.auth import (
     get_current_user,
 )
 from api.email import send_admin_reply
+from api.kb_search import index_after_upload
 from api.models import (
     MAX_OFFSET,
     AuditEventModel,
@@ -52,6 +53,7 @@ from api.models import (
     KnowledgeDocListResponse,
     KnowledgeDocResponse,
     KnowledgeDocUpdate,
+    KnowledgePassageModel,
     OrgKnowledgeDocModel,
     TicketCommentModel,
     TicketListResponse,
@@ -464,6 +466,7 @@ def _record_kb(db: Session, action: str, doc: OrgKnowledgeDocModel, admin: UserM
 )
 def create_kb_doc(
     req: KnowledgeDocCreate,
+    background: BackgroundTasks,
     current_user: UserModel = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> KnowledgeDocResponse:
@@ -486,6 +489,7 @@ def create_kb_doc(
     db.commit()
     db.refresh(doc)
     log.info("admin.kb_doc_created", doc_id=doc.id, org_id=current_user.org_id)
+    background.add_task(index_after_upload, db.get_bind(), doc.org_id, doc.id)
 
     return KnowledgeDocResponse.model_validate(doc)
 
@@ -497,7 +501,7 @@ _ALLOWED_EXTENSIONS = {".pdf", ".txt", ".md", ".docx"}
 def _unreadable_text_file() -> HTTPException:
     """422 for a .txt/.md upload that isn't text."""
     return HTTPException(
-        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
         detail={"error": "This doesn't look like a text file. Save it as plain text (UTF-8) and retry.",
                 "code": "TEXT_UNREADABLE"},
     )
@@ -544,7 +548,7 @@ def _extract_text(filename: str, raw: bytes) -> str:
             text = "\n\n".join(p.strip() for p in pages if p.strip()).replace("\x00", "").strip()
             if not text:
                 raise HTTPException(
-                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                     detail={"error": "PDF contains no extractable text (scanned image PDF?)", "code": "PDF_NO_TEXT"},
                 )
             return text
@@ -552,7 +556,7 @@ def _extract_text(filename: str, raw: bytes) -> str:
             raise
         except Exception as exc:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail={"error": "This PDF couldn't be read. It may be damaged or password-protected.", "code": "PDF_PARSE_ERROR"},
             ) from exc
     if ext == ".docx":
@@ -562,7 +566,7 @@ def _extract_text(filename: str, raw: bytes) -> str:
             paragraphs = [p.text.strip() for p in document.paragraphs if p.text.strip()]
             if not paragraphs:
                 raise HTTPException(
-                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                     detail={"error": "DOCX file contains no readable text", "code": "DOCX_NO_TEXT"},
                 )
             return "\n\n".join(paragraphs)
@@ -570,14 +574,14 @@ def _extract_text(filename: str, raw: bytes) -> str:
             raise
         except Exception as exc:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail={"error": "This Word file couldn't be read. Save it again as .docx and retry.", "code": "DOCX_PARSE_ERROR"},
             ) from exc
     # .txt and .md
     text = _decode_text(raw).strip()
     if not text:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail={"error": "This file has no text in it.", "code": "TEXT_EMPTY"},
         )
     return text
@@ -590,6 +594,7 @@ def _extract_text(filename: str, raw: bytes) -> str:
     summary="Upload a file (PDF, TXT, MD, DOCX) as a knowledge base document",
 )
 def upload_kb_doc(
+    background: BackgroundTasks,
     file: UploadFile = File(..., description="PDF, TXT, MD, or DOCX file — max 10 MB"),
     title: str | None = Form(None, max_length=255),
     audience: str = Form("everyone", description="everyone, admins or teams"),
@@ -608,7 +613,7 @@ def upload_kb_doc(
         )
     except ValidationError as exc:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail={"error": "Choose who can use this document: everyone, admins, or at least one team.",
                     "code": "AUDIENCE_INVALID"},
         ) from exc
@@ -655,6 +660,7 @@ def upload_kb_doc(
     db.commit()
     db.refresh(doc)
     log.info("admin.kb_doc_uploaded", doc_id=doc.id, filename=filename, org_id=current_user.org_id)
+    background.add_task(index_after_upload, db.get_bind(), doc.org_id, doc.id)
 
     return KnowledgeDocResponse.model_validate(doc)
 
@@ -730,6 +736,7 @@ def delete_kb_doc(
             status_code=status.HTTP_404_NOT_FOUND,
             detail={"error": "Document not found", "code": "KB_DOC_NOT_FOUND"},
         )
+    db.query(KnowledgePassageModel).filter(KnowledgePassageModel.doc_id == doc_id).delete()
     db.delete(doc)
     audit.record(db, "kb.deleted", org_id=doc.org_id, actor=current_user, target=doc.title)
     db.commit()

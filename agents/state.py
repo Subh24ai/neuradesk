@@ -56,7 +56,7 @@ class TicketState(TypedDict):
     # ── Org context (populated before graph run from DB) ──────────────────
     org_id: str | None
     org_name: str | None             # human-readable org name for notifications
-    org_kb_docs: list[dict] | None   # [{title, content}] the employee may read
+    org_kb_docs: list[str] | None    # IDs of the documents the employee may read
     org_has_kb: bool | None          # the org has documents, even if none is readable
     org_api_url: str | None          # per-org enterprise API base URL override
     org_api_secret: str | None       # its password, ENCRYPTED (state is traced); see core.secretbox

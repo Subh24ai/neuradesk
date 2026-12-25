@@ -214,12 +214,12 @@ class TestTickets:
         assert "ticket_id" in body
         assert body["status"] == "pending"
 
-    def test_submit_ticket_unauthenticated_returns_403(
+    def test_submit_ticket_unauthenticated_returns_401(
         self, test_client, sample_ticket_payload
     ) -> None:
-        """No Authorization header → 403 (HTTPBearer auto_error=True)."""
+        """No Authorization header → 401 (not signed in)."""
         r = test_client.post("/tickets", json=sample_ticket_payload)
-        assert r.status_code == 403
+        assert r.status_code == 401
 
     def test_list_tickets_empty_for_new_user(self, auth_client) -> None:
         """Newly registered user has no tickets."""
@@ -497,9 +497,9 @@ class TestOrg:
         assert "invite_code" in body
 
     def test_get_org_me_unauthenticated(self, test_client) -> None:
-        """No token → 403."""
+        """No token → 401."""
         r = test_client.get("/orgs/me")
-        assert r.status_code == 403
+        assert r.status_code == 401
 
     def test_regenerate_invite_code_admin(self, auth_client) -> None:
         """Admin can regenerate the invite code; new code differs from old."""

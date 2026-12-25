@@ -57,7 +57,7 @@ async def _trace_a_ticket(client_class: type[Client], *, ai_fails: bool = False)
     if ai_fails:
         retriever.search.side_effect = ValueError(f"cannot search for: {_PRIVATE['ticket text']}")
     state = build_initial_state(_PRIVATE["ticket text"], _PRIVATE["email"], "image", raw_image_b64=_PRIVATE["screenshot"],
-                                user_email=_PRIVATE["email"], org_kb_docs=[{"title": "HR", "content": _PRIVATE["company document"]}])
+                                user_email=_PRIVATE["email"], org_kb_docs=["doc-1"])
     with patch("agents.intake_node.classify", return_value=Triage("unknown", 0.9)), \
          patch("agents.intake_node._extract_text_from_image", return_value=_PRIVATE["text read from the screenshot"]), \
          patch("agents.escalation_node._send_escalation_notifications"), \
@@ -114,3 +114,12 @@ def test_the_app_uses_the_private_client_when_tracing_is_on(trace_content: str, 
     out = subprocess.run([sys.executable, "-c", code], env=env, cwd=Path(__file__).parent.parent,
                          capture_output=True, text=True, timeout=120, check=True)
     assert out.stdout.split()[-2:] == [expected, expected]
+
+
+def test_the_ai_library_writes_no_tickets_to_disk() -> None:
+    """DSPy's own cache would keep every ticket in the home folder."""
+    import dspy
+
+    import core.dspy_config  # noqa: F401 - sets it up
+
+    assert dspy.cache.enable_memory_cache and not dspy.cache.enable_disk_cache

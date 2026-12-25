@@ -4,13 +4,13 @@
 
 [![Python 3.11](https://img.shields.io/badge/python-3.11-blue)](https://python.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
-[![Tests](https://img.shields.io/badge/tests-778%20passing-brightgreen)](tests/)
+[![Tests](https://img.shields.io/badge/tests-800%20passing-brightgreen)](tests/)
 
 ## What It Does
 
 Enterprise IT/HR teams spend 60–80% of their time on repetitive tickets — password resets, access provisioning, leave approvals, incident creation — that follow predictable patterns. The bottleneck is not intelligence; it is routing, context retrieval, and safe execution at scale.
 
-NeuraDesk routes every incoming ticket through four specialized LangGraph agents: an Intake Agent that classifies intent with a DSPy-optimized classifier, a Knowledge Agent that retrieves relevant articles via hybrid FAISS + BM25 retrieval with cross-encoder reranking, an Action Agent that executes enterprise API calls behind an explicit confirmation gate for destructive operations, and an Escalation Agent that hands off unresolved tickets with full state attached.
+NeuraDesk routes every incoming ticket through four specialized LangGraph agents: an Intake Agent that classifies intent with a DSPy-optimized classifier, a Knowledge Agent that retrieves relevant articles by meaning and by keywords, with cross-encoder reranking, an Action Agent that executes enterprise API calls behind an explicit confirmation gate for destructive operations, and an Escalation Agent that hands off unresolved tickets with full state attached.
 
 ## Architecture
 
@@ -64,7 +64,7 @@ graph TD
 | Agent | Role |
 |---|---|
 | **Intake** | Reads screenshots, classifies with DSPy (category, priority, confidence), extracts dates and names, splits tickets holding several requests, all with one AI call |
-| **Knowledge** | Finds the matching passages in the organisation's own policies (BM25 + cross-encoder; FAISS is added for the bundled sample policies) and writes an answer only if they cover the question |
+| **Knowledge** | Finds the matching passages in the organisation's own policies (by meaning and by keywords, then reranked) and writes an answer only if they cover the question |
 | **Action** | Runs the safety checks, then calls the ITSM, HR or IAM API; destructive operations wait for confirmation |
 | **Escalation** | Assigns the support group by priority, gives the reason in plain language, and alerts people by email and Slack |
 
@@ -73,11 +73,11 @@ graph TD
 | Layer | Technology |
 |---|---|
 | Orchestration | LangGraph 1.2, typed `TicketState` |
-| RAG | FAISS + rank-bm25 + sentence-transformers cross-encoder |
+| RAG | pgvector + PostgreSQL full-text search + sentence-transformers cross-encoder |
 | Prompt optimization | DSPy 2.5 |
 | LLM | Groq (`openai/gpt-oss-20b`), with `openai/gpt-oss-120b` as backup — swappable via `LLM_PROVIDER` (Anthropic/OpenAI supported) |
 | Tracing | LangSmith — every node is a named span; only IDs, category, status, timings and token counts are sent |
-| API | FastAPI 0.115, WebSocket streaming, structlog |
+| API | FastAPI 0.167, WebSocket streaming, structlog |
 | Auth | JWT (PyJWT) + bcrypt, 8-hour sessions |
 | Database | PostgreSQL with row-level security per company, SQLAlchemy 2.0 `mapped_column` |
 | Frontend | React 18, TypeScript, Vite, Tailwind CSS |
@@ -87,7 +87,7 @@ graph TD
 ## Key Features
 
 - ✅ Multi-agent orchestration with LangGraph — 4 nodes, typed `TicketState`, conditional routing
-- ✅ Hybrid RAG — FAISS semantic + BM25 lexical + cross-encoder reranking
+- ✅ Hybrid RAG — semantic (pgvector) + keyword search + cross-encoder reranking; the right passage of a 600-passage handbook is in the top 3 for 37 of 40 reworded questions
 - ✅ DSPy-optimized ticket classifier with offline prompt compilation
 - ✅ Multimodal input — plain text and base-64 encoded screenshots (PNG, JPEG, GIF or WebP, up to 1 MB)
 - ✅ A2A protocol endpoint on the Knowledge Agent (agent-to-agent interop)
@@ -249,6 +249,7 @@ python tests/load_test.py             # load test (start Terminals 1–2 first)
 | Frontend shows `http proxy error … ECONNREFUSED` | Backend (Terminal 2) isn't running — check it for errors |
 | Backend hangs or fails at `migrate_db` | Database unreachable: run `docker ps`; restart Docker Desktop, or switch to SQLite |
 | `column … does not exist` errors | Run `python -m scripts.migrate_db` |
+| `This PostgreSQL has no pgvector` | Run `docker compose up -d --build db`; your data stays (see DEVELOPMENT.md, section 7) |
 | Every ticket escalates as "unknown" | Groq model retired or key invalid — check Terminal 2 logs for `404`/`401` |
 | `Address already in use` | Another process uses the port: `lsof -i :8000` then stop it |
 
@@ -260,7 +261,7 @@ neuradesk/
 │   ├── state.py         # Single TypedDict threaded through every node
 │   ├── graph.py         # Wiring, conditional routing, entry point
 │   ├── intake_node.py   # Category · intent · priority · confidence
-│   ├── knowledge_node.py# FAISS + BM25 retrieval + cross-encoder reranking
+│   ├── knowledge_node.py# Finds passages, then writes the answer
 │   ├── action_node.py   # Enterprise API dispatch + destructive-action gate
 │   └── escalation_node.py # Human handoff with full state
 ├── api/                 # FastAPI app — auth, tickets, live streams, document access, row-level security, activity log
@@ -269,7 +270,7 @@ neuradesk/
 ├── storage/             # GCS image upload utility
 ├── services/            # Mock ITSM/HR endpoints, repeat protection, async JSON-lines audit log
 ├── scripts/             # Database migration, usage limits, test alert
-├── rag/                 # Retriever (FAISS + BM25 + cross-encoder)
+├── rag/                 # Retriever (embeddings + reranking; the search itself is in api/kb_search.py)
 ├── dspy_modules/        # DSPy signatures and compiled classifiers
 ├── tracing/             # LangSmith @traceable helpers, trace URL utilities
 ├── tests/               # pytest suite — agents, API, RAG, security
@@ -387,7 +388,7 @@ and local), it carries no bearer auth — unlike the HTTP A2A and enterprise API
 
 | Tool | Parameters | Description |
 |---|---|---|
-| `search_knowledge` | `query`, `org_id` | Hybrid FAISS + BM25 + cross-encoder search over the global KB merged with the org's documents that are open to everyone; returns the top 3 chunks |
+| `search_knowledge` | `query`, `org_id` | Hybrid search in the org's documents that are open to everyone (in demo mode, the bundled samples when it has none); returns the top 3 chunks |
 | `get_ticket_status` | `ticket_id` | Current status, category, resolution, and escalation details for a ticket |
 | `resolve_ticket_info` | `category` | Top 3 knowledge-base resolution steps for a ticket category (retrieval-only) |
 | `list_ticket_categories` | — | All supported ticket categories with descriptions |
@@ -447,7 +448,7 @@ Figures above were measured with Groq `llama-3.3-70b-versatile` / `llama-3.1-8b-
 |---|---|
 | ✅ No escalation notifications | Email + Slack alerts fire from `escalation_node` |
 | ✅ Destructive actions unconfirmable from UI | Confirm/cancel flow via `POST /tickets/{id}/confirm-action` |
-| ✅ FAISS not updated on KB upload | Org docs are loaded per ticket from the DB (never added to the shared index — keeps orgs isolated) |
+| ✅ FAISS not updated on KB upload | Passages of an upload are stored in the database per org, with row-level security |
 | ✅ JWT not revocable | `TokenBlocklist` table — every authenticated request checked |
 | ✅ Images not persisted after upload | GCS upload utility; URL stored in `tickets.image_url` |
 | ✅ No admin real-time push | SSE stream at `GET /admin/stream` with per-org queue |

@@ -12,7 +12,7 @@ flowchart TD
 
     subgraph LangGraph["LangGraph Workflow: TicketState"]
         IN[intake_node<br/>vision · DSPy classifier · injection guard<br/>category · intent · priority · confidence · entities]
-        KN[knowledge_node<br/>BM25 + FAISS + cross-encoder, then LLM<br/>retrieved_chunks · kb_grounded · resolution_template]
+        KN[knowledge_node<br/>search by meaning + keywords, cross-encoder, then LLM<br/>retrieved_chunks · kb_grounded · resolution_template]
         AC[action_node<br/>safety gates, then the company's IT/HR system<br/>or, in demo mode, a labelled simulation]
         ES[escalation_node<br/>escalation_reason · assignee_group]
 
@@ -78,13 +78,19 @@ The action node checks this before dispatching — it never auto-executes.
 
 ---
 
-### 2. Hybrid FAISS + BM25 retrieval with cross-encoder reranking
+### 2. Search by meaning and by keywords, with cross-encoder reranking
 
-The retriever (`rag/retriever.py`) runs FAISS and BM25 in parallel, merges results by rank, then re-scores the top-k with a cross-encoder.
+Documents are split into passages and embedded once, when they are uploaded. The passages and vectors are stored in PostgreSQL (`kb_passages`, pgvector). For a question, `api/kb_search.py` takes the 20 passages closest in meaning and the 20 best by keywords, only from documents this person may read. `rag/retriever.py` scores them with a cross-encoder and combines both orders to pick the top 3.
 
-**Why:** Dense retrieval (FAISS + sentence-transformers) excels at semantic similarity but misses exact keyword matches. Sparse retrieval (BM25) nails exact matches but is blind to paraphrase. Cross-encoder reranking corrects both: it sees the full query-chunk pair and produces calibrated relevance scores. RAGAS faithfulness reached **1.000** with this pipeline on the 10-document corpus.
+**Why:** Search by meaning finds reworded questions but misses exact codes and names; keyword search is the opposite. In a handbook of 600 passages the right one is in the top 3 for 37 of 40 reworded questions (`tests/test_large_handbook.py`); the earlier keyword-only preselection found 9.
 
-**Trade-off:** The cross-encoder adds ~150ms latency per retrieval call. Acceptable next to the AI calls, which take most of the time of a ticket.
+**Why in PostgreSQL:** the vectors get the same transactions, backups, row-level security and deletion as the documents. A separate vector database would need all of that again.
+
+**Trade-offs:** the search compares every passage of the organisation instead of using an approximate index, which would miss results after filtering by organisation. With 10,200 passages that takes about 25 ms. A whole search takes about 0.15 s, little next to the AI calls. The embedding model (~440 MB) is larger than the one before because it found clearly more.
+
+### Slow work has its own threads
+
+AI calls, document search and email run in a thread pool of their own (`core/threads.py`), and one process works on at most `MAX_TICKETS_AT_ONCE` tickets. Before, they shared Python's few default threads with all database work: with 20 tickets on a small server, a tiny database job waited 11.5 seconds.
 
 ---
 
@@ -133,7 +139,7 @@ All companies share one database and one set of servers. Users, tickets, policy 
 | Area | How |
 |---|---|
 | Tickets, members, invites | Employees see their own tickets; admins see their organisation's. Another company's ID returns `404`, so an ID can't be probed |
-| Policies | Loaded from the database for each ticket (`_load_org_context` in `api/main.py`), limited to the documents this person may use, and searched alongside the bundled samples. They are never added to the shared FAISS index |
+| Policies | Loaded from the database for each ticket (`_load_org_context` in `api/main.py`), limited to the documents this person may use. Their passages and vectors are stored with the `org_id` and have row-level security too |
 | Live admin feed | Events are stored and streamed by `org_id` |
 | IT/HR system | An admin can save the company's own address and password. Calls carry `X-NeuraDesk-Org-Id`. For a company with none, a person handles the request (in demo mode the mock at `ENTERPRISE_API_BASE_URL`) |
 | Escalation alerts | The company's Slack and support email, else its longest-standing admin. `SUPPORT_EMAIL` is used only for tickets without an organisation |
