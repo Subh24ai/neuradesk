@@ -17,14 +17,6 @@ log = structlog.get_logger(__name__)
 
 _OTP_EXPIRE_MINUTES = 10
 
-# Expected human response times per priority level — shown in escalation emails.
-RESPONSE_TIMES: dict[str, str] = {
-    "CRITICAL": "15 minutes",
-    "HIGH": "1 hour",
-    "MEDIUM": "4 hours",
-    "LOW": "24 hours",
-}
-
 _SMTP_HOST = lambda: os.getenv("SMTP_HOST", "")  # noqa: E731
 _SMTP_USER = lambda: os.getenv("SMTP_USER", "")  # noqa: E731
 _SMTP_PASS = lambda: os.getenv("SMTP_PASS", "")  # noqa: E731
@@ -167,7 +159,6 @@ def send_ticket_notification(
     status: str,
     resolution: str | None,
     escalation_reason: str | None,
-    priority: str | None = None,
     assignee_group: str | None = None,
 ) -> None:
     """Notify the ticket owner that their ticket has been resolved or escalated."""
@@ -183,20 +174,17 @@ def send_ticket_notification(
         badge = "Resolved"
     else:
         subject = "Your NeuraDesk request has been escalated"
-        response_time = RESPONSE_TIMES.get((priority or "MEDIUM").upper(), "4 hours")
         group_label = assignee_group or "support team"
         escalation_body = escalation_reason or "Your request needs human attention."
         detail_text = (
             f"Reason:\n{escalation_body}\n\n"
-            f"Assigned to: {group_label}\n"
-            f"Expected response: {response_time}"
+            f"Assigned to: {group_label}"
         )
         detail_html = (
             f'<div style="background:#fffbeb;border:1px solid #fde68a;border-radius:8px;padding:16px 20px;margin:16px 0;">'
             f'<p style="margin:0 0 8px;color:#92400e;font-size:14px;">{_esc(escalation_body)}</p>'
             f'<p style="margin:0;color:#b45309;font-size:13px;">'
-            f'Assigned to: <strong>{_esc(group_label)}</strong> &nbsp;·&nbsp; '
-            f'Expected response: <strong>{response_time}</strong>'
+            f'Assigned to: <strong>{_esc(group_label)}</strong>'
             f'</p>'
             f'</div>'
         )

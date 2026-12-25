@@ -21,6 +21,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.exc import StaleDataError
 
+from agents.systems import available_actions
 from api import audit
 from api.email import (
     EmailNotConfiguredError,
@@ -33,6 +34,7 @@ from api.models import (
     LoginAttemptModel,
     LoginRequest,
     OrganizationModel,
+    OrgConfigModel,
     OtpResendRequest,
     OtpSentResponse,
     OtpVerifyRequest,
@@ -548,6 +550,7 @@ def auth_config() -> dict[str, Any]:
 def _profile(user: UserModel, db: Session) -> dict[str, Any]:
     """What a person may see about themselves."""
     org = db.get(OrganizationModel, user.org_id) if user.org_id else None
+    config = db.get(OrgConfigModel, user.org_id) if user.org_id else None
     joined = user.created_at
     if joined.tzinfo is None:  # SQLite drops the zone; everything is stored as UTC
         joined = joined.replace(tzinfo=UTC)
@@ -559,6 +562,8 @@ def _profile(user: UserModel, db: Session) -> dict[str, Any]:
         "org_name": org.name if org else "",
         "team": user.team,
         "joined_at": joined.isoformat(),
+        # Can requests be carried out automatically: connected, demo (simulated) or none.
+        "actions": available_actions(config.itsm_url if config else None),
     }
 
 

@@ -9,12 +9,18 @@ from __future__ import annotations
 from functools import lru_cache
 from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+
+    # development or production. Production refuses unsafe settings (see _safe_for_production).
+    app_env: str = "development"
+    # Pretend to carry out actions with the mock IT/HR system (services/enterprise_api.py), for
+    # demos and tests. Off → an organisation without its own system gets a person instead.
+    demo_mode: bool = False
 
     # ── LLM models ────────────────────────────────────────────────────────
     claude_model: str = "claude-sonnet-4-20250514"
@@ -128,6 +134,11 @@ class Settings(BaseSettings):
     # The same error is reported at most once in this many minutes.
     alert_repeat_minutes: int = 15
 
+    # ── Tracing ───────────────────────────────────────────────────────────
+    # LangSmith gets IDs, category, status, timings and token counts only. True also sends
+    # ticket texts, screenshots, emails and documents: for debugging with invented data.
+    trace_content: bool = False
+
     # ── Admin SSE ─────────────────────────────────────────────────────────
     admin_sse_queue_size: int = 64
 
@@ -142,6 +153,14 @@ class Settings(BaseSettings):
     # for the worker, however long a burst takes to drain.
     pending_ticket_max_age_seconds: int = 3600
     faiss_reload_poll_seconds: int = 30
+
+    @model_validator(mode="after")
+    def _safe_for_production(self) -> Settings:
+        """Refuse to start when real people would be told that pretended actions happened."""
+        if self.app_env == "production" and self.demo_mode:
+            raise ValueError("DEMO_MODE only pretends to carry out actions, so it can't be used with "
+                             "APP_ENV=production. Remove it and connect a real IT/HR system in Settings.")
+        return self
 
 
 @lru_cache

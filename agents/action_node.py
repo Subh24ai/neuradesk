@@ -13,6 +13,7 @@ import httpx
 import structlog
 
 from agents.state import TicketState
+from agents.systems import available_actions
 from core.config import get_settings
 from core.outbound import check_outbound_url
 from core.secretbox import decrypt
@@ -39,18 +40,25 @@ _ENDPOINT_MAP: dict[str, str] = {
     "account_delete": "/iam/delete-account",
 }
 
-# Reply used when the action ran but the org's knowledge base had no article
-# for it. Accurate to what the enterprise call actually did — no invented policy.
+# What the employee is told once the IT/HR system has accepted the action. It must say
+# only what that answer proves: not that an email arrived or that a manager agreed.
 _STANDARD_REPLY: dict[str, str] = {
-    "password_reset": "Your password reset has been started. Check your email for a temporary password and change it at your next sign-in.",
-    "access_request": "Your access request has been processed. Sign out and back in if the new access doesn't appear.",
-    "software_install": "Your software request has been sent to your manager for approval.",
+    "password_reset": "Your organisation's IT system has accepted your password reset. If you still can't sign in, contact your support team.",
+    "access_request": "Your organisation's IT system has accepted your access request. Sign out and back in if the new access doesn't appear.",
+    "software_install": "Your software request has been sent to your organisation's IT system.",
     "leave_approval": "Your leave request has been recorded.",
-    "incident_report": "An incident has been opened and routed to the support team.",
-    "access_revoke": "The requested access removal has been completed.",
-    "account_lock": "The requested account lock has been applied.",
-    "account_delete": "The requested account deletion has been completed.",
+    "incident_report": "An incident has been opened in your organisation's IT system.",
+    "access_revoke": "Your organisation's IT system has removed the access.",
+    "account_lock": "Your organisation's IT system has locked your account.",
+    "account_delete": "Your organisation's IT system has deleted your account.",
 }
+
+DEMO_NOTE: str = "Demo mode: this was only simulated. No real IT or HR system was changed."
+
+_NOT_CONNECTED: str = (
+    "Your organisation hasn't connected its IT/HR system, so nothing has been changed yet. "
+    "Your support team will handle this."
+)
 
 
 # Plain-language confirmation prompts shown to the user (never raw intent names).
@@ -85,6 +93,10 @@ _RETRY_DELAYS: list[float] = _cfg.action_retry_delays
 
 # Below this confidence the action node escalates instead of calling any API.
 _CONFIDENCE_THRESHOLD: float = _cfg.escalation_confidence_threshold
+
+
+class ActionRefusedError(RuntimeError):
+    """The IT/HR system answered, but said that it did not carry out the action."""
 
 
 def _without_secret(inputs: dict[str, Any]) -> dict[str, Any]:
@@ -128,7 +140,10 @@ async def _post_enterprise(
                     headers=headers,
                 )
                 resp.raise_for_status()
-                return resp.json()
+                result = resp.json()
+                if isinstance(result, dict) and result.get("success") is False:
+                    raise ActionRefusedError(f"{endpoint} answered success=false")
+                return result
         except httpx.HTTPStatusError as exc:
             if exc.response.status_code < 500:
                 raise  # 4xx — no retry
@@ -351,11 +366,13 @@ def _leave_date_problem(start_iso: str, end_iso: str) -> str | None:
 async def _enterprise_target(state: TicketState) -> tuple[str, str]:
     """Return (base URL, password) of the IT/HR system for this ticket's organisation.
 
-    An organisation with its own system always uses its own password. The shared
-    password is never sent to an address an organisation entered.
+    An organisation with its own system always uses its own password. The shared address
+    and password belong to the mock, so they are used in demo mode only.
     """
     org_url = state.get("org_api_url")
     if not org_url:
+        if available_actions(org_url) != "demo":
+            raise RuntimeError("The organisation has no IT/HR system connected")
         return (os.getenv("ENTERPRISE_API_BASE_URL", "http://localhost:8001"),
                 os.getenv("ENTERPRISE_API_SECRET", ""))
     stored = state.get("org_api_secret")
@@ -439,7 +456,7 @@ def _build_payload(
     # fmt is derived from state["user_id"] (the JWT identity), never from text.
     user_id: str = state.get("user_id") or "unknown"
     entities: dict[str, str] = state.get("entities") or {}
-    raw: str = (state.get("extracted_text") or state.get("raw_text") or "")[:500]
+    raw: str = state.get("extracted_text") or state.get("raw_text") or ""
 
     if intent == "password_reset":
         return {"user_id": user_id, "email": user_id}
@@ -507,6 +524,7 @@ async def action_node(state: TicketState) -> TicketState:
 
     Routing:
       - "unknown" intent → escalate immediately, no API call.
+      - No IT/HR system connected (and not demo mode) → a person takes over.
       - Destructive intents (access_revoke, account_lock, account_delete) →
         blocked until action_confirmed=True.
       - Mapped intents → POST to enterprise API via _post_enterprise().
@@ -614,6 +632,18 @@ async def action_node(state: TicketState) -> TicketState:
             "status": "escalated",
         }  # type: ignore[return-value]
 
+    # 3c. Nothing to carry the action out with. Checked before asking for confirmation:
+    #     nobody should confirm something that can't happen.
+    actions = available_actions(state.get("org_api_url"))
+    if actions == "none":
+        log.info("action_node.no_system", ticket_id=state.get("ticket_id"), intent=intent)
+        return {
+            **state,
+            "escalated": True,
+            "escalation_reason": _NOT_CONNECTED,
+            "status": "escalated",
+        }  # type: ignore[return-value]
+
     # 4. Destructive gate — block until caller sends action_confirmed=True.
     if intent in _DESTRUCTIVE_INTENTS and not state.get("action_confirmed"):
         log.warning("action_node.awaiting_confirmation", intent=intent)
@@ -642,8 +672,8 @@ async def action_node(state: TicketState) -> TicketState:
     if intent == "leave_approval":
         done: str = _leave_reply(entities)
     elif intent == "access_request" and entities.get("resource"):
-        done = (f"Access to {_join_names(_requested_resources(entities))} has been processed. "
-                "Sign out and back in if it doesn't appear.")
+        done = (f"Your organisation's IT system has accepted your request for access to "
+                f"{_join_names(_requested_resources(entities))}. Sign out and back in if it doesn't appear.")
     else:
         done = _STANDARD_REPLY.get(intent, "Your request has been completed.")
     # Confirmed destructive actions get no guidance: policy text about them says how
@@ -653,7 +683,7 @@ async def action_node(state: TicketState) -> TicketState:
         if intent not in _DESTRUCTIVE_INTENTS and state.get("kb_grounded") and state.get("resolution_template")
         else ""
     )
-    resolution: str = f"{done} {guidance}".strip()
+    resolution: str = " ".join(filter(None, (done, guidance, DEMO_NOTE if actions == "demo" else "")))
 
     # 6. Call the enterprise API for the mapped intent.
     endpoint: str | None = _ENDPOINT_MAP.get(intent)

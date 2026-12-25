@@ -606,6 +606,8 @@ class OrgSettingsResponse(BaseModel):
 
     api_url: str | None = None
     api_secret_set: bool = False
+    # connected, demo (simulated, nothing real happens) or none (requests go to a person).
+    actions: Literal["connected", "demo", "none"] = "none"
     slack_connected: bool = False
     support_email: str | None = None
     # Who gets escalation emails right now (the fallback when support_email is unset).

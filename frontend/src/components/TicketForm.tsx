@@ -76,7 +76,7 @@ export default function TicketForm({ onSubmit, isSubmitting, initialText, name, 
   return (
     <div>
       <h1 className="display text-[32px] sm:text-[44px]">What do you need{name ? `, ${name}` : ''}?</h1>
-      <p className="mt-3 max-w-[56ch] text-ink-soft sm:text-lg">Describe it in your own words. Most requests are done in seconds, and the rest go to a person.</p>
+      <p className="mt-3 max-w-[56ch] text-ink-soft sm:text-lg">Describe it in your own words. What we can’t answer or do straight away goes to a person.</p>
 
       {!online && <div className="mt-6"><Notice tone="error">NeuraDesk isn’t responding right now. You can write your request, but sending it may fail.</Notice></div>}
 

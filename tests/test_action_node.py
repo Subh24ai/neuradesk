@@ -264,7 +264,7 @@ class TestKnowledgeGroundingDecoupled:
 
         mock_post.assert_called_once()
         assert result["status"] == "resolved"
-        assert "temporary password" in result["resolution"]
+        assert "accepted your password reset" in result["resolution"]
         # Replies speak to the user directly — never their email address.
         assert "test-user@corp.com" not in result["resolution"]
 
@@ -278,8 +278,8 @@ class TestKnowledgeGroundingDecoupled:
         with patch("agents.action_node._post_enterprise", return_value=_api_success()):
             result = await action_node(state)
         # Leads with what was done, then the org's grounded guidance.
-        assert result["resolution"].startswith("Your password reset has been started.")
-        assert result["resolution"].endswith("Use the Acme portal at go/reset, test-user@corp.com.")
+        assert result["resolution"].startswith("Your organisation's IT system has accepted your password reset.")
+        assert "Use the Acme portal at go/reset, test-user@corp.com." in result["resolution"]
 
     @pytest.mark.asyncio
     async def test_stray_braces_in_kb_text_do_not_crash(self) -> None:

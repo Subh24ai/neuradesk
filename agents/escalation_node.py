@@ -114,7 +114,6 @@ def _send_escalation_notifications(
                 status="escalated",
                 resolution=None,
                 escalation_reason=reason,
-                priority=priority,
                 assignee_group=assignee,
             )
         else:
