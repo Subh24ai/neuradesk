@@ -158,12 +158,12 @@ class TestEscalationNotifications:
         assert alert_kwargs["priority"] == "HIGH"
         assert alert_kwargs["org_name"] == "Corp Inc"
 
-        # User notification fired with escalated status and response-time args
+        # User notification fired with escalated status and the group, and promises no response time
         mock_notify.assert_called_once()
         notify_kwargs = mock_notify.call_args.kwargs
         assert notify_kwargs["email"] == "alice@corp.com"
         assert notify_kwargs["status"] == "escalated"
-        assert notify_kwargs["priority"] == "HIGH"
+        assert "priority" not in notify_kwargs
         assert notify_kwargs["assignee_group"] == "tier-2-support"
 
     def test_escalation_skips_gracefully_when_no_smtp(self) -> None:

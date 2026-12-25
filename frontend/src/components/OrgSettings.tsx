@@ -1,12 +1,14 @@
 import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react'
 import type { Notify } from '../App'
 import { api } from '../lib/api'
+import type { Actions } from '../lib/tickets'
 import { Button, Field, Icon, Loading, Notice, PasswordField, Section } from './ui'
 import UsageCard from './UsageCard'
 
 interface Settings {
   api_url: string | null
   api_secret_set: boolean
+  actions: Actions
   slack_connected: boolean
   support_email: string | null
   escalations_go_to: string | null
@@ -86,7 +88,7 @@ export default function OrgSettings({ token, onToast }: { token: string; onToast
     <div>
       <UsageCard token={token} />
 
-      <Setting title="IT/HR system" on={Boolean(saved.api_url)} status={saved.api_url ? 'Connected to your system' : 'Using the default system'}
+      <Setting title="IT/HR system" on={Boolean(saved.api_url)} status={saved.api_url ? 'Connected to your system' : saved.actions === 'demo' ? 'Demo mode: actions are only simulated' : 'Not connected: your team handles these requests'}
         description="Where NeuraDesk sends password resets, access, leave and account requests for your organisation."
         error={errorFor('api')} saving={busy === 'api'}
         canSave={Boolean(apiUrl.trim()) && (apiSecret ? true : urlChanged)}

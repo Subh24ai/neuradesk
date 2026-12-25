@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from agents.systems import available_actions
 from api import audit
 from api.auth import _revoke_other_sessions, get_current_user
 from api.models import (
@@ -73,6 +74,7 @@ def _settings_response(db: Session, org_id: str) -> OrgSettingsResponse:
     return OrgSettingsResponse(
         api_url=cfg.itsm_url if cfg else None,
         api_secret_set=bool(cfg and cfg.itsm_secret_enc),
+        actions=available_actions(cfg.itsm_url if cfg else None),
         slack_connected=bool(cfg and cfg.slack_webhook_url),
         support_email=cfg.support_email if cfg else None,
         escalations_go_to=escalation_email(db, org_id),

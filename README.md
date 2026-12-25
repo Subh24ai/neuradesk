@@ -4,7 +4,7 @@
 
 [![Python 3.11](https://img.shields.io/badge/python-3.11-blue)](https://python.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
-[![Tests](https://img.shields.io/badge/tests-722%20passing-brightgreen)](tests/)
+[![Tests](https://img.shields.io/badge/tests-778%20passing-brightgreen)](tests/)
 
 ## What It Does
 
@@ -21,8 +21,8 @@ graph TD
     API -->|WebSocket or background worker<br/>claims the ticket once| B
     API -->|daily AI limit reached| F
 
-    subgraph GRAPH["LangGraph workflow: shared TicketState, every node traced in LangSmith"]
-        B[1 · Intake Agent<br/>screenshot reading · DSPy triage into 9 categories<br/>priority · dates and entities · injection guard]
+    subgraph GRAPH["LangGraph workflow: shared TicketState, every node traced in LangSmith without its content"]
+        B[1 · Intake Agent<br/>screenshot reading · DSPy triage into 9 categories<br/>finds several requests with the same AI call<br/>priority · dates and entities · injection guard]
         C[2 · Knowledge Agent<br/>searches the policies this person may use · reranking<br/>LLM answer, checked, or 'not covered']
         D[3 · Action Agent]
         S{Safety checks}
@@ -33,14 +33,14 @@ graph TD
         C -->|grounded answer or none| D
         D --> S
         S -->|passed| GATE
-        S -->|not covered · low confidence · about someone else<br/>privileged access · leave dates missing, past or too long| F
+        S -->|not covered · low confidence · about someone else<br/>privileged access · leave dates missing, past or too long<br/>no IT/HR system connected| F
     end
 
     LLM[AI model<br/>a backup takes over if it fails] -.- B
     LLM -.- C
     B -.->|several requests in one ticket:<br/>the others become new tickets| API
     S -->|policy question answered<br/>no API call| E
-    GATE -->|no| ENT[The company's own IT/HR system<br/>or the shared default]
+    GATE -->|no| ENT[The company's own IT/HR system<br/>in demo mode: a labelled simulation]
     GATE -->|yes| WAIT{Employee confirms?}
     WAIT -->|confirm: resumes with the same triage| ENT
     WAIT -->|cancel| X([Cancelled<br/>nothing changed])
@@ -63,7 +63,7 @@ graph TD
 
 | Agent | Role |
 |---|---|
-| **Intake** | Reads screenshots, classifies with DSPy (category, priority, confidence), extracts dates and names, splits tickets holding several requests |
+| **Intake** | Reads screenshots, classifies with DSPy (category, priority, confidence), extracts dates and names, splits tickets holding several requests, all with one AI call |
 | **Knowledge** | Finds the matching passages in the organisation's own policies (BM25 + cross-encoder; FAISS is added for the bundled sample policies) and writes an answer only if they cover the question |
 | **Action** | Runs the safety checks, then calls the ITSM, HR or IAM API; destructive operations wait for confirmation |
 | **Escalation** | Assigns the support group by priority, gives the reason in plain language, and alerts people by email and Slack |
@@ -76,7 +76,7 @@ graph TD
 | RAG | FAISS + rank-bm25 + sentence-transformers cross-encoder |
 | Prompt optimization | DSPy 2.5 |
 | LLM | Groq (`openai/gpt-oss-20b`), with `openai/gpt-oss-120b` as backup — swappable via `LLM_PROVIDER` (Anthropic/OpenAI supported) |
-| Tracing | LangSmith — every node is a named span |
+| Tracing | LangSmith — every node is a named span; only IDs, category, status, timings and token counts are sent |
 | API | FastAPI 0.115, WebSocket streaming, structlog |
 | Auth | JWT (PyJWT) + bcrypt, 8-hour sessions |
 | Database | PostgreSQL with row-level security per company, SQLAlchemy 2.0 `mapped_column` |
@@ -95,7 +95,8 @@ graph TD
 - ✅ Multi-tenant — each company's tickets, policies, members and settings are separate; admins connect their own IT/HR system, Slack and support email in **Run the helpdesk → Settings** (passwords stored encrypted)
 - ✅ Pre-action safety gate — low-confidence, injected, or off-topic tickets escalate **before** any enterprise API call, never after
 - ✅ Auto-escalation with complete agent state forwarded to the human queue
-- ✅ LangSmith tracing on every node — no silent agent execution
+- ✅ LangSmith tracing on every node — no silent agent execution, and no ticket text, email, screenshot or document leaves the server for it
+- ✅ Honest replies — without a connected IT/HR system a person takes over; simulated actions exist only in demo mode, are labelled in the app and refused in production
 - ✅ JWT auth + session management (GET /auth/sessions, remote revocation), limits on guessing passwords and emailed codes that hold even when guesses are sent in parallel, JSON-lines audit log, structured errors
 - ✅ AI quality checks on GitHub — a pull request that changes the AI is tested on real questions and attacks before it is merged (needs the `GROQ_API_KEY` secret); RAGAS suite for deeper runs
 - ✅ Prompt injection defence — attack phrases in several languages send a ticket to a person; orders hidden in documents are removed and the admin is warned; answers can't carry unknown links or ask for a password
@@ -152,6 +153,8 @@ python -m scripts.migrate_db && uvicorn api.main:app --reload --port 8000 --time
 # Terminal 3 — frontend (port 3000)
 cd frontend && npm run dev
 ```
+`.env.example` sets `DEMO_MODE=true`: password resets, access, leave and account changes are **only simulated** by the mock, and the app and every reply say so. With `DEMO_MODE=false` (the default when it isn't set) they go to a person until an admin connects a real system in **Settings**.
+
 Both Python services read `ENTERPRISE_API_SECRET` from `.env`, so they always match — don't override it on the command line.
 
 **4. Use it:** open **http://localhost:3000** and create an organization (you become its admin). With no SMTP configured, no email is sent — on the "Check your email" screen click **"Test server: show the code"** and type the 6-digit code. Then submit a ticket such as *"I forgot my password"*.
@@ -361,7 +364,7 @@ All endpoints require `Authorization: Bearer <ENTERPRISE_API_SECRET>` and append
 
 A company's own system (set in **Run the helpdesk → Settings**) must offer the same endpoints. It receives that company's password as the bearer token and the company's ID in the `X-NeuraDesk-Org-Id` header.
 
-Every call also has an `Idempotency-Key` header. NeuraDesk may send the same call again after a timeout, always with the same key, so a company's own system should store the key with its result and return that result instead of acting twice. The mock API does this and marks such a reply with `Idempotent-Replayed: true`.
+Every call also has an `Idempotency-Key` header. NeuraDesk may send the same call again after a timeout, always with the same key, so a company's own system should store the key with its result and return that result instead of acting twice. When it answers `"success": false`, the ticket goes to a person. The mock API does this and marks such a reply with `Idempotent-Replayed: true`.
 
 | Method | Endpoint | Destructive | Description |
 |---|---|---|---|
@@ -529,7 +532,8 @@ Figures above were measured with Groq `llama-3.3-70b-versatile` / `llama-3.1-8b-
 
 - If a server process is killed, the tickets it was working on are marked as failed within a few minutes and the employee is asked to send them again
 
-- Mock enterprise APIs — `services/enterprise_api.py` stubs only; no real ITSM/HR integration
+- No ready-made connector for a real ITSM/HR product yet: a company's system must offer the endpoints listed above. Until one is connected, those requests go to a person (`services/enterprise_api.py` is a mock for demo mode)
+- Nobody is promised a response time, because none is tracked yet
 - The default backup model is also on Groq: it covers a failing model or a used-up quota, not an outage of Groq itself. Add a model from another provider for that (`LLM_FALLBACK_MODELS`)
 - No filter catches every prompt injection. A false statement in a company's own document reads like any other policy, so only admins can upload, and no text can make NeuraDesk skip its safety checks
 - Audit log: RotatingFileHandler, 10 MB max, 5 backups (~60 MB cap)

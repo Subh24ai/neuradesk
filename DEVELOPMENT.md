@@ -98,8 +98,8 @@ intake_node → knowledge_node → action_node → [escalation_node] → END
 
 | Node | File | Responsibility |
 |---|---|---|
-| `intake_node` | `agents/intake_node.py` | Vision OCR (image tickets) → DSPy triage → category, intent, priority, confidence, entities |
-| `knowledge_node` | `agents/knowledge_node.py` | Hybrid FAISS + BM25 + cross-encoder retrieval → grounded resolution (top-3 chunks) |
+| `intake_node` | `agents/intake_node.py` | Vision OCR (image tickets) → DSPy triage (one AI call, which also finds further requests) → category, intent, priority, confidence, entities |
+| `knowledge_node` | `agents/knowledge_node.py` | Hybrid FAISS + BM25 + cross-encoder retrieval → grounded resolution (top-3 chunks; long tickets are searched in sections, top-5) |
 | `action_node` | `agents/action_node.py` | Safety gates, then the enterprise API call |
 | `escalation_node` | `agents/escalation_node.py` | Human handoff + email/Slack notifications |
 
@@ -126,10 +126,18 @@ if all pass:
 4. **Leave dates** — no dates (unless policy answers the question), dates in the
    past or in reverse order, or more than `MAX_AUTO_LEAVE_DAYS` working days → escalate.
 5. **Privileged access** (admin, production, "every system") → escalate.
-6. **Destructive intent** (`access_revoke`, `account_lock`, `account_delete`)
+6. **No IT/HR system** (`available_actions()` in `agents/systems.py` says `none`) → escalate,
+   before anybody is asked to confirm something that can't happen.
+7. **Destructive intent** (`access_revoke`, `account_lock`, `account_delete`)
    without `action_confirmed=True` → `awaiting_confirmation` (halts the graph).
-7. Otherwise → call the mapped enterprise endpoint with a payload whose
-   `user_id` is the authenticated submitter.
+8. Otherwise → call the mapped enterprise endpoint with a payload whose
+   `user_id` is the authenticated submitter. In demo mode that is the mock, and the
+   reply ends with `DEMO_NOTE`. An answer with `success: false` escalates.
+
+Replies may state only what the system's answer proves ("has accepted your password
+reset"), never that an email arrived or that a manager agreed. Advice from the knowledge
+base is introduced as what the documents say, and `_drop_claimed_events` removes
+sentences that claim something else happened.
 
 > ⚠️ **Never** set the enterprise `user_id` from `entities` / ticket text. That
 > was the critical authorization bug fixed in v1.3 — regressing it lets any user
@@ -173,8 +181,8 @@ deciding, then writing it lets two of them win. The rules that prevent this:
 `org_configs` holds each company's IT/HR address and password, Slack webhook and
 support email; `GET/PATCH /orgs/settings` manages them. When you touch this code:
 
-- Secrets are encrypted with `core/secretbox.py` and stay encrypted in `TicketState`,
-  because LangSmith traces the state. Decrypt only at the moment of the call.
+- Secrets are encrypted with `core/secretbox.py` and stay encrypted in `TicketState`.
+  Decrypt only at the moment of the call.
 - The shared `ENTERPRISE_API_SECRET` is never sent to an address a company entered.
 - Company addresses pass `core/outbound.check_outbound_url` when saved **and** before
   every call, so they can't point at the hosting network in production.
@@ -282,7 +290,8 @@ requests that change the AI. It needs a `GROQ_API_KEY` secret in the repository
 | `LLM_PROVIDER` | `groq` | `groq` \| `anthropic` \| `openai` |
 | `GROQ_API_KEY` / `GROQ_MODEL` | — / `openai/gpt-oss-20b` | Groq LLM (Groq retires models — check `GET /openai/v1/models` if calls 404) |
 | `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` | — | alternate providers |
-| `ENTERPRISE_API_BASE_URL` | `http://localhost:8001` | mock enterprise API base |
+| `DEMO_MODE` | `false` | `true` simulates actions with the mock IT/HR system and labels them in the app. Off → requests go to a person until the company connects its own system. The server refuses to start with it when `APP_ENV=production` |
+| `ENTERPRISE_API_BASE_URL` | `http://localhost:8001` | mock enterprise API base (demo mode only) |
 | `ENTERPRISE_API_SECRET` | — | bearer secret shared with the mock API |
 | `A2A_API_KEY` | — | **optional** — required only to use the A2A endpoints |
 | `SMTP_HOST` / `SMTP_USER` / `SMTP_PASS` / `SMTP_PORT` / `SMTP_FROM` | — / — / — / 587 / — | OTP + notification email; unset → OTP returned inline as `dev_otp` |
@@ -294,7 +303,8 @@ requests that change the AI. It needs a `GROQ_API_KEY` secret in the repository
 | `ORG_CREATION_SECRET` | — | if set, creating a new org requires this token |
 | `INCLUDE_SAMPLE_KB` | `true` | serve the bundled demo policies to orgs that uploaded none |
 | `KB_SAMPLE_FALLBACK` | `false` | if an org's own docs don't match, answer from the samples instead of escalating |
-| `LANGCHAIN_TRACING_V2` / `LANGCHAIN_API_KEY` / `LANGCHAIN_PROJECT` | `false` / — / `neuradesk-dev` | LangSmith tracing |
+| `LANGCHAIN_TRACING_V2` / `LANGCHAIN_API_KEY` / `LANGCHAIN_PROJECT` | `false` / — / `neuradesk-dev` | LangSmith tracing. `tracing/private.py` lets only IDs, category, status, timings and token counts through |
+| `TRACE_CONTENT` | `false` | `true` also sends ticket texts, screenshots, emails and documents to LangSmith. Only for debugging with invented data |
 | `TRUSTED_PROXY_HOPS` | `0` | Proxies in front of the app that append to `X-Forwarded-For`; sign-in and sign-up limits key on the real client IP, ticket limits on the person. **Set `1` on Cloud Run** |
 | `BACKGROUND_TICKET_CONCURRENCY` | `5` | Tickets one server process works on at once when no browser is watching them |
 | `STALE_TICKET_POLL_SECONDS` | `60` | How often tickets left behind by a crashed process are looked for |
@@ -480,7 +490,7 @@ neuradesk/
 ├── dspy_modules/    # DSPy triage signature + compiled classifier + training data
 ├── notifications/   # Slack webhook alerts
 ├── storage/         # GCS image upload
-├── tracing/         # LangSmith helpers
+├── tracing/         # LangSmith helpers, and the client that keeps content private
 ├── alembic/         # DB migrations
 ├── frontend/        # React + TypeScript + Vite SPA
 ├── tests/           # pytest suite + RAGAS eval + load test

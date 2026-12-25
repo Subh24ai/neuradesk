@@ -85,3 +85,6 @@ export async function decideTicket(ticketId: string, token: string, decision: De
   if (r.ok && r.data.status === 'resolved' && ['account_lock', 'account_delete'].includes(r.data.category ?? '')) await api('/auth/me', token)
   return r
 }
+
+/** Are requests carried out for this organisation: for real, simulated, or by a person. */
+export type Actions = 'connected' | 'demo' | 'none'

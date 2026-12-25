@@ -172,7 +172,7 @@ def test_rate_limited_triage_is_retried(naps) -> None:
 
     good = MagicMock(category="password_reset", confidence=0.9)
     with patch.object(TriageClassifier, "forward", side_effect=[RateLimitError("429"), good]):
-        assert classify("I forgot my password") == ("password_reset", 0.9)
+        assert classify("I forgot my password")[:2] == ("password_reset", 0.9)
 
 
 def test_daily_limit_and_other_errors_fail_at_once(naps) -> None:

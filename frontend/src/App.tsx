@@ -8,6 +8,7 @@ import TicketForm, { clearDraft } from './components/TicketForm'
 import TicketHistory from './components/TicketHistory'
 import { Avatar, Count, Icon, Logo, type IconName } from './components/ui'
 import { api } from './lib/api'
+import type { Actions } from './lib/tickets'
 import { authFromToken, clearAuth, loadAuth, minutesLeft, saveAuth, type Auth } from './lib/auth'
 import { go, useRoute } from './lib/route'
 import { SESSION_ENDED_EVENT, type SessionEndReason } from './lib/session'
@@ -60,7 +61,7 @@ function NavLink({ href, icon, label, active, count }: { href: string; icon: Ico
 
 // ── App ──────────────────────────────────────────────────────────────────────
 
-interface Me { first_name: string; last_name: string; role: string; org_name: string }
+interface Me { first_name: string; last_name: string; role: string; org_name: string; actions: Actions }
 
 export default function App() {
   const route = useRoute()
@@ -69,6 +70,7 @@ export default function App() {
   const [toasts, setToasts] = useState<Toast[]>([])
   const [online, setOnline] = useState(true)
   const [toReview, setToReview] = useState(0)
+  const [actions, setActions] = useState<Actions | null>(null)
   const [prefill, setPrefill] = useState({ text: '', n: 0 })
   const [sent, setSent] = useState<{ id: string; text: string } | null>(null)
   const [sending, setSending] = useState(false)
@@ -82,6 +84,7 @@ export default function App() {
     setAuth(null)
     setNotice(why)
     setToReview(0)
+    setActions(null)
     setSent(null)
     setSendError(null)
     setPrefill({ text: '', n: 0 })
@@ -96,6 +99,7 @@ export default function App() {
     async function sync() {
       const me = await api<Me>('/auth/me', token)
       if (stopped || !me.ok) return
+      setActions(me.data.actions)
       setAuth((prev) => {
         if (!prev || prev.token !== token) return prev
         const next = { ...prev, role: me.data.role, firstName: me.data.first_name, lastName: me.data.last_name, orgName: me.data.org_name }
@@ -265,6 +269,12 @@ export default function App() {
           {auth.orgName && <span className="ml-auto truncate text-sm text-white/70">{auth.orgName}</span>}
         </header>
 
+        {actions === 'demo' && (
+          <p role="note" className="border-b border-brass-200 bg-brass-50 px-4 py-2.5 text-center text-sm font-medium text-brass-700">
+            <strong className="font-semibold">Demo mode.</strong> Password resets, access, leave and account changes are only simulated.
+          </p>
+        )}
+
         <main ref={mainRef} id="main" tabIndex={-1} className="mx-auto max-w-[1120px] px-4 pb-32 pt-7 outline-none sm:px-8 lg:px-12 lg:pb-16 lg:pt-12">
           {view === 'request' ? (
             <AgentTimeline key={route[1]} ticketId={route[1]} token={auth.token} sentText={sent?.id === route[1] ? sent.text : undefined}
@@ -289,7 +299,7 @@ export default function App() {
               </div>
               <aside aria-label="Your tickets and what happens to a request" className="space-y-10 md:grid md:grid-cols-2 md:gap-10 md:space-y-0 xl:block xl:space-y-10">
                 <RecentTickets token={auth.token} />
-                <WhatHappens />
+                <WhatHappens actions={actions} />
               </aside>
             </div>
           )}

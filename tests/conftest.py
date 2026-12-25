@@ -18,6 +18,11 @@ os.environ.setdefault("LANGCHAIN_TRACING_V2", "false")
 os.environ.setdefault("ENTERPRISE_API_SECRET", "test-enterprise-secret")
 os.environ.setdefault("API_SECRET_KEY", "test-api-secret-key-32chars!!")
 os.environ.setdefault("ENTERPRISE_API_BASE_URL", "http://localhost:8001")
+# Most tests check actions with the mock IT/HR system. What happens without one is
+# tested in tests/test_honest_actions.py.
+os.environ["DEMO_MODE"] = "true"
+os.environ["APP_ENV"] = "development"
+os.environ["TRACE_CONTENT"] = "false"
 os.environ.setdefault("A2A_API_KEY", "test-key")
 # Force empty so org creation is unrestricted in tests; monkeypatch overrides as needed.
 os.environ["ORG_CREATION_SECRET"] = ""

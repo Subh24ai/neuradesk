@@ -9,6 +9,7 @@ import structlog
 from langchain_core.messages import HumanMessage, SystemMessage
 
 from agents.state import RetrievedChunk, TicketState
+from agents.systems import available_actions
 from core.config import get_settings
 from core.llm import ask, with_fallback
 from core.security import (
@@ -19,6 +20,7 @@ from core.security import (
     fenced,
     without_instructions,
 )
+from rag.loader import split_text
 from rag.retriever import get_retriever
 from tracing.langsmith import traceable
 
@@ -33,6 +35,14 @@ _RAG_SCORE_THRESHOLD: float = _cfg.rag_score_threshold
 
 # Number of top-ranked chunks fed to the LLM when generating the resolution.
 _GROUNDING_CHUNKS: int = 3
+# A long ticket can ask several things, so its answer may need more passages.
+_GROUNDING_CHUNKS_LONG: int = 5
+
+# The whole ticket (4,000 characters) plus what was read from a screenshot.
+_MAX_TICKET_CHARS: int = 6_500
+# The search models read a few hundred words at most, and a short question scores best.
+# Longer tickets are searched section by section.
+_SECTION_CHARS: int = 400
 
 _RESOLUTION_SYSTEM_PROMPT: str = (
     "You are an IT/HR support assistant replying directly to the employee who "
@@ -83,6 +93,23 @@ def _drop_invented_balances(reply: str) -> str:
     return "".join(kept).strip()
 
 
+# Follow-up advice for an action may explain the rules, but not claim that something else
+# happened ("the temporary password that was sent to you"): only the IT/HR system knows.
+_DONE = r"(?:sent|e-?mailed|mailed|delivered|issued|created|generated|approved|granted|completed|processed|activated|reset|notified|installed)"
+_CLAIMED_EVENT = re.compile(
+    rf"\b(?:was|were|is\s+being|has|have|had|(?:we|you)['’]ve|we)"
+    rf"\s+(?:(?:just|now|already|automatically|successfully|been)\s+)*{_DONE}\b",
+    re.I,
+)
+_NOT_YET = re.compile(r"\b(?:if|when|once|unless|until|after|before)\b", re.I)
+
+
+def _drop_claimed_events(reply: str) -> str:
+    """Remove sentences saying that something was sent, approved, created etc."""
+    parts = re.split(r"(?<=[.!?])(\s+)|(\n+)", reply)
+    return "".join(p for p in parts if p and not (_CLAIMED_EVENT.search(p) and not _NOT_YET.search(p))).strip()
+
+
 def _day(iso: str) -> str:
     """'2026-12-07' → '7 Dec' (raw value if unparseable)."""
     try:
@@ -106,13 +133,34 @@ def _action_summary(category: str, entities: dict[str, str]) -> str:
     if category == "access_request":
         return f"requested access to {entities.get('resource') or entities.get('software') or 'the system'}"
     return {
-        "password_reset": "started a password reset; a temporary password is sent by email",
-        "software_install": "sent the software request to the employee's manager for approval",
-        "incident_report": "opened an incident with the support team",
+        "password_reset": "asked the organisation's IT system to reset the employee's password",
+        "software_install": "sent the software request to the organisation's IT system",
+        "incident_report": "opened an incident in the organisation's IT system",
         "access_revoke": "prepared the access removal (it runs once the employee confirms)",
         "account_lock": "prepared the account lock (it runs once the employee confirms)",
         "account_delete": "prepared the account deletion (it runs once the employee confirms)",
     }.get(category, f"handled this {category.replace('_', ' ')} request")
+
+
+def _search(category: str, ticket_text: str, org_kb_docs: list[dict]) -> list[RetrievedChunk]:
+    """Find the best passages for a ticket, reading all of it.
+
+    Each section of a long ticket is searched on its own; a passage keeps its best score.
+    """
+    sections = split_text(ticket_text, _SECTION_CHARS) or [ticket_text]
+    # The category helps only when it carries signal: "unknown" is a routing label.
+    prefix = "" if category == "unknown" else f"{category} "
+    best: dict[tuple[str, str], RetrievedChunk] = {}
+    for section in sections:
+        for chunk in get_retriever().search(prefix + section, top_k=3, org_chunks=org_kb_docs or None):
+            key = (chunk["source"], chunk["content"])
+            if key not in best or chunk["score"] > best[key]["score"]:
+                best[key] = chunk
+    found = sorted(best.values(), key=lambda c: c["score"], reverse=True)
+    own = [c for c in found if c["source"].startswith("org-kb:")]
+    if own and own[0]["score"] >= _RAG_SCORE_THRESHOLD:
+        found = own  # never mix an organisation's policy with the bundled samples
+    return found[: _GROUNDING_CHUNKS if len(sections) == 1 else _GROUNDING_CHUNKS_LONG]
 
 
 @traceable(name="knowledge_node", run_type="chain", metadata={"agent": "knowledge", "version": "1.0"})
@@ -120,7 +168,7 @@ def knowledge_node(state: TicketState) -> TicketState:
     """Retrieve relevant KB chunks and generate a resolution via LLM.
 
     Builds a hybrid FAISS + BM25 query from the ticket category and text,
-    retrieves the top-3 chunks, then invokes the LLM to produce a one-sentence
+    retrieves the best chunks, then invokes the LLM to produce a one-sentence
     resolution from the highest-scoring chunk.
 
     Sets ``kb_grounded`` to report whether the knowledge base actually answered
@@ -136,16 +184,14 @@ def knowledge_node(state: TicketState) -> TicketState:
     category: str = state.get("category") or "unknown"
     # A leave "request" with no dates is really a question ("Can I take tomorrow
     # off?", "I'm sick, what do I do?"). No action will run for it, so answer it
-    # from policy instead of writing follow-up text for an action.
-    answering: bool = category == "unknown" or (
-        category == "leave_approval" and not (state.get("entities") or {}).get("start_date")
+    # from policy instead of writing follow-up text for an action. The same when no
+    # IT/HR system is connected: the answer is then a draft for the person taking over.
+    answering: bool = (
+        category == "unknown"
+        or available_actions(state.get("org_api_url")) == "none"
+        or (category == "leave_approval" and not (state.get("entities") or {}).get("start_date"))
     )
-    ticket_text: str = (
-        state.get("extracted_text") or state.get("raw_text") or ""
-    )[:300]
-    # Prepend the category only when it carries signal — "unknown" is a routing
-    # label, not a search term, and would otherwise pollute the retrieval query.
-    query: str = ticket_text if category == "unknown" else f"{category} {ticket_text}"
+    ticket_text: str = (state.get("extracted_text") or state.get("raw_text") or "")[:_MAX_TICKET_CHARS]
 
     log.info("knowledge_node.start", ticket_id=state.get("ticket_id"), category=category)
 
@@ -155,14 +201,13 @@ def knowledge_node(state: TicketState) -> TicketState:
     # sample policies must not answer in their place.
     all_hidden = bool(state.get("org_has_kb")) and not org_kb_docs and not _cfg.kb_sample_fallback
     if not all_hidden:
-        chunks = get_retriever().search(query, top_k=3, org_chunks=org_kb_docs or None)
+        chunks = _search(category, ticket_text, org_kb_docs)
 
     # No results → the KB has no answer for this ticket.
     if not chunks:
         log.warning(
             "knowledge_node.empty_retrieval",
             ticket_id=state.get("ticket_id"),
-            query_preview=query[:80],
             threshold=_RAG_SCORE_THRESHOLD,
         )
         return {
@@ -194,7 +239,7 @@ def knowledge_node(state: TicketState) -> TicketState:
         # Ground the resolution on the top-ranked chunks (not just the single
         # best) so multi-step answers aren't truncated to one paragraph.
         # Sentences addressed to the AI itself are left out (see core/security.py).
-        passages = [without_instructions(c["content"]) for c in chunks[:_GROUNDING_CHUNKS]]
+        passages = [without_instructions(c["content"]) for c in chunks]
         context: str = "\n\n".join(p for p in passages if p.strip())
         if not context:
             log.warning("knowledge_node.no_safe_passage", ticket_id=state.get("ticket_id"))
@@ -210,7 +255,8 @@ def knowledge_node(state: TicketState) -> TicketState:
                 "for this employee. Give only follow-up guidance from the excerpts that applies to "
                 "exactly this case (rules, limits, what to do next). It is done: do not tell them to "
                 "submit, request, record or log it anywhere else (no other system, portal or ticket), "
-                "do not restate what was done, and never contradict it. If the excerpts contain no "
+                "do not restate what was done, and never contradict it. Nothing else is known to have "
+                "happened: never say that something was sent, created or approved. If the excerpts contain no "
                 f"such guidance, reply exactly {_NO_GUIDANCE}."
             )
         )
@@ -228,6 +274,8 @@ def knowledge_node(state: TicketState) -> TicketState:
         resolution: str = _drop_invented_balances(raw_reply)
         if resolution != raw_reply:
             log.warning("knowledge_node.invented_balance_removed", ticket_id=state.get("ticket_id"))
+        if not answering:
+            resolution = _drop_claimed_events(resolution)
         resolution = drop_unknown_links(resolution, context)
         if asks_for_secret(resolution):
             # Whatever led to it, the rest of such an answer can't be trusted either.

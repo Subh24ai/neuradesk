@@ -8,6 +8,7 @@ import pytest
 
 from agents.intake_node import intake_node
 from agents.state import TicketState
+from dspy_modules.triage import Triage
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -54,7 +55,7 @@ class TestIntakeNode:
         """Text ticket: classify() result propagates into state category/intent/status."""
         state = _base_state(raw_text="I forgot my password and cannot log in")
 
-        with patch("agents.intake_node.classify", return_value=("password_reset", 0.92)):
+        with patch("agents.intake_node.classify", return_value=Triage("password_reset", 0.92)):
             result = intake_node(state)
 
         assert result["category"] == "password_reset"
@@ -81,7 +82,7 @@ class TestIntakeNode:
             patch(
                 "agents.intake_node._extract_text_from_image", return_value=extracted
             ),
-            patch("agents.intake_node.classify", return_value=("password_reset", 0.88)),
+            patch("agents.intake_node.classify", return_value=Triage("password_reset", 0.88)),
         ):
             result = intake_node(state)
 
@@ -102,7 +103,7 @@ class TestIntakeNode:
             raw_text="Screenshot showing login error",
         )
 
-        with patch("agents.intake_node.classify", return_value=("password_reset", 0.75)):
+        with patch("agents.intake_node.classify", return_value=Triage("password_reset", 0.75)):
             result = intake_node(state)
 
         assert result["extracted_text"] == state["raw_text"]
@@ -114,7 +115,7 @@ class TestIntakeNode:
         """classify() confidence is written into state['confidence'] unchanged."""
         state = _base_state(raw_text="I need access to the production database")
 
-        with patch("agents.intake_node.classify", return_value=("access_request", 0.96)):
+        with patch("agents.intake_node.classify", return_value=Triage("access_request", 0.96)):
             result = intake_node(state)
 
         assert result["confidence"] == pytest.approx(0.96)
@@ -126,7 +127,7 @@ class TestIntakeNode:
         """An email address in the ticket text is captured as entities['username']."""
         state = _base_state(raw_text="Please reset the password for jdoe@corp.com")
 
-        with patch("agents.intake_node.classify", return_value=("password_reset", 0.93)):
+        with patch("agents.intake_node.classify", return_value=Triage("password_reset", 0.93)):
             result = intake_node(state)
 
         assert result["entities"] is not None
@@ -138,7 +139,7 @@ class TestIntakeNode:
             raw_text="Complete network outage on floor 3, everyone is affected"
         )
 
-        with patch("agents.intake_node.classify", return_value=("incident_report", 0.99)):
+        with patch("agents.intake_node.classify", return_value=Triage("incident_report", 0.99)):
             result = intake_node(state)
 
         assert result["priority"] == "CRITICAL"
@@ -147,7 +148,7 @@ class TestIntakeNode:
         """leave_approval category without critical keywords maps to LOW priority."""
         state = _base_state(raw_text="I would like to take annual leave next week")
 
-        with patch("agents.intake_node.classify", return_value=("leave_approval", 0.97)):
+        with patch("agents.intake_node.classify", return_value=Triage("leave_approval", 0.97)):
             result = intake_node(state)
 
         assert result["priority"] == "LOW"

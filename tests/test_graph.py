@@ -7,6 +7,7 @@ import pytest
 
 from agents.action_node import action_node
 from agents.graph import _should_escalate, build_initial_state, graph, run_ticket
+from dspy_modules.triage import Triage
 
 
 def _base_state(**overrides) -> dict:
@@ -195,7 +196,7 @@ class TestDestructiveGateThroughGraph:
     async def test_access_revoke_awaits_confirmation_before_any_api_call(self) -> None:
         """A ticket classified access_revoke halts at awaiting_confirmation and
         never invokes _post_enterprise (no API call is made)."""
-        with patch("agents.intake_node.classify", return_value=("access_revoke", 0.95)), \
+        with patch("agents.intake_node.classify", return_value=Triage("access_revoke", 0.95)), \
              patch("core.llm.get_llm", return_value=self._fake_llm()), \
              patch("agents.action_node._post_enterprise", new_callable=AsyncMock) as mock_post:
             result = await run_ticket(
@@ -211,7 +212,7 @@ class TestDestructiveGateThroughGraph:
     async def test_revoking_someone_elses_access_goes_to_a_human(self) -> None:
         """'Revoke John's access' must not revoke the submitter's own access —
         with no email to compare, the third-party check escalates it."""
-        with patch("agents.intake_node.classify", return_value=("access_revoke", 0.95)), \
+        with patch("agents.intake_node.classify", return_value=Triage("access_revoke", 0.95)), \
              patch("core.llm.get_llm", return_value=self._fake_llm()), \
              patch("agents.action_node._post_enterprise", new_callable=AsyncMock) as mock_post:
             result = await run_ticket(
@@ -237,7 +238,7 @@ class TestDestructiveGateThroughGraph:
         )
         initial["action_confirmed"] = True
 
-        with patch("agents.intake_node.classify", return_value=("access_revoke", 0.95)), \
+        with patch("agents.intake_node.classify", return_value=Triage("access_revoke", 0.95)), \
              patch("core.llm.get_llm", return_value=self._fake_llm()), \
              patch(
                  "agents.action_node._post_enterprise",

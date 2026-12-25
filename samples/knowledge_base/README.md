@@ -33,15 +33,15 @@ The pipeline is **Intake** (classifies, checks for injection) → **Knowledge** 
 | How much is the home office allowance and how do I claim it? | Resolved: 600 USD + 40 USD/month, Expensify, within 60 days |
 | How long must my password be and how often does it expire? | Resolved: 14 characters, every 180 days |
 
-**Actions in enterprise systems** (Action agent calls the mock ITSM/HR APIs)
+**Actions in enterprise systems** (with `DEMO_MODE=true`: the Action agent calls the mock ITSM/HR APIs, and every reply says it was simulated)
 
 | Type this | Expected result |
 |---|---|
-| I forgot my password and I'm locked out of my laptop | Resolved: reset started, plus the policy's rules (14 characters, lockout after 5 attempts) |
-| I need access to the Finance shared drive for the Q3 audit | Resolved: access provisioned |
+| I forgot my password and I'm locked out of my laptop | Resolved: reset accepted, plus the policy's rules (14 characters, lockout after 5 attempts) |
+| I need access to the Finance shared drive for the Q3 audit | Resolved: access request accepted |
 | I'd like to take annual leave from 22 December to 24 December | Resolved: leave request recorded |
 | GlobalConnect VPN is down for the whole office, nobody can connect | Resolved: incident opened |
-| Please install Figma on my laptop | Resolved: sent to your manager for approval |
+| Please install Figma on my laptop | Resolved: request sent to the IT system |
 
 **Needs your confirmation** (destructive actions never run automatically)
 

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import { api } from '../lib/api'
-import { categoryLabel, statusMeta, type TicketSummary } from '../lib/tickets'
+import { categoryLabel, statusMeta, type Actions, type TicketSummary } from '../lib/tickets'
 import { relativeTime } from '../lib/time'
 import { Notice, Status, buttonClass } from './ui'
 
@@ -76,19 +76,26 @@ export function RecentTickets({ token }: { token: string }) {
   )
 }
 
-const WHAT = [
+const AUTOMATIC = [
   ['Done straight away', 'Password resets, access, leave, outage reports, and questions your organisation’s documents answer.'],
   ['Only with your OK', 'Removing access, or locking or deleting an account.'],
-  ['Passed to a person', 'Anything we’re unsure about, with everything we found. Software goes to your manager to approve.'],
+  ['Passed to a person', 'Anything we’re unsure about, with everything we found.'],
+]
+
+const BY_A_PERSON = [
+  ['Answered straight away', 'Questions your organisation’s documents answer.'],
+  ['Passed to a person', 'Password resets, access, leave, account changes, and anything we’re unsure about, with everything we found.'],
 ]
 
 /** What to expect after sending. */
-export function WhatHappens() {
+export function WhatHappens({ actions }: { actions: Actions | null }) {
+  if (!actions) return null
+  const what = actions === 'none' ? BY_A_PERSON : AUTOMATIC
   return (
     <section aria-labelledby="what-h">
       <h2 id="what-h" className="heading border-b border-line pb-2 text-[17px]">What happens next</h2>
       <dl className="space-y-4 pt-4">
-        {WHAT.map(([title, body]) => (
+        {what.map(([title, body]) => (
           <div key={title}>
             <dt className="font-semibold">{title}</dt>
             <dd className="text-sm text-ink-mute">{body}</dd>
