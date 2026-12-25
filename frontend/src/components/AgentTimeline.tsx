@@ -3,6 +3,7 @@ import type { Notify } from '../App'
 import { api } from '../lib/api'
 import { PERSON_REFRESH_MS, useRefresh } from '../lib/refresh'
 import { categoryLabel, decideTicket, statusMeta, teamLabel, type Decision, type TicketSummary } from '../lib/tickets'
+import Feedback from './Feedback'
 import Outcome from './Outcome'
 import SupportMessages from './SupportMessages'
 import { Button, Empty, Icon, Journey, PageHeader, buttonClass, type Stop } from './ui'
@@ -24,6 +25,7 @@ const POLL_MS = 4000
 const TITLE: Record<string, string> = {
   resolved: 'Done', awaiting_confirmation: 'This needs your OK', escalated: 'A person is taking over',
   failed: 'This didn’t go through', cancelled: 'Request cancelled',
+  awaiting_approval: 'Waiting for approval', rejected: 'Not approved',
 }
 
 /** The stops of a request, from what each agent reported and how it ended. */
@@ -36,6 +38,8 @@ function stopsFor(seen: Record<string, Record<string, string>>, ticket: TicketSu
     resolved: { title: seen.action_node?.action_taken === 'knowledge_answer' ? 'Answer found' : 'Done', state: 'done' },
     awaiting_confirmation: { title: 'Waiting for your OK', note: 'Nothing has been changed yet', state: 'you' },
     escalated: { title: 'Passed to a person', note: ticket?.assignee_group ? teamLabel(ticket.assignee_group) : 'The support team', state: 'person' },
+    awaiting_approval: { title: 'Waiting for approval', note: ticket?.approval ? `From ${ticket.approval.who}` : undefined, state: 'person' },
+    rejected: { title: 'Not approved', note: 'Nothing was changed', state: 'failed' },
     failed: { title: 'Stopped', note: 'It was not finished', state: 'failed' },
     cancelled: { title: 'Cancelled by you', note: 'Nothing was changed', state: 'done' },
   }
@@ -127,11 +131,13 @@ export default function AgentTimeline({ ticketId, token, sentText, onNew, onToas
     return () => clearInterval(id)
   }, [ended, sentText])
 
-  // With the support team: their answer appears here without a reload.
+  // Waiting for someone: their answer appears here without a reload. So does the end of a
+  // request that was approved meanwhile and is now being carried out.
   const withPerson = ticket?.status === 'escalated'
+  const waits = ticket !== null && statusMeta(ticket.status).waitsForPerson
   useRefresh(() => {
     api<TicketSummary>(`/tickets/${ticketId}`, tokenRef.current).then((r) => { if (r.ok && r.data.ticket_id === ticketId) show(r.data) })
-  }, withPerson ? PERSON_REFRESH_MS : null)
+  }, waits ? PERSON_REFRESH_MS : ticket && !ended ? POLL_MS : null)
 
   async function decide(d: Decision) {
     setDeciding(d)
@@ -154,7 +160,7 @@ export default function AgentTimeline({ ticketId, token, sentText, onNew, onToas
     <div className="mx-auto max-w-[760px]">
       <PageHeader title={ended ? (TITLE[ticket.status] ?? 'Done') : 'We’re on it'}>
         {ended
-          ? ticket.status === 'resolved' && seconds > 0 && `Finished in ${seconds} ${seconds === 1 ? 'second' : 'seconds'}.`
+          ? ticket.status === 'resolved' && !ticket.approval && seconds > 0 && `Finished in ${seconds} ${seconds === 1 ? 'second' : 'seconds'}.`
           : 'This usually takes a few seconds. You can leave this page; the result will be in My tickets.'}
       </PageHeader>
 
@@ -175,6 +181,7 @@ export default function AgentTimeline({ ticketId, token, sentText, onNew, onToas
         {ended && (
           <div aria-live="polite" className="reveal border-t border-line px-5 py-6 text-[17px] leading-relaxed sm:px-7">
             <Outcome ticket={ticket} deciding={deciding} error={decideError} onDecide={decide} onRetry={onNew} />
+            <Feedback ticket={ticket} token={token} onChanged={show} />
             <SupportMessages ticketId={ticketId} token={token} waiting={withPerson} />
             {ticket.trace_url && (
               <a href={ticket.trace_url} target="_blank" rel="noreferrer" className="link mt-4 inline-flex items-center gap-1.5 text-sm">

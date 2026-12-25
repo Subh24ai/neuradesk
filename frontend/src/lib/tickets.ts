@@ -7,10 +7,22 @@ export type TicketStatus =
   | 'pending'
   | 'processing'
   | 'awaiting_confirmation'
+  | 'awaiting_approval'
   | 'resolved'
   | 'escalated'
   | 'failed'
   | 'cancelled'
+  | 'rejected'
+
+/** Where the approval of a leave or access request stands. */
+export interface Approval {
+  status: 'pending' | 'approved' | 'rejected' | 'expired' | 'cancelled'
+  summary: string
+  who: string
+  comment: string | null
+  expires_at: string
+  decided_at: string | null
+}
 
 export interface TicketSummary {
   ticket_id: string
@@ -23,6 +35,11 @@ export interface TicketSummary {
   trace_url: string | null
   assignee_group?: string | null
   created_at: string
+  assigned_to_name?: string | null
+  /** The answer to "Did this solve it?". */
+  helpful?: boolean | null
+  can_reopen?: boolean
+  approval?: Approval | null
 }
 
 export type Tone = 'working' | 'you' | 'done' | 'person' | 'failed' | 'closed'
@@ -34,16 +51,20 @@ interface StatusMeta {
   inProgress?: boolean
   /** True when the employee must do something. */
   needsAction?: boolean
+  /** True while someone else has to do something: the page looks for news now and then. */
+  waitsForPerson?: boolean
 }
 
 export const STATUS_META: Record<TicketStatus, StatusMeta> = {
   pending: { label: 'Queued', tone: 'working', inProgress: true },
   processing: { label: 'Working on it', tone: 'working', inProgress: true },
   awaiting_confirmation: { label: 'Needs your OK', tone: 'you', needsAction: true },
+  awaiting_approval: { label: 'Waiting for approval', tone: 'person', waitsForPerson: true },
   resolved: { label: 'Resolved', tone: 'done' },
-  escalated: { label: 'With support team', tone: 'person' },
+  escalated: { label: 'With support team', tone: 'person', waitsForPerson: true },
   failed: { label: 'Failed', tone: 'failed' },
   cancelled: { label: 'Cancelled', tone: 'closed' },
+  rejected: { label: 'Not approved', tone: 'closed' },
 }
 
 export function statusMeta(status: string): StatusMeta {

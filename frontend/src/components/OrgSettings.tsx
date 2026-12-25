@@ -12,9 +12,30 @@ interface Settings {
   slack_connected: boolean
   support_email: string | null
   escalations_go_to: string | null
+  auto_approve_leave_days: number | null
+  auto_approve_access: string[]
+  approval_timeout_hours: number
+  response_hours: Record<Level, number>
+  keep_screenshots_days: number | null
+  keep_tickets_days: number | null
 }
 
+type Level = 'CRITICAL' | 'HIGH' | 'MEDIUM' | 'LOW'
+const LEVELS: [Level, string][] = [['CRITICAL', 'Critical'], ['HIGH', 'High'], ['MEDIUM', 'Medium'], ['LOW', 'Low']]
+
+/** What is typed in the rule fields. Empty means: no such rule. */
+interface Rules { leave: string; access: string; wait: string; hours: Record<Level, string>; shots: string; tickets: string }
+
+const rulesOf = (s: Settings): Rules => ({
+  leave: String(s.auto_approve_leave_days ?? ''), access: s.auto_approve_access.join(', '), wait: String(s.approval_timeout_hours),
+  hours: Object.fromEntries(LEVELS.map(([l]) => [l, String(s.response_hours[l])])) as Rules['hours'],
+  shots: String(s.keep_screenshots_days ?? ''), tickets: String(s.keep_tickets_days ?? ''),
+})
+const num = (v: string) => (v.trim() ? Number(v) : null)
+
 type Changes = Partial<Record<'api_url' | 'api_secret' | 'slack_webhook_url' | 'support_email', string | null>>
+  & Partial<Pick<Settings, 'auto_approve_leave_days' | 'keep_screenshots_days' | 'keep_tickets_days'>>
+  & { auto_approve_access?: string[]; approval_timeout_hours?: number | null; response_hours?: Partial<Record<Level, number>> }
 
 /** One setting with its own form, so saving one never touches the others. */
 function Setting({ title, status, on, description, error, saving, canSave, onSave, onClear, clearLabel, children }: {
@@ -46,6 +67,7 @@ export default function OrgSettings({ token, onToast }: { token: string; onToast
   const [apiSecret, setApiSecret] = useState('')
   const [slack, setSlack] = useState('')
   const [email, setEmail] = useState('')
+  const [rules, setRules] = useState<Rules | null>(null)
   const [busy, setBusy] = useState<string | null>(null)
   const [error, setError] = useState<{ card: string; message: string } | null>(null)
 
@@ -61,6 +83,7 @@ export default function OrgSettings({ token, onToast }: { token: string; onToast
     filled.current = true
     setApiUrl(r.data.api_url ?? '')
     setEmail(r.data.support_email ?? '')
+    setRules(rulesOf(r.data))
   }, [token])
   useEffect(() => { load() }, [load])
 
@@ -75,13 +98,22 @@ export default function OrgSettings({ token, onToast }: { token: string; onToast
     if (card === 'api') { setApiUrl(r.data.api_url ?? ''); setApiSecret('') }
     if (card === 'slack') setSlack('')
     if (card === 'email') setEmail(r.data.support_email ?? '')
+    const now = rulesOf(r.data)
+    if (card === 'approvals') setRules((p) => p && { ...p, leave: now.leave, access: now.access, wait: now.wait })
+    if (card === 'targets') setRules((p) => p && { ...p, hours: now.hours })
+    if (card === 'retention') setRules((p) => p && { ...p, shots: now.shots, tickets: now.tickets })
     onToast(done, 'success')
   }
 
   if (loadError) return <Notice tone="error" action={<Button variant="secondary" small onClick={load}>Try again</Button>}>{loadError}</Notice>
-  if (!saved) return <Loading rows={3} />
+  if (!saved || !rules) return <Loading rows={3} />
 
   const errorFor = (card: string) => (error?.card === card ? error.message : null)
+  const before = rulesOf(saved)
+  const set = (changes: Partial<Rules>) => setRules((p) => p && { ...p, ...changes })
+  const noApproval = [saved.auto_approve_leave_days && `leave up to ${saved.auto_approve_leave_days} working ${saved.auto_approve_leave_days === 1 ? 'day' : 'days'}`,
+    saved.auto_approve_access.length > 0 && `access to ${saved.auto_approve_access.join(', ')}`].filter(Boolean).join(' and ')
+  const deletes = [saved.keep_screenshots_days && `Screenshots are deleted after ${saved.keep_screenshots_days} days`, saved.keep_tickets_days && `closed tickets after ${saved.keep_tickets_days} days`].filter(Boolean).join(', ')
   const urlChanged = apiUrl.trim() !== (saved.api_url ?? '')
 
   return (
@@ -116,6 +148,44 @@ export default function OrgSettings({ token, onToast }: { token: string; onToast
         <PasswordField id="slack-url" label="Slack webhook address" autoComplete="off" value={slack} maxLength={200}
           placeholder={saved.slack_connected ? 'Saved. Paste a new one to replace it' : 'https://hooks.slack.com/services/…'}
           hint="In Slack, open Apps, then Incoming Webhooks, add one to a channel and copy its address. Stored encrypted." onChange={(e) => setSlack(e.target.value)} />
+      </Setting>
+
+      <Setting title="Approvals" on status={noApproval ? `Without approval: ${noApproval}` : 'Every leave and access request needs approval'}
+        description="The employee’s manager decides, or any admin if they have none. Set managers under People. Nobody can approve their own request."
+        error={errorFor('approvals')} saving={busy === 'approvals'}
+        canSave={rules.leave !== before.leave || rules.access !== before.access || rules.wait !== before.wait}
+        onSave={() => save('approvals', {
+          auto_approve_leave_days: num(rules.leave) || null,
+          auto_approve_access: rules.access.split(',').map((x) => x.trim()).filter(Boolean),
+          approval_timeout_hours: num(rules.wait),
+        }, 'Approval rules saved.')}>
+        <Field id="auto-leave" label="Leave without approval, up to (working days)" type="number" min={0} value={rules.leave} placeholder="None"
+          hint="Leave empty if all leave needs approval." onChange={(e) => set({ leave: e.target.value })} />
+        <Field id="auto-access" label="Access without approval to" value={rules.access} placeholder="For example Jira, Slack"
+          hint="Names of systems, separated by commas. Admin rights, production and payroll always go to a person." onChange={(e) => set({ access: e.target.value })} />
+        <Field id="approval-wait" label="Pass on if nobody decides within (hours)" type="number" min={1} max={720} value={rules.wait}
+          hint="From the manager to the admins, and from the admins to your support team." onChange={(e) => set({ wait: e.target.value })} />
+      </Setting>
+
+      <Setting title="Response targets" on status={LEVELS.map(([l, name]) => `${name} ${saved.response_hours[l]} h`).join(', ')}
+        description="How soon your team should first answer a ticket that needs a person. When one is overdue, the team is told once. The hours run day and night."
+        error={errorFor('targets')} saving={busy === 'targets'} canSave={LEVELS.some(([l]) => rules.hours[l] !== before.hours[l]) && LEVELS.every(([l]) => rules.hours[l].trim())}
+        onSave={() => save('targets', { response_hours: Object.fromEntries(LEVELS.map(([l]) => [l, Number(rules.hours[l])])) }, 'Response targets saved.')}>
+        <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
+          {LEVELS.map(([l, name]) => (
+            <Field key={l} id={`target-${l}`} label={`${name} (hours)`} type="number" min={1} max={720} value={rules.hours[l]} onChange={(e) => set({ hours: { ...rules.hours, [l]: e.target.value } })} />
+          ))}
+        </div>
+      </Setting>
+
+      <Setting title="Delete old data" on={Boolean(deletes)} status={deletes ? deletes[0].toUpperCase() + deletes.slice(1) : 'Off: everything is kept'}
+        description="Counted from the day a ticket was closed. Open tickets are never deleted. Deleted data can’t be brought back."
+        error={errorFor('retention')} saving={busy === 'retention'} canSave={rules.shots !== before.shots || rules.tickets !== before.tickets}
+        onSave={() => save('retention', { keep_screenshots_days: num(rules.shots), keep_tickets_days: num(rules.tickets) }, 'Saved. Old data is deleted from now on.')}
+        onClear={deletes ? () => save('retention', { keep_screenshots_days: null, keep_tickets_days: null }, 'Nothing more is deleted.') : undefined} clearLabel="Keep everything">
+        <Field id="keep-shots" label="Delete screenshots after (days)" type="number" min={1} max={3650} value={rules.shots} placeholder="Never" onChange={(e) => set({ shots: e.target.value })} />
+        <Field id="keep-tickets" label="Delete closed tickets after (days)" type="number" min={30} max={3650} value={rules.tickets} placeholder="Never"
+          hint="At least 30. The ticket goes with its messages and approvals; the activity log stays." onChange={(e) => set({ tickets: e.target.value })} />
       </Setting>
     </div>
   )

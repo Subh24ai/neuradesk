@@ -6,6 +6,7 @@ import { go } from '../lib/route'
 import { categoryLabel, decideTicket, statusMeta, type Decision, type TicketSummary } from '../lib/tickets'
 import { relativeTime } from '../lib/time'
 import { Button, Empty, Filters, Icon, Loading, Notice, PageHeader, Pager, SearchBox, Status, buttonClass } from './ui'
+import Feedback from './Feedback'
 import Outcome from './Outcome'
 import SupportMessages from './SupportMessages'
 
@@ -28,10 +29,12 @@ const FILTERS: { key: string; label: string; statuses: string[] }[] = [
   { key: 'all', label: 'All', statuses: [] },
   { key: 'action', label: 'Needs your OK', statuses: ['awaiting_confirmation'] },
   { key: 'in_progress', label: 'Working on it', statuses: ['pending', 'processing'] },
+  { key: 'approval', label: 'Waiting for approval', statuses: ['awaiting_approval'] },
   { key: 'resolved', label: 'Resolved', statuses: ['resolved'] },
   { key: 'escalated', label: 'With support', statuses: ['escalated'] },
   { key: 'failed', label: 'Failed', statuses: ['failed'] },
   { key: 'cancelled', label: 'Cancelled', statuses: ['cancelled'] },
+  { key: 'rejected', label: 'Not approved', statuses: ['rejected'] },
 ]
 
 function dateGroup(iso: string): string {
@@ -54,9 +57,10 @@ function grouped(tickets: TicketSummary[], pin: boolean): { label: string; items
 }
 
 
-function Row({ t, token, open, onToggle, onDecide, deciding, error, onRetry }: {
+function Row({ t, token, open, onToggle, onDecide, deciding, error, onRetry, onChanged }: {
   t: TicketSummary; token: string; open: boolean; onToggle: () => void
   onDecide: (d: Decision) => void; deciding: Decision | null; error: string | null; onRetry: (text: string) => void
+  onChanged: (t: TicketSummary) => void
 }) {
   const category = categoryLabel(t.category)
   return (
@@ -78,6 +82,7 @@ function Row({ t, token, open, onToggle, onDecide, deciding, error, onRetry }: {
         <div className="reveal px-5 pb-6 pt-2 sm:px-6">
           <div className="max-w-[68ch]">
             <Outcome ticket={t} deciding={deciding} error={error} onDecide={onDecide} onRetry={onRetry} />
+            <Feedback ticket={t} token={token} onChanged={onChanged} />
             <SupportMessages ticketId={t.ticket_id} token={token} waiting={t.status === 'escalated'} />
             {t.trace_url && (
               <a href={t.trace_url} target="_blank" rel="noreferrer" className="link mt-4 inline-flex items-center gap-1.5 text-sm">
@@ -158,13 +163,21 @@ export default function TicketHistory({ token, filter: wanted, openId, onRetry, 
   useEffect(() => { if (firstId) setOpen(firstId) }, [firstId])
 
   const count = (f: typeof filter) => (!summary ? 0 : f.key === 'all' ? summary.total : f.statuses.reduce((n, s) => n + (summary.by_status[s] ?? 0), 0))
-  const working = count(FILTERS[2]) > 0
-  const waitingForPerson = count(FILTERS[4]) > 0
+  const has = (test: 'inProgress' | 'waitsForPerson') => Object.entries(summary?.by_status ?? {}).some(([s, n]) => n > 0 && statusMeta(s)[test])
+  const working = has('inProgress')
+  const waitingForPerson = has('waitsForPerson')
   useRefresh(() => {
     loadSummary()
     load(offset, true)
     if (linked) api<TicketSummary>(`/tickets/${linked.ticket_id}`, token).then((r) => { if (r.ok) setLinked((l) => (l?.ticket_id === r.data.ticket_id ? r.data : l)) })
   }, working ? REFRESH_MS : waitingForPerson ? PERSON_REFRESH_MS : null)
+
+  /** The server's new version of a ticket, shown at once. */
+  function changed(t: TicketSummary) {
+    setTickets((p) => p.map((x) => (x.ticket_id === t.ticket_id ? t : x)))
+    setLinked((l) => (l?.ticket_id === t.ticket_id ? t : l))
+    loadSummary()
+  }
 
   async function decide(id: string, d: Decision) {
     setDeciding({ id, d })
@@ -222,7 +235,7 @@ export default function TicketHistory({ token, filter: wanted, openId, onRetry, 
                 {items.map((t) => (
                   <Row key={t.ticket_id} t={t} token={token} open={open === t.ticket_id} onToggle={() => setOpen(open === t.ticket_id ? null : t.ticket_id)}
                     onDecide={(d) => decide(t.ticket_id, d)} deciding={deciding?.id === t.ticket_id ? deciding.d : null}
-                    error={decideError?.id === t.ticket_id ? decideError.message : null} onRetry={onRetry} />
+                    error={decideError?.id === t.ticket_id ? decideError.message : null} onRetry={onRetry} onChanged={changed} />
                 ))}
               </ul>
             </section>

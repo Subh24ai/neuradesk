@@ -626,7 +626,8 @@ def intake_node(state: TicketState) -> TicketState:
         resume_text: str = state.get("extracted_text") or raw_text
         updates = {
             "created_at": state.get("created_at") or datetime.now(UTC),
-            "entities": _extract_entities(resume_text),
+            # An approved request is carried out exactly as the approver saw it.
+            "entities": state.get("entities") or _extract_entities(resume_text),
             "priority": state.get("priority") or _assign_priority(state["category"], resume_text),
             "status": "retrieving",
         }

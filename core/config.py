@@ -110,8 +110,7 @@ class Settings(BaseSettings):
     # enterprise API — the action node escalates them to a human instead. Kept
     # in sync with the graph's post-action escalation router.
     escalation_confidence_threshold: float = 0.6
-    # Leave requests longer than this many working days are routed to a person
-    # instead of being recorded automatically (company leave allowances vary).
+    # The most working days of leave an admin may let through without approval.
     max_auto_leave_days: int = 10
 
     # ── Auth ──────────────────────────────────────────────────────────────
@@ -157,6 +156,8 @@ class Settings(BaseSettings):
     # alive to run it; only then is it failed. Queued tickets are otherwise left
     # for the worker, however long a burst takes to drain.
     pending_ticket_max_age_seconds: int = 3600
+    # How long after it was closed an employee can reopen a ticket.
+    reopen_days: int = Field(default=30, ge=0)
 
     @property
     def samples_allowed(self) -> bool:

@@ -72,6 +72,7 @@ def _leave_state(raw_text: str, entities: dict) -> dict:
         "action_taken": None, "action_result": None, "action_confirmed": None,
         "resolution": None, "escalated": None, "escalation_reason": None,
         "assignee_group": None, "status": "acting", "error": None, "trace_url": None,
+        "approval": {"granted_by": "Kim"},
     }
 
 

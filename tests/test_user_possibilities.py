@@ -138,7 +138,8 @@ def test_leave_type_detected(text: str, kind: str) -> None:
 async def test_leave_reply_confirms_type_dates_and_days() -> None:
     """The employee is told exactly what was recorded."""
     st = _state(category="leave_approval", intent="leave_approval", raw_text="sick today",
-                entities={"start_date": "2026-12-03", "end_date": "2026-12-03", "leave_type": "sick"}, status="acting")
+                entities={"start_date": "2026-12-03", "end_date": "2026-12-03", "leave_type": "sick"}, status="acting",
+                approval={"granted_by": "Kim"})
     with patch("agents.action_node._post_enterprise", new_callable=AsyncMock, return_value={"success": True}) as post:
         out = await action_node(st)  # type: ignore[arg-type]
     assert post.call_args[0][1]["leave_type"] == "sick"
@@ -160,7 +161,7 @@ def test_access_resource_extracted(text: str, resource: str) -> None:
 @pytest.mark.asyncio
 async def test_access_payload_uses_requested_resource() -> None:
     """Not 'corporate-systems' when the employee named the Finance shared drive."""
-    st = _state(category="access_request", intent="access_request", status="acting",
+    st = _state(category="access_request", intent="access_request", status="acting", approval={"granted_by": "Kim"},
                 raw_text="I need access to the Finance shared drive",
                 entities={"resource": "Finance shared drive"})
     with patch("agents.action_node._post_enterprise", new_callable=AsyncMock, return_value={"success": True}) as post:
@@ -374,7 +375,7 @@ def test_access_request_lists_each_resource(text: str, resources: list[str]) -> 
 @pytest.mark.asyncio
 async def test_each_requested_resource_is_provisioned() -> None:
     """One provisioning call per system, and the reply names them."""
-    st = _state(category="access_request", intent="access_request", status="acting",
+    st = _state(category="access_request", intent="access_request", status="acting", approval={"granted_by": "Kim"},
                 raw_text="I need access to Jira and Confluence", entities={"resource": "Jira and Confluence"})
     with patch("agents.action_node._post_enterprise", new_callable=AsyncMock, return_value={"success": True}) as post:
         out = await action_node(st)  # type: ignore[arg-type]

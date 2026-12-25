@@ -30,24 +30,24 @@ from sqlalchemy import func, or_
 from sqlalchemy import text as sa_text
 from sqlalchemy.orm import Session
 
+from agents.action_node import NEEDS_APPROVAL
 from agents.escalation_node import escalation_node
 from agents.graph import build_graph, build_initial_state, get_checkpointer
 from agents.graph import graph as langgraph_graph
-from api import audit
+from api import approvals, audit, retention, targets
 from api.a2a import router as a2a_router
 from api.admin import _publish_sse, admin_router
-from api.auth import _decode_token, _revoke_other_sessions, auth_router, get_current_user
+from api.approvals import approvals_router
+from api.auth import _decode_token, _revoke_other_sessions, auth_router, caller, get_current_user
+from api.conversation import conversation_router
 from api.email import send_ticket_notification
 from api.kb_access import readable_docs
 from api.models import (
     MAX_OFFSET,
     Base,
-    CommentListResponse,
-    CommentResponse,
     OrganizationModel,
     OrgConfigModel,
     SessionLocal,
-    TicketCommentModel,
     TicketCreateRequest,
     TicketListResponse,
     TicketModel,
@@ -60,15 +60,17 @@ from api.models import (
     release_db,
     require_pgvector,
 )
-from api.org import escalation_email, has_other_active_admin, org_router
+from api.org import has_other_active_admin, org_router
+from api.org_contacts import escalation_email
 from api.row_security import enable_row_security, is_active, limit_to_org, one_at_a_time
+from api.ticket_view import employee_reply, reply_is_visible, to_response, to_responses
 from api.usage import LIMIT_REACHED_MESSAGE, limit_reached, record_usage
 from core.alerts import install_alerts
 from core.config import get_settings
 from core.dspy_config import configure_dspy
 from core.llm import has_key
 from core.llm import models as llm_models
-from core.ratelimit import client_ip, make_limiter
+from core.ratelimit import make_limiter
 from core.threads import in_slow_thread, start_slow, ticket_slot
 from core.usage import metered
 from storage.gcs import upload_image_b64
@@ -140,7 +142,7 @@ def _recover_stale_tickets() -> None:
             .filter(
                 or_(
                     (TicketModel.status.in_(_IN_FLIGHT_STATUSES)) & (TicketModel.updated_at < run_cutoff),
-                    (TicketModel.status == "pending") & (TicketModel.created_at < queue_cutoff),
+                    (TicketModel.status == "pending") & (TicketModel.updated_at < queue_cutoff),
                 )
             )
             .all()
@@ -173,6 +175,24 @@ def _delete_expired_sign_ins() -> None:
         db.commit()
 
 
+def _handle_approval_timeouts() -> None:
+    """Pass on or close requests for approval that nobody decided in time."""
+    with SessionLocal() as db:
+        approvals.handle_timeouts(db)
+
+
+def _alert_overdue_tickets() -> None:
+    """Remind the team of tickets that wait longer than their response target."""
+    with SessionLocal() as db:
+        targets.alert_overdue(db)
+
+
+def _delete_expired_tickets() -> None:
+    """Delete screenshots and closed tickets after each organisation's own period."""
+    with SessionLocal() as db:
+        retention.delete_expired(db)
+
+
 # The loops below share the event loop with every request, so their database work runs
 # in threads: waiting for a connection on the event loop would stop the whole server.
 
@@ -184,7 +204,8 @@ async def _stale_ticket_recovery_loop() -> None:
             await asyncio.to_thread(_recover_stale_tickets)
         except Exception:
             log.exception("stale_ticket_recovery.loop_error")
-        for clean_up in (_delete_old_audit_entries, _delete_expired_sign_ins):
+        for clean_up in (_delete_old_audit_entries, _delete_expired_sign_ins, _handle_approval_timeouts,
+                         _alert_overdue_tickets, _delete_expired_tickets):
             try:
                 await asyncio.to_thread(clean_up)
             except Exception:
@@ -424,14 +445,6 @@ async def _unexpected_error(request: Request, exc: Exception) -> JSONResponse:
     )
 
 
-def _caller(request: Request) -> str:
-    """The signed-in person, for limits that shouldn't be shared by everyone in one office."""
-    try:
-        return f"user:{_decode_token(request.headers.get('authorization', '').split(' ', 1)[1])['sub']}"
-    except Exception:
-        return client_ip(request)
-
-
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
@@ -445,6 +458,8 @@ if os.path.isdir(_assets_dir):
 app.include_router(auth_router)
 app.include_router(org_router)
 app.include_router(admin_router)
+app.include_router(approvals_router)
+app.include_router(conversation_router)
 app.include_router(a2a_router)
 
 
@@ -500,14 +515,6 @@ def health_deep() -> dict:
 # stored text is at most an AI draft the system chose not to act on (e.g. "use the
 # temporary password that was issued" on a request that was escalated instead) —
 # admins see it as a draft; employees must not.
-_EMPLOYEE_VISIBLE_REPLY: frozenset[str] = frozenset({"resolved", "cancelled"})
-
-
-def _employee_reply(status: str | None, resolution: str | None) -> str | None:
-    """Return the reply an employee may see for a ticket in this status."""
-    return resolution if status in _EMPLOYEE_VISIBLE_REPLY else None
-
-
 def _public_node_output(node_output: dict[str, Any]) -> dict[str, str]:
     """Fields of a graph node's output that may be streamed to the employee."""
     out = {
@@ -515,26 +522,9 @@ def _public_node_output(node_output: dict[str, Any]) -> dict[str, str]:
         for k, v in node_output.items()
         if k in _STREAM_FIELDS and v is not None
     }
-    if "resolution" in out and node_output.get("status") not in _EMPLOYEE_VISIBLE_REPLY:
+    if "resolution" in out and not reply_is_visible(node_output.get("status")):
         del out["resolution"]
     return out
-
-
-def _orm_to_response(ticket: TicketModel) -> TicketResponse:
-    """Map a TicketModel ORM row to the employee-facing response schema."""
-    return TicketResponse(
-        ticket_id=ticket.id,
-        status=ticket.status,
-        raw_text=ticket.raw_text,
-        category=ticket.category,
-        confidence=ticket.confidence,
-        resolution=_employee_reply(ticket.status, ticket.resolution),
-        escalation_reason=ticket.escalation_reason,
-        image_url=ticket.image_url,
-        trace_url=ticket.trace_url,
-        created_at=ticket.created_at,
-    )
-
 
 
 # ── Ticket routes ─────────────────────────────────────────────────────────────
@@ -583,7 +573,7 @@ def list_tickets(
             ))
         total = query.count()
         rows = query.order_by(TicketModel.created_at.desc()).offset(offset).limit(limit).all()
-        return TicketListResponse(tickets=[_orm_to_response(r) for r in rows], total=total, limit=limit, offset=offset)
+        return TicketListResponse(tickets=to_responses(db, rows), total=total, limit=limit, offset=offset)
     except Exception as exc:
         log.exception("tickets.list.error", user_id=current_user.id)
         raise HTTPException(
@@ -619,7 +609,7 @@ def ticket_summary(
     tags=["tickets"],
     summary="Create a ticket — processed server-side; open /ws/{ticket_id} for the live timeline",
 )
-@limiter.limit("30/minute", key_func=_caller)  # per person: a whole office shares one address
+@limiter.limit("30/minute", key_func=caller)  # per person: a whole office shares one address
 def create_ticket(
     request: Request,
     req: TicketCreateRequest,
@@ -653,7 +643,7 @@ def create_ticket(
         db.commit()
         db.refresh(ticket)
         log.info("tickets.create.pending", ticket_id=ticket.id)
-        return _orm_to_response(ticket)
+        return to_response(db, ticket)
     except Exception as exc:
         db.rollback()
         log.exception("tickets.create.error", ticket_id=ticket_id)
@@ -686,7 +676,7 @@ def get_ticket(
                     "ticket_id": ticket_id,
                 },
             )
-        return _orm_to_response(ticket)
+        return to_response(db, ticket)
     except HTTPException:
         raise
     except Exception as exc:
@@ -753,24 +743,24 @@ async def confirm_action(
 
     ticket = await asyncio.to_thread(db.get, TicketModel, ticket_id)  # read again: it was just changed
     log.info("tickets.confirm_action.done", ticket_id=ticket_id, status=ticket.status)
-    return _orm_to_response(ticket)
+    return to_response(db, ticket)
 
 
 @app.post(
     "/tickets/{ticket_id}/cancel",
     response_model=TicketResponse,
     tags=["tickets"],
-    summary="Cancel a destructive action awaiting confirmation",
+    summary="Cancel a request that waits for your confirmation or for approval",
 )
 def cancel_action(
     ticket_id: str,
     current_user: UserModel = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> TicketResponse:
-    """Close an awaiting_confirmation ticket without doing anything.
+    """Close a ticket that waits for confirmation or approval, without doing anything.
 
     Returns 404 if the ticket does not exist or is not owned by the caller.
-    Returns 409 if the ticket is not in 'awaiting_confirmation' status.
+    Returns 409 if the ticket isn't waiting for either.
     """
     ticket = db.get(TicketModel, ticket_id)
     if ticket is None or ticket.user_id != current_user.id:
@@ -781,13 +771,14 @@ def cancel_action(
     # One conditional UPDATE, so only one of "go ahead" and "cancel" can win: a ticket
     # must never say "Nothing was changed" while the action runs.
     cancelled = db.query(TicketModel).filter(
-        TicketModel.id == ticket_id, TicketModel.status == "awaiting_confirmation",
+        TicketModel.id == ticket_id, TicketModel.status.in_(("awaiting_confirmation", "awaiting_approval")),
     ).update({"status": "cancelled", "updated_at": datetime.now(UTC)}, synchronize_session=False)
     if cancelled != 1:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail={"error": "Ticket is not awaiting confirmation", "code": "INVALID_TICKET_STATUS"},
+            detail={"error": "This request can no longer be cancelled", "code": "INVALID_TICKET_STATUS"},
         )
+    approvals.cancelled(db, ticket_id)
 
     # The employee changed their mind: the ticket is closed, not handed to a person.
     ticket.escalation_reason = None
@@ -798,41 +789,7 @@ def cancel_action(
     db.refresh(ticket)
 
     log.info("tickets.cancel_action.done", ticket_id=ticket_id)
-    return _orm_to_response(ticket)
-
-
-@app.get(
-    "/tickets/{ticket_id}/comments",
-    response_model=CommentListResponse,
-    tags=["tickets"],
-    summary="Get admin comments on a ticket visible to the owner",
-)
-def get_ticket_comments(
-    ticket_id: str,
-    current_user: UserModel = Depends(get_current_user),
-    db: Session = Depends(get_db),
-) -> CommentListResponse:
-    """Return all admin notes on a ticket. Only accessible by the ticket owner."""
-    ticket = db.get(TicketModel, ticket_id)
-    if ticket is None or ticket.user_id != current_user.id:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail={"error": "Ticket not found", "code": "TICKET_NOT_FOUND"},
-        )
-    rows = (
-        db.query(TicketCommentModel)
-        .filter(TicketCommentModel.ticket_id == ticket_id)
-        .order_by(TicketCommentModel.created_at.asc())
-        .all()
-    )
-    comments = [
-        CommentResponse(
-            id=c.id, ticket_id=c.ticket_id, content=c.content,
-            is_admin_note=c.is_admin_note, created_at=c.created_at,
-        )
-        for c in rows
-    ]
-    return CommentListResponse(comments=comments, total=len(comments))
+    return to_response(db, ticket)
 
 
 # ── Ticket processing (decoupled from the client connection) ──────────────────
@@ -842,10 +799,12 @@ def get_ticket_comments(
 # processed exactly once regardless of whether a client is watching.
 
 _TERMINAL_STATUSES: frozenset[str] = frozenset(
-    {"resolved", "escalated", "failed", "awaiting_confirmation", "cancelled"}
+    {"resolved", "escalated", "failed", "awaiting_confirmation", "awaiting_approval", "cancelled", "rejected"}
 )
 # Statuses the agent graph itself ends in (everything else means it stopped early).
-_GRAPH_END_STATUSES: frozenset[str] = frozenset({"resolved", "escalated", "awaiting_confirmation"})
+_GRAPH_END_STATUSES: frozenset[str] = frozenset(
+    {"resolved", "escalated", "awaiting_confirmation", "awaiting_approval"}
+)
 
 
 def _load_org_context(db: Session, ticket: TicketModel) -> dict:
@@ -975,6 +934,7 @@ async def _process_ticket(
         owner = db.get(UserModel, ticket.user_id)
         user_email = owner.email if owner else ""
         ctx = _load_org_context(db, ticket)
+        approval = approvals.context(db, ticket, owner)
 
         initial_state = build_initial_state(
             ticket.raw_text,
@@ -984,16 +944,19 @@ async def _process_ticket(
             raw_image_b64=ticket.raw_image_b64,
             user_email=user_email,
             ticket_id=ticket_id,
+            approval=approval,
             **ctx,
         )
+        granted: dict = (approval or {}).get("request") or {}
+        initial_state.update(granted)  # type: ignore[typeddict-item]
         if resume_confirmed:
             initial_state["category"] = ticket.category  # type: ignore[typeddict-item]
             initial_state["intent"] = ticket.intent or ticket.category  # type: ignore[typeddict-item]
             initial_state["priority"] = ticket.priority
             initial_state["confidence"] = ticket.confidence
             initial_state["action_confirmed"] = True
-        # A confirmed action was already paid for: it needs no AI to run.
-        over_limit = not resume_confirmed and limit_reached(db, ticket.org_id)
+        # A confirmed or approved action was already paid for: it needs no AI to run.
+        over_limit = not resume_confirmed and not granted and limit_reached(db, ticket.org_id)
         # Return the connection to the pool while the agents work (up to minutes when
         # the LLM is busy). Holding one per ticket let a handful of simultaneous
         # tickets use up the pool and freeze the whole server.
@@ -1052,9 +1015,18 @@ async def _process_ticket(
         ticket.priority = final_state.get("priority")
         ticket.trace_url = trace_url
         if str(final_state.get("action_taken") or "").endswith("_executed"):
+            if final_state.get("intent") in NEEDS_APPROVAL and not (
+                    final_state.get("approval") or {}).get("granted_by"):
+                audit.record(db, "approval.auto", org_id=ticket.org_id, target=user_email or None,
+                             ticket_id=ticket_id, intent=final_state.get("intent"))
             # Recorded even if a later step failed: the IT/HR system was already changed.
             audit.record(db, "action.done", org_id=ticket.org_id, target=user_email or None,
                          ticket_id=ticket_id, intent=final_state.get("intent"))
+        if ticket.status == "escalated":
+            targets.start_clock(db, ticket)
+        approval_email = None
+        if ticket.status == "awaiting_approval" and owner is not None:
+            approval_email = approvals.ask(db, ticket, owner, final_state)
         if resume_confirmed and not failed_reason and owner is not None:
             note = _end_sign_in(db, owner, final_state)
             if note:
@@ -1063,12 +1035,14 @@ async def _process_ticket(
             note = _queue_extra_requests(db, ticket, final_state.get("extra_requests") or [])
             if note:
                 # Tell the employee where the rest of their message went.
-                if ticket.status in _EMPLOYEE_VISIBLE_REPLY:
+                if reply_is_visible(ticket.status):
                     ticket.resolution = f"{ticket.resolution or ''} {note}".strip()
                 else:
                     ticket.escalation_reason = f"{ticket.escalation_reason or ''} {note}".strip()
         db.commit()
         log.info("ticket.processed", ticket_id=ticket_id, status=ticket.status)
+        if approval_email:
+            start_slow(approvals.send_quietly, *approval_email)
 
         result = {
             "status": ticket.status,
@@ -1290,7 +1264,7 @@ async def websocket_ticket(
                 await websocket.send_json({
                     "node": "graph",
                     "status": "complete",
-                    "resolution": _employee_reply(result.get("status"), result.get("resolution")),
+                    "resolution": employee_reply(result.get("status"), result.get("resolution")),
                     "trace_url": result.get("trace_url"),
                 })
             log.info("ws.complete", ticket_id=ticket_id, status=result.get("status"))

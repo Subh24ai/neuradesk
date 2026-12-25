@@ -54,7 +54,7 @@ from api.models import (
 )
 from api.row_security import limit_to_org
 from core.config import get_settings
-from core.ratelimit import make_limiter
+from core.ratelimit import client_ip, make_limiter
 
 load_dotenv()
 
@@ -529,6 +529,15 @@ auth_router = APIRouter(prefix="/auth", tags=["auth"])
 # (25 people signing up in the same minute is normal), so these only stop floods. What
 # protects an account is counted per email address: _count_login_attempt, _count_code_guess.
 _limiter = make_limiter()
+
+
+def caller(request: Request) -> str:
+    """The signed-in person, for limits that shouldn't be shared by everyone in one office."""
+    try:
+        return f"user:{_decode_token(request.headers.get('authorization', '').split(' ', 1)[1])['sub']}"
+    except Exception:
+        return client_ip(request)
+
 
 # If set, new-org creation (becoming admin) requires this token in the request.
 # Joining an existing org via invite_code is always open.

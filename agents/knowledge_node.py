@@ -8,6 +8,7 @@ from datetime import date
 import structlog
 from langchain_core.messages import HumanMessage, SystemMessage
 
+from agents.action_node import NEEDS_APPROVAL
 from agents.state import RetrievedChunk, TicketState
 from agents.systems import available_actions
 from api.kb_search import passages_of
@@ -96,19 +97,25 @@ def _drop_invented_balances(reply: str) -> str:
 
 # Follow-up advice for an action may explain the rules, but not claim that something else
 # happened ("the temporary password that was sent to you"): only the IT/HR system knows.
-_DONE = r"(?:sent|e-?mailed|mailed|delivered|issued|created|generated|approved|granted|completed|processed|activated|reset|notified|installed)"
+_DONE = r"(?:sent|e-?mailed|mailed|delivered|issued|created|generated|approved|granted|completed|processed|activated|reset|notified|installed|recorded|submitted|routed|forwarded|reviewed)"
 _CLAIMED_EVENT = re.compile(
-    rf"\b(?:was|were|is\s+being|has|have|had|(?:we|you)['’]ve|we)"
+    rf"\b(?:was|were|is\s+being|will\s+be|has|have|had|(?:we|you)['’]ve|we)"
     rf"\s+(?:(?:just|now|already|automatically|successfully|been)\s+)*{_DONE}\b",
     re.I,
 )
 _NOT_YET = re.compile(r"\b(?:if|when|once|unless|until|after|before)\b", re.I)
+_APPROVAL = re.compile(r"\bapprov", re.I)
 
 
-def _drop_claimed_events(reply: str) -> str:
-    """Remove sentences saying that something was sent, approved, created etc."""
+def _drop_claimed_events(reply: str, category: str) -> str:
+    """Remove sentences saying that something was or will be sent, approved, created etc.
+
+    For leave and access also what a policy says about approval: it is asked for in
+    NeuraDesk before the action, so "wait for your manager" would be wrong afterwards.
+    """
     parts = re.split(r"(?<=[.!?])(\s+)|(\n+)", reply)
-    return "".join(p for p in parts if p and not (_CLAIMED_EVENT.search(p) and not _NOT_YET.search(p))).strip()
+    return "".join(p for p in parts if p and not (_CLAIMED_EVENT.search(p) and not _NOT_YET.search(p))
+                   and not (category in NEEDS_APPROVAL and _APPROVAL.search(p))).strip()
 
 
 def _day(iso: str) -> str:
@@ -183,6 +190,9 @@ def knowledge_node(state: TicketState) -> TicketState:
     Reads:  category, extracted_text, raw_text, org_id, org_kb_docs, trace_id
     Writes: retrieved_chunks, kb_grounded, resolution_template, resolution, status
     """
+    if (state.get("approval") or {}).get("granted_by"):
+        # The answer was written before the approver was asked.
+        return {**state, "status": "acting"}  # type: ignore[return-value]
     category: str = state.get("category") or "unknown"
     # A leave "request" with no dates is really a question ("Can I take tomorrow
     # off?", "I'm sick, what do I do?"). No action will run for it, so answer it
@@ -204,6 +214,10 @@ def knowledge_node(state: TicketState) -> TicketState:
     all_hidden = bool(state.get("org_has_kb")) and not doc_ids and not _cfg.kb_sample_fallback
     if not all_hidden:
         chunks = _search(category, ticket_text, state.get("org_id"), doc_ids)
+
+    if not answering and state.get("org_id"):
+        # The reply would call it "your organisation's documents", so samples don't count.
+        chunks = [c for c in chunks if c["source"].startswith("org-kb:")]
 
     # No results → the KB has no answer for this ticket.
     if not chunks:
@@ -277,7 +291,7 @@ def knowledge_node(state: TicketState) -> TicketState:
         if resolution != raw_reply:
             log.warning("knowledge_node.invented_balance_removed", ticket_id=state.get("ticket_id"))
         if not answering:
-            resolution = _drop_claimed_events(resolution)
+            resolution = _drop_claimed_events(resolution, category)
         resolution = drop_unknown_links(resolution, context)
         if asks_for_secret(resolution):
             # Whatever led to it, the rest of such an answer can't be trusted either.

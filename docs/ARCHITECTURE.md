@@ -23,6 +23,8 @@ flowchart TD
 
     AC -->|status=resolved| DONE([Ticket resolved<br/>resolution + trace_url])
     AC -->|status=awaiting_confirmation| WAIT([Graph ends<br/>employee confirms or cancels])
+    AC -->|status=awaiting_approval| APPR([Graph ends<br/>manager or admin decides])
+    APPR -->|approved<br/>graph reruns with the stored request| IN
     WAIT -->|confirm-action<br/>graph reruns with the saved triage| IN
     WAIT -->|cancel| CAN([Cancelled])
     ES --> HQ([Human queue<br/>email · Slack · admin dashboard])
@@ -43,7 +45,8 @@ The action node checks this before dispatching — it never auto-executes.
 |---|---|---|
 | **Destructive action gate** | `intent` ∈ `{access_revoke, account_lock, account_delete}` | Requires `action_confirmed=True` in state; otherwise stops at `status="awaiting_confirmation"` until the employee confirms or cancels |
 | **Account removal** | Confirmed `account_lock` / `account_delete` | Deactivates the NeuraDesk sign-in and revokes its sessions; refused for an organisation's only admin |
-| **Leave dates** | No dates, past or reversed dates, or more than `MAX_AUTO_LEAVE_DAYS` | Escalates instead of recording leave (a question without dates is answered from policy) |
+| **Leave dates** | No dates, or past or reversed dates | Escalates instead of recording leave (a question without dates is answered from policy) |
+| **Approval gate** | `intent` ∈ `{leave_approval, access_request}` | Stops at `status="awaiting_approval"` until the employee's manager or another admin approves, unless the company's own rules allow it. Nobody can approve their own request; if nobody else can, it escalates |
 | **Cross-user and privileged requests** | Names another person, or asks for admin/production access | Escalates; the action target is always the signed-in submitter |
 | **No IT/HR system connected** | An action is needed, but the company has connected no system and `DEMO_MODE` is off | Escalates and says that nothing was changed; no confirmation is asked for |
 | **Demo mode** | `DEMO_MODE=true` | Actions are simulated by the mock. The app shows a banner and every reply ends with a note. The server refuses to start with it in production |
@@ -57,7 +60,7 @@ The action node checks this before dispatching — it never auto-executes.
 | **Orders in a document** | Text addressed to the AI in an uploaded policy | The admin is warned; those sentences never reach the model |
 | **Answers** | An unknown link or email address, or a request for a password or code | The sentence is dropped; an answer that asks for a secret goes to a person instead |
 | **Restricted documents** | The person isn't in the document's audience | The document is left out before the search, so the AI never sees it |
-| **Daily AI limit** | The company used its allowance | New tickets go to its team without an AI call; confirmed actions still run |
+| **Daily AI limit** | The company used its allowance | New tickets go to its team without an AI call; confirmed and approved actions still run |
 | **Confidence threshold** | `confidence < 0.6` after intake | `action_node` escalates before any enterprise API call |
 | **Unknown category** | `category == "unknown"` | Answered from the organisation's knowledge base when it covers the question; otherwise escalated. No API call either way |
 | **API error escalation** | Any `httpx` exception in action node | Sets `status="escalated"`, `error=str(exc)`, routes to escalation node. The same when the system answers `success: false` |
@@ -196,7 +199,7 @@ No filter or prompt stops every attack, so the design assumes that the AI can be
 
 ### 11. Activity log and alerts
 
-Admin changes, sign-ins and completed actions are stored in `audit_events` (`api/audit.py`) in the same transaction as the change, without ticket or document text. Entries can't be edited through the app and are deleted after `AUDIT_RETENTION_DAYS`.
+Admin changes, sign-ins, approvals, deletions and completed actions are stored in `audit_events` (`api/audit.py`) in the same transaction as the change, without ticket or document text. Entries can't be edited through the app and are deleted after `AUDIT_RETENTION_DAYS`.
 
 `core/alerts.py` listens to the server's own error log. The first error of a kind sends an email or Slack message to the operator; repeats within `ALERT_REPEAT_MINUTES` are only counted.
 
@@ -213,3 +216,21 @@ Several server processes, admins and employees work on the same data, and a serv
 - **After a crash** a check every minute marks tickets as failed once their time limit (2 minutes) has passed.
 
 **Trade-off:** tickets cut off by a crash are not restarted automatically, because an action may already have been carried out. The employee is told and can send the request again.
+
+---
+
+### 13. Approval by a person, stored exactly
+
+Leave and access need a yes from someone other than the employee. What the approver reads and what is carried out come from the same stored snapshot (`approvals.snapshot`), taken when the question was asked. After the yes the ticket goes back into the normal queue and neither the text nor the AI is consulted again.
+
+**Why:** if the request were read again after the approval, a different AI answer could carry out something nobody approved. Using the normal queue means that an approval survives a restart and is carried out once.
+
+**Trade-offs:** an approver can't change a request, only reject it with a reason. Response targets count all hours, not office hours. A manager's own leave goes to their manager or an admin; an organisation with one admin and no manager for that admin has nobody to ask, so those requests go to its support contact.
+
+---
+
+### 14. Deleting old data
+
+Each company chooses how many days screenshots and closed tickets are kept; until then nothing is deleted. A ticket goes together with its messages, approvals, stored screenshot and the agent graph's saved state.
+
+**What stays:** the activity log (until `AUDIT_RETENTION_DAYS`), which holds names of people and kinds of request but no ticket text, plus database backups, emails already sent and logs, which NeuraDesk can't reach.

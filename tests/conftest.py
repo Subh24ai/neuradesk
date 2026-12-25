@@ -69,6 +69,7 @@ from api.main import app  # noqa: E402
 from api.models import Base, OrganizationModel, UserModel, get_db  # noqa: E402
 from api.models import engine as _app_engine  # noqa: E402
 from api.row_security import _protected, enable_row_security  # noqa: E402
+from tests.company import co  # noqa: E402, F401
 
 # Tables for the module-level engine (used outside request-scoped DI).
 Base.metadata.create_all(bind=_app_engine)

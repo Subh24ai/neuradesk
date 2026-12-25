@@ -34,7 +34,7 @@ from api.auth import (
     create_stream_token,
     get_current_user,
 )
-from api.email import send_admin_reply
+from api.email import send_admin_reply, send_notice
 from api.kb_search import index_after_upload
 from api.models import (
     MAX_OFFSET,
@@ -55,6 +55,7 @@ from api.models import (
     KnowledgeDocUpdate,
     KnowledgePassageModel,
     OrgKnowledgeDocModel,
+    TicketAssignRequest,
     TicketCommentModel,
     TicketListResponse,
     TicketModel,
@@ -63,7 +64,10 @@ from api.models import (
     UserModel,
     get_db,
 )
+from api.org_contacts import active_admins
 from api.row_security import limit_to_org
+from api.targets import person_answered, start_clock
+from api.ticket_view import name_of, to_response, to_responses
 from api.usage import usage_summary
 from core.security import scan_document
 
@@ -113,29 +117,13 @@ def _require_admin(user: UserModel) -> None:
         )
 
 
-def _orm_to_response(ticket: TicketModel, db: Session | None = None) -> TicketResponse:
-    user_email: str | None = None
-    if db is not None:
-        user = db.get(UserModel, ticket.user_id)
-        user_email = user.email if user else None
-    return TicketResponse(
-        ticket_id=ticket.id,
-        status=ticket.status,
-        category=ticket.category,
-        confidence=ticket.confidence,
-        resolution=ticket.resolution,
-        escalation_reason=ticket.escalation_reason,
-        admin_note=ticket.admin_note,
-        assignee_group=ticket.assignee_group,
-        priority=ticket.priority,
-        user_email=user_email,
-        trace_url=ticket.trace_url,
-        created_at=ticket.created_at,
-        raw_text=ticket.raw_text,
-    )
-
-
 # ── Ticket list & stats ───────────────────────────────────────────────────────
+
+def _overdue() -> tuple[Any, ...]:
+    """Tickets that wait for a person longer than their response target."""
+    return (TicketModel.status == "escalated", TicketModel.first_response_at.is_(None),
+            TicketModel.due_at < datetime.now(UTC))
+
 
 @admin_router.get(
     "/tickets",
@@ -149,6 +137,8 @@ def list_org_tickets(
         None, alias="status", max_length=120,
         description="Comma-separated statuses to include",
     ),
+    assigned: str | None = Query(None, pattern="^(me|nobody)$", description="Tickets assigned to the caller, or to nobody"),
+    overdue: bool = Query(False, description="Only tickets nobody answered in time"),
     search: str | None = Query(
         None, alias="q", max_length=200,
         description="Search request text, resolution, category, or the employee's email",
@@ -165,6 +155,10 @@ def list_org_tickets(
     statuses = [x.strip() for x in (status_filter or "").split(",") if x.strip()]
     if statuses:
         q = q.filter(TicketModel.status.in_(statuses))
+    if assigned:
+        q = q.filter(TicketModel.assigned_to == (current_user.id if assigned == "me" else None))
+    if overdue:
+        q = q.filter(*_overdue())
     term = (search or "").strip()
     if term:
         like = "%" + term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
@@ -181,11 +175,24 @@ def list_org_tickets(
     total = q.count()
     rows = q.order_by(TicketModel.created_at.desc()).offset(offset).limit(limit).all()
     return TicketListResponse(
-        tickets=[_orm_to_response(r, db) for r in rows],
+        tickets=to_responses(db, rows, for_admin=True),
         total=total,
         limit=limit,
         offset=offset,
     )
+
+
+def _feedback(db: Session, org_id: str) -> dict[str, Any]:
+    """Employees' answers to "Did this solve it?": in total, and per kind of request, worst first."""
+    rows = db.query(TicketModel.category, TicketModel.helpful, func.count()).filter(
+        TicketModel.org_id == org_id, TicketModel.helpful.isnot(None),
+    ).group_by(TicketModel.category, TicketModel.helpful)
+    kinds: dict[str, dict[str, Any]] = {}
+    for category, helpful, n in rows:
+        kind = kinds.setdefault(category or "unknown", {"category": category or "unknown", "yes": 0, "no": 0})
+        kind["yes" if helpful else "no"] += n
+    return {"yes": sum(k["yes"] for k in kinds.values()), "no": sum(k["no"] for k in kinds.values()),
+            "by_category": sorted(kinds.values(), key=lambda k: (-k["no"], k["category"]))}
 
 
 @admin_router.get("/stats", summary="Aggregate ticket statistics for the organisation (admin only)")
@@ -223,6 +230,13 @@ def org_stats(
         "failed": _count("failed"),
         "awaiting_confirmation": _count("awaiting_confirmation"),
         "cancelled": _count("cancelled"),
+        "awaiting_approval": _count("awaiting_approval"),
+        "rejected": _count("rejected"),
+        "overdue": db.query(TicketModel).filter(TicketModel.org_id == current_user.org_id, *_overdue()).count(),
+        "mine": db.query(TicketModel).filter(
+            TicketModel.org_id == current_user.org_id, TicketModel.status == "escalated",
+            TicketModel.assigned_to == current_user.id).count(),
+        "feedback": _feedback(db, current_user.org_id),
     }
 
 
@@ -272,7 +286,7 @@ def _already_closed(db: Session, ticket: TicketModel, admin: UserModel) -> str:
     elif closer.id == admin.id:
         who = "You"
     else:
-        who = " ".join(filter(None, (closer.first_name, closer.last_name))) or closer.email
+        who = name_of(closer)
     said = f" The employee was told: “{ticket.resolution}”" if ticket.resolution else ""
     return f"{who} already resolved this ticket. Your reply was not sent.{said}"
 
@@ -302,6 +316,11 @@ def resolve_ticket(
             status_code=status.HTTP_404_NOT_FOUND,
             detail={"error": "Ticket not found", "code": "TICKET_NOT_FOUND"},
         )
+    if ticket.status == "awaiting_approval":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"error": "This request waits for approval. Decide on it under Approvals.", "code": "APPROVAL_PENDING"},
+        )
     if (
         req.expected_status is not None
         and ticket.status != req.expected_status
@@ -314,7 +333,12 @@ def resolve_ticket(
 
     newly_resolved = req.status == "resolved" and ticket.status != "resolved"
     new_reply = bool(req.admin_note) and req.admin_note != ticket.admin_note
+    if req.status == "escalated" and ticket.status != "escalated":
+        start_clock(db, ticket)
     ticket.status = req.status
+    if newly_resolved or new_reply:
+        person_answered(ticket)
+        ticket.helpful = None  # their opinion was about the previous answer
     if req.admin_note:
         ticket.admin_note = req.admin_note
         if req.status == "resolved":
@@ -336,7 +360,53 @@ def resolve_ticket(
     # The other admins' lists update by themselves, so nobody starts on a ticket that is done.
     _publish_sse(ticket.org_id, {"ticket_id": ticket.id, "status": ticket.status, "by_admin": True})
     log.info("admin.ticket_resolved", ticket_id=ticket_id, status=req.status, admin=current_user.id)
-    return _orm_to_response(ticket, db)
+    return to_response(db, ticket, for_admin=True)
+
+
+@admin_router.put(
+    "/tickets/{ticket_id}/assignee",
+    response_model=TicketResponse,
+    summary="Give a ticket to an admin, or to nobody (admin only)",
+)
+def assign_ticket(
+    ticket_id: str,
+    req: TicketAssignRequest,
+    tasks: BackgroundTasks,
+    current_user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> TicketResponse:
+    """Only admins can answer tickets, so only an active admin can be chosen. They are emailed."""
+    _require_admin(current_user)
+    ticket = db.get(TicketModel, ticket_id, with_for_update=True)
+    if not ticket or ticket.org_id != current_user.org_id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"error": "Ticket not found", "code": "TICKET_NOT_FOUND"},
+        )
+    person = active_admins(db, ticket.org_id).filter(UserModel.id == req.user_id).first() if req.user_id else None
+    if req.user_id and person is None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail={"error": "Choose an active admin of your organisation", "code": "ASSIGNEE_INVALID"},
+        )
+    if ticket.assigned_to != req.user_id:
+        ticket.assigned_to = req.user_id
+        audit.record(db, "ticket.assigned", org_id=ticket.org_id, actor=current_user,
+                     target=person.email if person else None, ticket_id=ticket_id)
+        if person and person.id != current_user.id:
+            tasks.add_task(_send_assigned_safely, person.email, name_of(current_user), ticket_id)
+        db.commit()
+        _publish_sse(ticket.org_id, {"ticket_id": ticket_id, "status": ticket.status, "by_admin": True})
+    return to_response(db, ticket, for_admin=True)
+
+
+def _send_assigned_safely(email: str, by: str, ticket_id: str) -> None:
+    """A mail problem is logged and never fails the admin's request."""
+    try:
+        send_notice(email, f"Ticket #{ticket_id[:8]} was assigned to you", "Assigned to you",
+                    f"{by} assigned ticket #{ticket_id[:8]} to you.\n\nOpen the admin dashboard in NeuraDesk to answer it.")
+    except Exception as exc:
+        log.warning("admin.assigned_email_failed", ticket_id=ticket_id, error=type(exc).__name__)
 
 
 # ── Ticket comments ───────────────────────────────────────────────────────────
@@ -371,6 +441,7 @@ def add_comment(
         is_admin_note=True,
     )
     db.add(comment)
+    person_answered(ticket)
     owner = db.get(UserModel, ticket.user_id)
     audit.record(db, "ticket.comment", org_id=ticket.org_id, actor=current_user,
                  target=owner.email if owner else None, ticket_id=ticket_id)

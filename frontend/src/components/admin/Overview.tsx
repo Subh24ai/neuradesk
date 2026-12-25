@@ -3,8 +3,9 @@ import type { Notify } from '../../App'
 import { categoryLabel, teamLabel } from '../../lib/tickets'
 import { relativeTime } from '../../lib/time'
 import { Button, Empty, Filters, Icon, Loading, buttonClass } from '../ui'
+import Due from './Due'
 import ResolvePanel from './ResolvePanel'
-import type { Stats, TicketRow } from './types'
+import type { Member, Stats, TicketRow } from './types'
 import { useOpenTicket } from './useOpenTicket'
 
 // ── Getting started ──────────────────────────────────────────────────────────
@@ -59,10 +60,35 @@ export function Figures({ stats: s }: { stats: Stats }) {
   const rate = s.total > 0 ? `${Math.round((s.auto_resolved / s.total) * 100)}%` : '0%'
   return (
     <section aria-label="Figures" className="panel mb-10 grid grid-cols-2 overflow-hidden lg:grid-cols-4 [&>*]:border-line [&>*:nth-child(even)]:border-l [&>*:nth-child(n+3)]:border-t lg:[&>*:nth-child(n+2)]:border-l lg:[&>*:nth-child(n+3)]:border-t-0">
-      <Figure label="Needs your team" value={String(s.escalated)} urgent={s.escalated > 0} note={s.escalated > 0 ? 'Waiting for a reply' : 'Nothing is waiting'} href="#/admin/tickets/review" />
+      <Figure label="Needs your team" value={String(s.escalated)} urgent={s.escalated > 0} note={s.overdue > 0 ? `${s.overdue} overdue` : s.escalated > 0 ? 'Waiting for a reply' : 'Nothing is waiting'} href="#/admin/tickets/review" />
       <Figure label="Solved by NeuraDesk" value={rate} note={s.total > 0 ? `${s.auto_resolved} of ${s.total} tickets` : 'No tickets yet'} href="#/admin/tickets/resolved" />
-      <Figure label="Waiting for employees" value={String(s.awaiting_confirmation)} note="They have to give their OK" href="#/admin/tickets/waiting" />
+      <Figure label="Waiting for approval" value={String(s.awaiting_approval)} note={s.awaiting_confirmation > 0 ? `${s.awaiting_confirmation} more need the employee’s OK` : 'Leave and access requests'} href="#/approvals" />
       <Figure label="All tickets" value={String(s.total)} note={s.failed > 0 ? `${s.failed} failed` : `${s.human_resolved} solved by your team`} href={s.failed > 0 ? '#/admin/tickets/failed' : '#/admin/tickets'} />
+    </section>
+  )
+}
+
+// ── Did this solve it? ───────────────────────────────────────────────────────
+
+/** What employees said about the answers, worst kind of request first. */
+export function Solved({ feedback: f }: { feedback: Stats['feedback'] }) {
+  const all = f.yes + f.no
+  return (
+    <section aria-labelledby="solved-h" className="mt-12">
+      <h2 id="solved-h" className="heading text-xl">Did this solve it?</h2>
+      {all === 0 ? <p className="mt-1 text-ink-mute">Nobody has answered yet. Employees are asked under every answer.</p> : (
+        <>
+          <p className="text-ink-soft">{Math.round((f.yes / all) * 100)}% said yes ({f.yes} of {all} {all === 1 ? 'answer' : 'answers'}).</p>
+          <table className="panel mt-4 w-full overflow-hidden text-left text-sm">
+            <thead><tr className="border-b border-line text-ink-mute"><th scope="col" className="px-5 py-3 font-semibold sm:px-6">Kind of request</th><th scope="col" className="w-20 py-3 text-right font-semibold">Yes</th><th scope="col" className="w-24 px-5 py-3 text-right font-semibold sm:px-6">No</th></tr></thead>
+            <tbody className="divide-y divide-line">
+              {f.by_category.map((c) => (
+                <tr key={c.category}><th scope="row" className="px-5 py-3 font-medium sm:px-6">{categoryLabel(c.category)}</th><td className="py-3 text-right tabular-nums">{c.yes}</td><td className={`px-5 py-3 text-right tabular-nums sm:px-6 ${c.no > 0 ? 'font-semibold' : ''}`}>{c.no}</td></tr>
+              ))}
+            </tbody>
+          </table>
+        </>
+      )}
     </section>
   )
 }
@@ -94,8 +120,8 @@ function Priority({ value }: { value: string }) {
   )
 }
 
-export function ReviewQueue({ tickets: waiting, total, loading, token, onToast, onChanged }: {
-  tickets: TicketRow[]; total: number; loading: boolean; token: string; onToast: Notify; onChanged: () => void
+export function ReviewQueue({ tickets: waiting, admins, total, loading, token, onToast, onChanged }: {
+  tickets: TicketRow[]; admins: Member[]; total: number; loading: boolean; token: string; onToast: Notify; onChanged: () => void
 }) {
   const { rows: tickets, openId, toggle, close } = useOpenTicket(waiting)
   const [wanted, setWanted] = useState('')
@@ -137,13 +163,14 @@ export function ReviewQueue({ tickets: waiting, total, loading, token, onToast, 
                       <Priority value={priorityOf(t)} />
                       <span className="break-all">{t.user_email ?? 'Unknown employee'}</span>
                       <span>Sent {relativeTime(t.created_at)}</span>
+                      <Due ticket={t} />
                       <span>For {teamLabel(t.assignee_group).toLowerCase()}</span>
                       {t.category && t.category !== 'unknown' && <span>{categoryLabel(t.category)}</span>}
                     </span>
                   </span>
                   <Icon name="chevron" className={`mt-1.5 h-4 w-4 text-ink-mute transition-transform duration-200 ${isOpen ? 'rotate-180' : ''}`} weight={2} />
                 </button>
-                {isOpen && <ResolvePanel ticket={t} token={token} onToast={onToast} onDone={() => { close(); onChanged() }} />}
+                {isOpen && <ResolvePanel ticket={t} admins={admins} token={token} onChanged={onChanged} onToast={onToast} onDone={() => { close(); onChanged() }} />}
               </li>
             )
           })}

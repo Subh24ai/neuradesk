@@ -45,6 +45,8 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sess
 from sqlalchemy.pool import QueuePool
 from sqlalchemy.types import UserDefinedType
 
+from core.config import get_settings
+
 load_dotenv()
 
 _DATABASE_URL: str = os.getenv("DATABASE_URL", "sqlite:///./neuradesk.db")
@@ -144,6 +146,16 @@ class OrgConfigModel(Base):
     support_email: Mapped[str | None] = mapped_column(String(255), nullable=True)
     # Tokens per day; null → ORG_DAILY_TOKEN_LIMIT, 0 → no limit. Set by the host, not by admins.
     daily_token_limit: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # Leave up to this many working days, and access to these systems (JSON list), need nobody's
+    # approval. Null: everything does.
+    auto_approve_leave_days: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    auto_approve_access: Mapped[str | None] = mapped_column(Text, nullable=True)
+    approval_timeout_hours: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # {"HIGH": 4, ...}: hours until a person should have answered; see api/targets.py.
+    response_hours: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Days after a ticket is closed. Null: kept.
+    keep_screenshots_days: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    keep_tickets_days: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
 
 class OrgUsageModel(Base):
@@ -177,6 +189,8 @@ class UserModel(Base):
     role: Mapped[str] = mapped_column(String(20), nullable=False, default="member")
     # Set by an admin, e.g. "HR". Decides which restricted documents answer this person.
     team: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    # Set by an admin. Approves this person's leave and access requests.
+    manager_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("users.id"), nullable=True)
     is_verified: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     # False once an admin deactivates the account (offboarding). Kept instead of
     # deleting so the user's ticket history and audit trail stay intact.
@@ -204,6 +218,7 @@ class TicketModel(Base):
         Index("ix_tickets_status_created_at", "status", "created_at"),
         Index("ix_tickets_org_id_created_at", "org_id", "created_at"),
         Index("ix_tickets_user_id_created_at", "user_id", "created_at"),
+        Index("ix_tickets_due_at", "due_at"),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
@@ -222,6 +237,14 @@ class TicketModel(Base):
     assignee_group: Mapped[str | None] = mapped_column(String(50), nullable=True)
     priority: Mapped[str | None] = mapped_column(String(20), nullable=True)
     resolved_by: Mapped[str | None] = mapped_column(String(36), ForeignKey("users.id"), nullable=True)
+    # The admin looking after it.
+    assigned_to: Mapped[str | None] = mapped_column(String(36), ForeignKey("users.id"), nullable=True)
+    # When a person should have answered, when one did, and when the team was reminded.
+    due_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    first_response_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    overdue_alerted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # The employee's answer to "Did this solve it?".
+    helpful: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     image_url: Mapped[str | None] = mapped_column(String(1000), nullable=True)
     trace_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
@@ -234,6 +257,35 @@ class TicketModel(Base):
         nullable=False,
         default=lambda: datetime.now(UTC),
         onupdate=lambda: datetime.now(UTC),
+    )
+
+
+class ApprovalModel(Base):
+    """One question to an approver: may NeuraDesk carry this out? (see api/approvals.py)"""
+
+    __tablename__ = "approvals"
+    __table_args__ = (
+        Index("ix_approvals_org_id_status", "org_id", "status"),
+        Index("ix_approvals_status_expires_at", "status", "expires_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    org_id: Mapped[str] = mapped_column(String(36), ForeignKey("organizations.id"), nullable=False)
+    ticket_id: Mapped[str] = mapped_column(String(36), ForeignKey("tickets.id"), nullable=False, index=True)
+    requester_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id"), nullable=False)
+    # The manager it was sent to. Null: any admin may decide.
+    approver_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("users.id"), nullable=True, index=True)
+    intent: Mapped[str] = mapped_column(String(100), nullable=False)
+    # What the approver reads, and exactly what is carried out after a yes (JSON).
+    summary: Mapped[str] = mapped_column(Text, nullable=False)
+    snapshot: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="pending")
+    decided_by: Mapped[str | None] = mapped_column(String(36), ForeignKey("users.id"), nullable=True)
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    comment: Mapped[str | None] = mapped_column(Text, nullable=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)
     )
 
 
@@ -529,6 +581,9 @@ TrimmedStr = Annotated[str, StringConstraints(strip_whitespace=True)]
 # A comma separates teams in the upload form, so a name can't contain one.
 TeamName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=50, pattern=r"^[^,\n]+$")]
 
+# A system on the auto-approve list. No commas or "and": requests are split at those.
+SystemName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=80, pattern=r"^[^,\n]+$")]
+
 # Largest page offset accepted. Beyond 64 bits Postgres raises instead of
 # returning an empty page.
 MAX_OFFSET = 1_000_000
@@ -680,6 +735,12 @@ class OrgSettingsResponse(BaseModel):
     support_email: str | None = None
     # Who gets escalation emails right now (the fallback when support_email is unset).
     escalations_go_to: str | None = None
+    auto_approve_leave_days: int | None = None
+    auto_approve_access: list[str] = Field(default_factory=list)
+    approval_timeout_hours: int
+    response_hours: dict[str, int]
+    keep_screenshots_days: int | None = None
+    keep_tickets_days: int | None = None
 
 
 class OrgSettingsUpdateRequest(RequestBody):
@@ -689,6 +750,12 @@ class OrgSettingsUpdateRequest(RequestBody):
     api_secret: TrimmedStr | None = Field(None, min_length=8, max_length=1000)
     slack_webhook_url: TrimmedStr | None = Field(None, max_length=200)
     support_email: EmailStr | None = None
+    auto_approve_leave_days: int | None = Field(None, ge=1, le=get_settings().max_auto_leave_days)
+    auto_approve_access: list[SystemName] | None = Field(None, max_length=50)
+    approval_timeout_hours: int | None = Field(None, ge=1, le=720)
+    response_hours: dict[Literal["CRITICAL", "HIGH", "MEDIUM", "LOW"], Annotated[int, Field(ge=1, le=720)]] | None = None
+    keep_screenshots_days: int | None = Field(None, ge=1, le=3650)
+    keep_tickets_days: int | None = Field(None, ge=30, le=3650)
 
     @field_validator("slack_webhook_url")
     @classmethod
@@ -716,6 +783,7 @@ class MemberResponse(UTCResponse):
     last_name: str | None = None
     role: str
     team: str | None = None
+    manager_id: str | None = None
     is_active: bool = True
     created_at: datetime
 
@@ -723,9 +791,10 @@ class MemberResponse(UTCResponse):
 
 
 class MemberUpdateRequest(RequestBody):
-    """PATCH /orgs/members/{user_id} body — change role, access and/or team (null: no team)."""
+    """PATCH /orgs/members/{user_id} body — change role, access, team or manager (null: none)."""
 
     team: TeamName | None = None
+    manager_id: str | None = Field(None, max_length=36)
     role: str | None = Field(None, pattern="^(admin|member)$")
     is_active: bool | None = None
 
@@ -776,6 +845,18 @@ class TicketCreateRequest(RequestBody):
         return value
 
 
+class TicketApproval(UTCResponse):
+    """Where the approval of a ticket's request stands."""
+
+    status: str
+    summary: str
+    # The manager who was asked ("an admin" when anyone of them may decide), or who decided.
+    who: str
+    comment: str | None = None
+    expires_at: datetime
+    decided_at: datetime | None = None
+
+
 class TicketResponse(UTCResponse):
     """Single ticket returned by POST /tickets and GET /tickets/{id}."""
 
@@ -793,8 +874,69 @@ class TicketResponse(UTCResponse):
     image_url: str | None = None
     trace_url: str | None = None
     created_at: datetime
+    assigned_to: str | None = None
+    assigned_to_name: str | None = None
+    due_at: datetime | None = None
+    # Nobody answered before due_at.
+    overdue: bool = False
+    helpful: bool | None = None
+    can_reopen: bool = False
+    approval: TicketApproval | None = None
 
     model_config = {"from_attributes": True}
+
+
+class TicketAssignRequest(RequestBody):
+    """PUT /admin/tickets/{ticket_id}/assignee body (null: nobody)."""
+
+    user_id: str | None = Field(..., max_length=36)
+
+
+class TicketFeedbackRequest(RequestBody):
+    """PUT /tickets/{ticket_id}/feedback body."""
+
+    helpful: bool
+
+
+class ApprovalResponse(UTCResponse):
+    """One request for approval, as its approver sees it."""
+
+    id: str
+    ticket_id: str
+    requester_name: str
+    requester_email: str
+    intent: str
+    summary: str
+    request_text: str
+    status: str
+    sent_to: str
+    decided_by_name: str | None = None
+    decided_at: datetime | None = None
+    comment: str | None = None
+    expires_at: datetime
+    created_at: datetime
+
+
+class ApprovalListResponse(BaseModel):
+    """GET /approvals: what waits for the caller, and what was decided lately."""
+
+    # Admins, and everyone who is somebody's manager.
+    is_approver: bool
+    waiting: list[ApprovalResponse]
+    decided: list[ApprovalResponse]
+
+
+class ApprovalDecision(RequestBody):
+    """POST /approvals/{id}/decision body. A no needs a reason: the employee reads it."""
+
+    approve: bool
+    comment: TrimmedStr | None = Field(None, max_length=500)
+
+    @model_validator(mode="after")
+    def _say_why_not(self) -> "ApprovalDecision":
+        if not self.approve and not self.comment:
+            raise ValueError("Say why you are rejecting it. The employee will see this.")
+        return self
 
 
 class TicketListResponse(BaseModel):
@@ -909,7 +1051,7 @@ class AuditListResponse(BaseModel):
 # ── Comment schemas ───────────────────────────────────────────────────────────
 
 class CommentCreate(RequestBody):
-    """POST /admin/tickets/{id}/comments body."""
+    """Body of a message on a ticket, from the employee or an admin."""
 
     content: TrimmedStr = Field(..., min_length=1, max_length=2000)
 

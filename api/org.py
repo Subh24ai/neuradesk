@@ -1,5 +1,6 @@
 """Organisation management endpoints."""
 
+import json
 import secrets
 
 import structlog
@@ -22,6 +23,8 @@ from api.models import (
     UserModel,
     get_db,
 )
+from api.org_contacts import escalation_email
+from api.targets import DEFAULT_APPROVAL_HOURS, response_hours
 from core.outbound import UnsafeUrlError, check_outbound_url
 from core.secretbox import encrypt
 
@@ -49,23 +52,8 @@ def has_other_active_admin(db: Session, user: UserModel) -> bool:
     ) > 0
 
 
-def escalation_email(db: Session, org_id: str) -> str | None:
-    """Where an organisation's escalation alerts go.
-
-    Its own support address, else its longest-standing active admin. Never the
-    platform-wide SUPPORT_EMAIL: one company's tickets must not reach another's inbox.
-    """
-    cfg = db.get(OrgConfigModel, org_id)
-    if cfg and cfg.support_email:
-        return cfg.support_email
-    admin = (
-        db.query(UserModel)
-        .filter(UserModel.org_id == org_id, UserModel.role == "admin",
-                UserModel.is_active == True, UserModel.is_verified == True)  # noqa: E712
-        .order_by(UserModel.created_at)
-        .first()
-    )
-    return admin.email if admin else None
+_PLAIN_FIELDS = {"auto_approve_leave_days", "approval_timeout_hours", "keep_screenshots_days", "keep_tickets_days"}
+_JSON_FIELDS = {"auto_approve_access", "response_hours"}
 
 
 def _settings_response(db: Session, org_id: str) -> OrgSettingsResponse:
@@ -78,6 +66,12 @@ def _settings_response(db: Session, org_id: str) -> OrgSettingsResponse:
         slack_connected=bool(cfg and cfg.slack_webhook_url),
         support_email=cfg.support_email if cfg else None,
         escalations_go_to=escalation_email(db, org_id),
+        auto_approve_leave_days=cfg.auto_approve_leave_days if cfg else None,
+        auto_approve_access=json.loads(cfg.auto_approve_access) if cfg and cfg.auto_approve_access else [],
+        approval_timeout_hours=(cfg.approval_timeout_hours if cfg else None) or DEFAULT_APPROVAL_HOURS,
+        response_hours=response_hours(cfg),
+        keep_screenshots_days=cfg.keep_screenshots_days if cfg else None,
+        keep_tickets_days=cfg.keep_tickets_days if cfg else None,
     )
 
 
@@ -153,7 +147,14 @@ def update_org_settings(
         cfg.slack_webhook_url = encrypt(req.slack_webhook_url) if req.slack_webhook_url else None
     if "support_email" in sent:
         cfg.support_email = req.support_email
-    audit.record(db, "settings.changed", org_id=org_id, actor=current_user, fields=sorted(sent))
+    for field in sent & _PLAIN_FIELDS:
+        setattr(cfg, field, getattr(req, field))
+    for field in sent & _JSON_FIELDS:
+        value = getattr(req, field)
+        setattr(cfg, field, json.dumps(value) if value else None)
+    # Who changed an approval or deletion rule matters later, and so does what it became.
+    rules = {f: getattr(req, f) for f in sorted(sent & (_PLAIN_FIELDS | _JSON_FIELDS))}
+    audit.record(db, "settings.changed", org_id=org_id, actor=current_user, fields=sorted(sent), rules=rules or None)
     db.commit()
     log.info("org.settings_updated", org_id=org_id, fields=sorted(sent), by=current_user.id)
     return _settings_response(db, org_id)
@@ -246,7 +247,7 @@ def list_members(
         members=[
             MemberResponse(
                 id=m.id, email=m.email, first_name=m.first_name, last_name=m.last_name,
-                role=m.role, team=m.team, is_active=m.is_active, created_at=m.created_at,
+                role=m.role, team=m.team, manager_id=m.manager_id, is_active=m.is_active, created_at=m.created_at,
             )
             for m in members
         ],
@@ -293,10 +294,21 @@ def update_member(
             detail={"error": "Your organisation needs at least one active admin", "code": "LAST_ADMIN"},
         )
 
+    manager = db.get(UserModel, req.manager_id) if req.manager_id else None
+    if req.manager_id and (manager is None or manager.org_id != member.org_id or manager.id == member.id
+                           or not manager.is_active or not manager.is_verified):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail={"error": "Choose another active person of your organisation as manager", "code": "MANAGER_INVALID"},
+        )
+    old_manager = db.get(UserModel, member.manager_id) if member.manager_id else None
+    if "manager_id" not in req.model_fields_set:
+        manager = old_manager
     new_team = req.team if "team" in req.model_fields_set else member.team
     changes = {
         "member.role": (member.role, new_role),
         "member.team": (member.team, new_team),
+        "member.manager": (old_manager.email if old_manager else None, manager.email if manager else None),
         "member.access": ("active" if member.is_active else "deactivated",
                           "active" if new_active else "deactivated"),
     }
@@ -304,7 +316,7 @@ def update_member(
         if before != after:
             audit.record(db, action, org_id=current_user.org_id, actor=current_user, target=member.email,
                          before=before, after=after)
-    member.role, member.team = new_role, new_team
+    member.role, member.team, member.manager_id = new_role, new_team, manager.id if manager else None
     deactivating = member.is_active and not new_active
     member.is_active = new_active
     revoked = _revoke_other_sessions(db, member.id, keep_jti=None) if deactivating else 0
@@ -313,5 +325,5 @@ def update_member(
              role=member.role, is_active=member.is_active, sessions_revoked=revoked, by=current_user.id)
     return MemberResponse(
         id=member.id, email=member.email, first_name=member.first_name, last_name=member.last_name,
-        role=member.role, team=member.team, is_active=member.is_active, created_at=member.created_at,
+        role=member.role, team=member.team, manager_id=member.manager_id, is_active=member.is_active, created_at=member.created_at,
     )
