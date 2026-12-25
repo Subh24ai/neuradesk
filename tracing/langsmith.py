@@ -13,9 +13,29 @@ import os
 import urllib.parse
 
 from dotenv import load_dotenv
-from langsmith import traceable  # noqa: F401  re-exported
+from langsmith import configure, traceable  # noqa: F401  re-exported
+
+from core.config import get_settings
+from tracing.private import PrivateClient
 
 load_dotenv()
+
+
+def _keep_content_private() -> None:
+    """Make every trace go through PrivateClient, unless TRACE_CONTENT allows content.
+
+    The environment settings are a second lock: a client created some other way hides
+    all inputs and outputs. Every agent imports this module, so this runs before any trace.
+    """
+    if get_settings().trace_content:
+        return
+    for name in ("LANGSMITH_HIDE_INPUTS", "LANGSMITH_HIDE_OUTPUTS"):
+        os.environ[name] = "true"
+    if any(os.getenv(n, "").lower() == "true" for n in ("LANGCHAIN_TRACING_V2", "LANGSMITH_TRACING", "LANGSMITH_TRACING_V2")):
+        configure(client=PrivateClient())
+
+
+_keep_content_private()
 
 
 def get_trace_url(run_id: str | None = None) -> str | None:
