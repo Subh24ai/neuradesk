@@ -64,7 +64,7 @@ class _History(list):  # type: ignore[type-arg]
 def _build(name: str, api_key: str) -> dspy.LM:
     """One DSPy model per name and key."""
     # No retries here: with_fallback() waits or moves to the backup model.
-    lm = dspy.LM(name, api_key=api_key, timeout=_cfg.llm_timeout, max_tokens=1000, num_retries=0)
+    lm = dspy.LM(name, api_key=api_key, timeout=_cfg.llm_timeout, temperature=0.0, max_tokens=1000, num_retries=0)
     lm.history = _History()
     return lm
 

@@ -204,6 +204,7 @@ def test_classifier_uses_its_trained_examples(monkeypatch):
 
     def completion(*args, **kwargs):
         sent.append(kwargs["messages"])
+        assert kwargs["temperature"] == 0  # the same ticket is sorted the same way every time
         return real(*args, **{**kwargs, "mock_response":
             "[[ ## category ## ]]\npassword_reset\n\n[[ ## confidence ## ]]\n0.9\n\n"
             "[[ ## reasoning ## ]]\nx\n\n[[ ## other_requests ## ]]\nnone\n\n[[ ## completed ## ]]"})
