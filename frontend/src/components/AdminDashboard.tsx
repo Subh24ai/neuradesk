@@ -3,7 +3,7 @@ import type { Notify } from '../App'
 import { api } from '../lib/api'
 import AllTickets from './admin/AllTickets'
 import KnowledgeBase from './admin/KnowledgeBase'
-import { Figures, ReviewQueue, Setup, type SetupStep } from './admin/Overview'
+import { Figures, ReviewQueue, Setup, Solved, type SetupStep } from './admin/Overview'
 import People from './admin/People'
 import type { Invite, Member, Stats, TicketRow } from './admin/types'
 import AuditLog from './AuditLog'
@@ -18,7 +18,7 @@ export const ADMIN_SECTIONS: { key: AdminSection; label: string; icon: IconName;
   { key: 'documents', label: 'Knowledge base', icon: 'book', intro: 'The documents NeuraDesk answers from.' },
   { key: 'people', label: 'People', icon: 'people', intro: 'Who can use the helpdesk, and what they can do.' },
   { key: 'activity', label: 'Activity', icon: 'clock', intro: 'Who did what, newest first.' },
-  { key: 'settings', label: 'Settings', icon: 'settings', intro: 'Connect your systems and choose who is told.' },
+  { key: 'settings', label: 'Settings', icon: 'settings', intro: 'Connect your systems, choose who is told, and set the rules for approvals and old data.' },
 ]
 
 const hiddenKey = (orgId: string) => `nd_setup_dismissed_${orgId}`
@@ -105,8 +105,9 @@ export default function AdminDashboard({ token, section, filter, currentUserId, 
       es.onopen = () => setLive(true)
       es.onmessage = (e: MessageEvent<string>) => {
         try {
-          const ev = JSON.parse(e.data) as Partial<TicketRow> & { by_admin?: boolean }
-          if (ev.status === 'escalated' && !ev.by_admin) onToast(`New ticket for your team${ev.user_email ? ` from ${ev.user_email}` : ''}`)
+          const ev = JSON.parse(e.data) as Partial<TicketRow> & { by_admin?: boolean; news?: string }
+          if (ev.news) onToast(ev.news)
+          else if (ev.status === 'escalated' && !ev.by_admin) onToast(`New ticket for your team${ev.user_email ? ` from ${ev.user_email}` : ''}`)
         } catch { /* not a ticket: refresh anyway */ }
         ticketsChanged()
       }
@@ -125,6 +126,7 @@ export default function AdminDashboard({ token, section, filter, currentUserId, 
 
   const here = ADMIN_SECTIONS.find((s) => s.key === section)!
   const knownTeams = [...new Map((members ?? []).filter((m) => m.team).map((m) => [m.team!.toLowerCase(), m.team!])).values()].sort()
+  const admins = (members ?? []).filter((m) => m.role === 'admin' && m.is_active !== false)
   const steps: SetupStep[] = [
     { label: 'Add your documents', hint: 'Answers come only from your own policies and guides.', done: (kbCount ?? 0) > 0, action: 'Add documents', href: '#/admin/documents' },
     { label: 'Invite your team', hint: 'Create an invite for each person who should join.', done: (members?.length ?? 0) > 1 || invites.length > 0, action: 'Invite people', href: '#/admin/people' },
@@ -162,10 +164,11 @@ export default function AdminDashboard({ token, section, filter, currentUserId, 
             }} />
           )}
           {stats ? <Figures stats={stats} /> : !error && <div className="panel mb-10 h-[130px] animate-pulse" role="status" aria-label="Loading" />}
-          {(queue || !error) && <ReviewQueue tickets={queue ?? []} total={stats?.escalated ?? 0} loading={!queue} token={token} onToast={onToast} onChanged={ticketsChanged} />}
+          {(queue || !error) && <ReviewQueue tickets={queue ?? []} admins={admins} total={stats?.escalated ?? 0} loading={!queue} token={token} onToast={onToast} onChanged={ticketsChanged} />}
+          {stats && <Solved feedback={stats.feedback} />}
         </>
       )}
-      {section === 'tickets' && <AllTickets token={token} stats={stats} filter={filter} version={version} onToast={onToast} onChanged={ticketsChanged} />}
+      {section === 'tickets' && <AllTickets token={token} stats={stats} admins={admins} filter={filter} version={version} onToast={onToast} onChanged={ticketsChanged} />}
       {section === 'documents' && <KnowledgeBase token={token} knownTeams={knownTeams} onToast={onToast} onCountChange={setKbCount} />}
       {section === 'people' && (members
         ? <People token={token} members={members} invites={invites} knownTeams={knownTeams} currentUserId={currentUserId} onInvitesChange={setInvites} onChanged={loadPeople} onToast={onToast} />

@@ -3,24 +3,27 @@ import type { Notify } from '../../App'
 import { api } from '../../lib/api'
 import { relativeTime } from '../../lib/time'
 import { Avatar, Button, ConfirmButton, CopyButton, Field } from '../ui'
-import type { Invite, Member } from './types'
+import { nameOf, type Invite, type Member } from './types'
 
-function MemberRow({ m, isSelf, token, onToast, onChanged }: {
-  m: Member; isSelf: boolean; token: string; onToast: Notify; onChanged: () => void
+function MemberRow({ m, members, isSelf, token, onToast, onChanged }: {
+  m: Member; members: Member[]; isSelf: boolean; token: string; onToast: Notify; onChanged: () => void
 }) {
   const [busy, setBusy] = useState(false)
   const [team, setTeam] = useState<string | null>(null)
+  const [choosing, setChoosing] = useState(false)
+  const manager = members.find((x) => x.id === m.manager_id)
   const active = m.is_active !== false
   const name = [m.first_name, m.last_name].filter(Boolean).join(' ')
   const who = name || m.email
 
-  async function update(body: { role?: string; is_active?: boolean; team?: string | null }, done: string) {
+  async function update(body: { role?: string; is_active?: boolean; team?: string | null; manager_id?: string | null }, done: string) {
     setBusy(true)
     const r = await api(`/orgs/members/${m.id}`, token, { method: 'PATCH', json: body, fallback: 'This person could not be updated.' })
     setBusy(false)
     if (!r.ok) { onToast(r.error, 'error'); return }
     onToast(done, 'success')
     setTeam(null)
+    setChoosing(false)
     onChanged()
   }
 
@@ -42,12 +45,17 @@ function MemberRow({ m, isSelf, token, onToast, onChanged }: {
           </div>
         </div>
         <p className="w-full pl-[54px] text-sm sm:w-20 sm:pl-0 font-semibold text-ink-soft">{active ? (m.role === 'admin' ? 'Admin' : 'Member') : 'Deactivated'}</p>
-        <div className="flex flex-wrap items-center gap-2 pl-[42px] sm:w-[370px] sm:justify-end sm:pl-0">
+        <div className="flex flex-wrap items-center gap-2 pl-[42px] sm:w-[370px] xl:w-[490px] sm:justify-end sm:pl-0">
           {active ? (
             <>
               {team === null && (
                 <Button variant="quiet" small onClick={() => setTeam(m.team ?? '')} title="The team decides which limited documents this person gets answers from">
                   {m.team ? `Team ${m.team}` : 'Add to a team'}
+                </Button>
+              )}
+              {!choosing && (
+                <Button variant="quiet" small onClick={() => setChoosing(true)} title="The manager approves this person’s leave and access requests">
+                  {manager ? `Manager ${nameOf(manager)}` : 'Set manager'}
                 </Button>
               )}
               {!isSelf && (
@@ -64,6 +72,22 @@ function MemberRow({ m, isSelf, token, onToast, onChanged }: {
           ) : !isSelf && <Button variant="secondary" small busy={busy} onClick={() => update({ is_active: true }, `${who} can sign in again.`)}>Reactivate</Button>}
         </div>
       </div>
+      {active && choosing && (
+        <div className="reveal mt-3 flex flex-wrap items-end gap-2 sm:pl-[54px]">
+          <div className="min-w-0 basis-full sm:max-w-[320px] sm:flex-1 sm:basis-0">
+            <label htmlFor={`manager-${m.id}`} className="mb-1.5 block text-sm font-semibold">Who approves requests from {who}?</label>
+            <select id={`manager-${m.id}`} value={manager?.id ?? ''} disabled={busy} className="field"
+              onChange={(e) => {
+                const next = members.find((x) => x.id === e.target.value)
+                update({ manager_id: next?.id ?? null }, next ? `${nameOf(next)} now approves requests from ${who}.` : `Admins now approve requests from ${who}.`)
+              }}>
+              <option value="">Any admin</option>
+              {members.filter((x) => x.id !== m.id && (x.is_active !== false || x.id === m.manager_id)).map((x) => <option key={x.id} value={x.id}>{nameOf(x)}</option>)}
+            </select>
+          </div>
+          <Button variant="quiet" onClick={() => setChoosing(false)}>Close</Button>
+        </div>
+      )}
       {active && team !== null && (
         <form onSubmit={saveTeam} className="reveal mt-3 flex flex-wrap items-end gap-2 sm:pl-[54px]">
           <div className="min-w-0 basis-full sm:max-w-[260px] sm:flex-1 sm:basis-0">
@@ -164,7 +188,7 @@ export default function People({ token, members, invites, knownTeams, currentUse
     <>
       <datalist id="known-teams">{knownTeams.map((t) => <option key={t} value={t} />)}</datalist>
       <ul className="panel divide-y divide-line overflow-hidden" aria-label="Members">
-        {members.map((m) => <MemberRow key={m.id} m={m} isSelf={m.id === currentUserId} token={token} onToast={onToast} onChanged={onChanged} />)}
+        {members.map((m) => <MemberRow key={m.id} m={m} members={members} isSelf={m.id === currentUserId} token={token} onToast={onToast} onChanged={onChanged} />)}
       </ul>
       <Invites token={token} invites={invites} onChange={onInvitesChange} onToast={onToast} />
     </>

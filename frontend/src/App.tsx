@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import Profile from './components/Profile'
 import AdminDashboard, { ADMIN_SECTIONS, type AdminSection } from './components/AdminDashboard'
 import AgentTimeline from './components/AgentTimeline'
+import Approvals, { type ApprovalList } from './components/Approvals'
 import { NeedsActionBanner, RecentTickets, WhatHappens } from './components/HomePanels'
 import LoginForm from './components/LoginForm'
 import TicketForm, { clearDraft } from './components/TicketForm'
@@ -43,9 +44,9 @@ function Toasts({ toasts, onDismiss }: { toasts: Toast[]; onDismiss: (id: number
 
 // ── Navigation ───────────────────────────────────────────────────────────────
 
-type View = 'new' | 'request' | 'tickets' | 'admin' | 'profile'
+type View = 'new' | 'request' | 'tickets' | 'approvals' | 'admin' | 'profile'
 
-const isView = (v: string): v is View => ['request', 'tickets', 'admin', 'profile'].includes(v)
+const isView = (v: string): v is View => ['request', 'tickets', 'approvals', 'admin', 'profile'].includes(v)
 
 function NavLink({ href, icon, label, active, count }: { href: string; icon: IconName; label: string; active: boolean; count?: number }) {
   return (
@@ -70,6 +71,7 @@ export default function App() {
   const [toasts, setToasts] = useState<Toast[]>([])
   const [online, setOnline] = useState(true)
   const [toReview, setToReview] = useState(0)
+  const [toApprove, setToApprove] = useState<number | null>(null) // null: this person approves nothing
   const [actions, setActions] = useState<Actions | null>(null)
   const [prefill, setPrefill] = useState({ text: '', n: 0 })
   const [sent, setSent] = useState<{ id: string; text: string } | null>(null)
@@ -84,6 +86,7 @@ export default function App() {
     setAuth(null)
     setNotice(why)
     setToReview(0)
+    setToApprove(null)
     setActions(null)
     setSent(null)
     setSendError(null)
@@ -107,6 +110,9 @@ export default function App() {
         saveAuth(next)
         return next
       })
+      const mine = await api<ApprovalList>('/approvals', token)
+      if (stopped) return
+      if (mine.ok) setToApprove(mine.data.is_approver ? mine.data.waiting.length : null)
       if (me.data.role !== 'admin') { setToReview(0); return }
       const stats = await api<{ escalated: number }>('/admin/stats', token)
       if (!stopped && stats.ok) setToReview(stats.data.escalated)
@@ -193,7 +199,7 @@ export default function App() {
   const view: View = (wanted === 'admin' && !isAdmin) || (wanted === 'request' && !route[1]) ? 'new' : wanted
   const section: AdminSection = ADMIN_SECTIONS.find((s) => s.key === route[1])?.key ?? 'overview'
   const title = {
-    new: 'New request', request: 'Your request', tickets: 'My tickets', profile: 'My profile',
+    new: 'New request', request: 'Your request', tickets: 'My tickets', approvals: 'Approvals', profile: 'My profile',
     admin: ADMIN_SECTIONS.find((s) => s.key === section)!.label,
   }[view]
 
@@ -210,9 +216,11 @@ export default function App() {
 
   if (!auth) return <LoginForm key={notice ?? ''} onLogin={signIn} notice={notice} />
 
-  const nav: { view: View; href: string; label: string; short: string; icon: IconName }[] = [
+  const nav: { view: View; href: string; label: string; short: string; icon: IconName; count?: number }[] = [
     { view: 'new', href: '#/', label: 'New request', short: 'New', icon: 'pencil' },
     { view: 'tickets', href: '#/tickets', label: 'My tickets', short: 'Tickets', icon: 'ticket' },
+    ...(toApprove !== null || view === 'approvals'
+      ? [{ view: 'approvals' as View, href: '#/approvals', label: 'Approvals', short: 'Approve', icon: 'check' as IconName, count: toApprove ?? 0 }] : []),
   ]
 
   return (
@@ -281,6 +289,8 @@ export default function App() {
               onNew={startWith} onToast={notify} />
           ) : view === 'admin' ? (
             <AdminDashboard token={auth.token} section={section} filter={route[2]} currentUserId={auth.userId} onToast={notify} onReviewCount={setToReview} />
+          ) : view === 'approvals' ? (
+            <Approvals token={auth.token} onToast={notify} onCount={setToApprove} />
           ) : view === 'tickets' ? (
             <TicketHistory token={auth.token} filter={route[1] === 'status' ? route[2] : 'all'} openId={route[1] !== 'status' ? route[1] : undefined}
               onRetry={startWith} onToast={notify} />
@@ -308,14 +318,14 @@ export default function App() {
         {/* Phone tab bar */}
         <nav aria-label="Main" className="pb-safe fixed inset-x-0 bottom-0 z-20 flex border-t border-line bg-white lg:hidden">
           {[...nav,
-            ...(isAdmin ? [{ view: 'admin' as View, href: '#/admin/overview', label: 'Admin', short: 'Admin', icon: 'shield' as IconName }] : []),
-            { view: 'profile' as View, href: '#/profile', label: 'My profile', short: 'Profile', icon: 'person' as IconName },
+            ...(isAdmin ? [{ view: 'admin' as View, href: '#/admin/overview', label: 'Admin', short: 'Admin', icon: 'shield' as IconName, count: toReview }] : []),
+            { view: 'profile' as View, href: '#/profile', label: 'My profile', short: 'Profile', icon: 'person' as IconName, count: 0 },
           ].map((n) => (
             <a key={n.view} href={n.href} aria-label={n.label} aria-current={view === n.view ? 'page' : undefined}
               className={`relative flex min-h-[60px] flex-1 flex-col items-center justify-center gap-0.5 text-[13px] font-semibold ${view === n.view ? 'text-brand-700' : 'text-ink-mute'}`}>
               <Icon name={n.icon} className="h-6 w-6" weight={view === n.view ? 2 : 1.6} />
               {n.short}
-              {n.view === 'admin' && toReview > 0 && <span className="absolute left-1/2 top-1 ml-1.5"><Count n={toReview} urgent /></span>}
+              {n.count ? <span className="absolute left-1/2 top-1 ml-1.5"><Count n={n.count} urgent /></span> : null}
             </a>
           ))}
         </nav>

@@ -9,7 +9,7 @@ export type ApiResult<T> =
   | { ok: false; status: number; error: string; code?: string }
 
 interface Options {
-  method?: 'GET' | 'POST' | 'PATCH' | 'DELETE'
+  method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'
   json?: unknown
   form?: FormData
   /** Shown when the server refuses without saying why. */

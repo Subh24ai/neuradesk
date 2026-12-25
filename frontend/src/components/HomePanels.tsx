@@ -77,14 +77,15 @@ export function RecentTickets({ token }: { token: string }) {
 }
 
 const AUTOMATIC = [
-  ['Done straight away', 'Password resets, access, leave, outage reports, and questions your organisation’s documents answer.'],
+  ['Done straight away', 'Password resets, outage reports, and questions your organisation’s documents answer.'],
+  ['After approval', 'Leave and access, once your manager or an admin says yes. Your organisation may let some through.'],
   ['Only with your OK', 'Removing access, or locking or deleting an account.'],
   ['Passed to a person', 'Anything we’re unsure about, with everything we found.'],
 ]
 
 const BY_A_PERSON = [
   ['Answered straight away', 'Questions your organisation’s documents answer.'],
-  ['Passed to a person', 'Password resets, access, leave, account changes, and anything we’re unsure about, with everything we found.'],
+  ['Passed to a person', 'Password resets, account changes, approved leave and access, and anything we’re unsure about, with everything we found.'],
 ]
 
 /** What to expect after sending. */

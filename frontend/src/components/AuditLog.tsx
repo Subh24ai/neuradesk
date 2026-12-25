@@ -18,11 +18,13 @@ const PAGE = 50
 const FILTERS: { label: string; value: string }[] = [
   { label: 'Everything', value: '' },
   { label: 'Actions by NeuraDesk', value: 'action.' },
+  { label: 'Approvals', value: 'approval.' },
   { label: 'Tickets', value: 'ticket.' },
   { label: 'People', value: 'member.' },
   { label: 'Documents', value: 'kb.' },
   { label: 'Invites', value: 'invite' },
   { label: 'Settings', value: 'settings.' },
+  { label: 'Deleted data', value: 'retention.' },
   { label: 'Sign-ins', value: 'sign_in' },
   { label: 'Passwords', value: 'password.' },
 ]
@@ -30,6 +32,9 @@ const FILTERS: { label: string; value: string }[] = [
 const SETTING: Record<string, string> = {
   api_url: 'IT/HR system address', api_secret: 'IT/HR system password or token',
   slack_webhook_url: 'Slack alerts', support_email: 'support email',
+  auto_approve_leave_days: 'leave without approval', auto_approve_access: 'access without approval',
+  approval_timeout_hours: 'time to approve', response_hours: 'response targets',
+  keep_screenshots_days: 'how long screenshots are kept', keep_tickets_days: 'how long closed tickets are kept',
 }
 
 /** One entry as a sentence that follows the person's name. */
@@ -49,12 +54,23 @@ function describe(e: AuditEvent): string {
     case 'invite.revoked': return `withdrew an invite${e.target ? ` (${e.target})` : ''}`
     case 'member.role': return `made ${who} ${d.after === 'admin' ? 'an admin' : 'a member'}`
     case 'member.team': return d.after ? `put ${who} in team ${d.after}` : `removed ${who} from team ${d.before}`
+    case 'member.manager': return d.after ? `made ${d.after} the manager of ${who}` : `removed ${d.before} as manager of ${who}`
     case 'member.access': return d.after === 'active' ? `reactivated ${who}` : `deactivated ${who}`
     case 'kb.added': return `added the document “${who}” for ${audienceText(d)}`
     case 'kb.audience': return `changed who can use “${who}” to ${audienceText(d)}`
     case 'kb.deleted': return `deleted the document “${who}”`
     case 'ticket.updated': return `set a ticket from ${who} to ${statusMeta(String(d.status)).label.toLowerCase()}${d.replied ? ' and replied' : ''}`
     case 'ticket.comment': return `sent a message on a ticket from ${who}`
+    case 'ticket.assigned': return e.target ? `assigned a ticket to ${who}` : 'took a ticket away from its assignee'
+    case 'ticket.reopened': return 'reopened their ticket'
+    case 'ticket.overdue': return 'reminded the team of an overdue ticket'
+    case 'approval.asked': return `asked for approval${e.target ? ` from ${who}` : ''}: ${request}`
+    case 'approval.approved': return `approved a request from ${who}: ${request}`
+    case 'approval.rejected': return `rejected a request from ${who}: ${request}`
+    case 'approval.auto': return `let a request from ${who} through without approval, by your rules: ${request}`
+    case 'approval.passed_on': return 'passed a request to the admins: the manager didn’t decide in time'
+    case 'approval.expired': return 'passed a request to the support team: nobody decided in time'
+    case 'retention.deleted': return `deleted old data: ${[d.tickets && `${d.tickets} tickets`, d.screenshots && `${d.screenshots} screenshots`].filter(Boolean).join(' and ')}`
     case 'action.done': return `carried out a request for ${who}: ${request}`
     case 'action.confirmed': return `confirmed their request: ${request}`
     case 'action.cancelled': return `cancelled their request: ${request}`

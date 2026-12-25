@@ -1,4 +1,5 @@
 import { statusMeta, teamLabel, type Decision, type TicketSummary } from '../lib/tickets'
+import { relativeTime } from '../lib/time'
 import { Button, CopyButton } from './ui'
 
 /** How a request ended, or what it waits for. Used on the live page and in My tickets. */
@@ -24,6 +25,17 @@ export default function Outcome({ ticket: t, deciding, error, onDecide, onRetry 
       </div>
     )
   }
+  if (t.status === 'awaiting_approval') {
+    return (
+      <div className="rounded-xl bg-person-50 p-5">
+        {t.approval && <p className="font-semibold">{t.approval.summary}</p>}
+        <p className="mt-1">{t.escalation_reason ?? 'Someone has to approve this first. Nothing has been changed yet.'}</p>
+        {t.approval && <p className="mt-1 text-sm text-ink-soft">If nobody answers, we pass it on {relativeTime(t.approval.expires_at)}.</p>}
+        {error && <p role="alert" className="mt-3 text-sm font-medium text-danger-700">{error}</p>}
+        <Button variant="secondary" small className="mt-4" busy={deciding === 'cancel'} disabled={deciding !== null} onClick={() => onDecide('cancel')}>Cancel request</Button>
+      </div>
+    )
+  }
   if (t.status === 'failed') {
     return (
       <div>
@@ -36,7 +48,7 @@ export default function Outcome({ ticket: t, deciding, error, onDecide, onRetry 
     return (
       <div>
         <p>{t.escalation_reason ?? 'This one needs a member of the support team.'}</p>
-        <p className="mt-1.5 text-sm text-ink-mute">{t.assignee_group ? `${teamLabel(t.assignee_group)} has it. ` : ''}Their reply will appear on this ticket.</p>
+        <p className="mt-1.5 text-sm text-ink-mute">{t.assigned_to_name ? `${t.assigned_to_name} has it. ` : t.assignee_group ? `${teamLabel(t.assignee_group)} has it. ` : ''}Their reply will appear on this ticket.</p>
       </div>
     )
   }
