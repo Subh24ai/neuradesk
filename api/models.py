@@ -98,7 +98,7 @@ def require_pgvector(target: Engine) -> None:
         if not conn.scalar(text("SELECT 1 FROM pg_available_extensions WHERE name = 'vector'")):
             raise RuntimeError(
                 "This PostgreSQL has no pgvector, which the document search needs. With Docker, run "
-                "`bash scripts/switch_to_pgvector.sh` once (see DEVELOPMENT.md); it keeps your data."
+                "`docker compose up -d --build db` (your data stays; see DEVELOPMENT.md)."
             )
 
 

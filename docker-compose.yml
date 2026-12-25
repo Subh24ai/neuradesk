@@ -11,7 +11,9 @@ services:
 
   # ── PostgreSQL ────────────────────────────────────────────────────────────
   db:
-    image: postgres:16-alpine
+    # PostgreSQL 16 with pgvector; an existing postgres-data volume keeps working.
+    build: ./docker/postgres
+    image: neuradesk-db:pg16
     restart: unless-stopped
     environment:
       POSTGRES_USER: neuradesk

@@ -21,7 +21,7 @@ jobs:
 
     services:
       postgres:
-        image: postgres:16-alpine
+        image: pgvector/pgvector:pg16
         env:
           POSTGRES_USER: neuradesk
           POSTGRES_PASSWORD: neuradesk
@@ -41,6 +41,12 @@ jobs:
 
       - name: Install dependencies
         run: pip install -e ".[dev]"
+
+      - name: Keep the search models between runs
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: search-models-${{ hashFiles('core/config.py') }}
 
       # ── Unit + integration tests ──────────────────────────────────────────
       - name: pytest
