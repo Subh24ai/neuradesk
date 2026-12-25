@@ -38,8 +38,8 @@ The pipeline is **Intake** (classifies, checks for injection) → **Knowledge** 
 | Type this | Expected result |
 |---|---|
 | I forgot my password and I'm locked out of my laptop | Resolved: reset accepted, plus the policy's rules (14 characters, lockout after 5 attempts) |
-| I need access to the Finance shared drive for the Q3 audit | Resolved: access request accepted |
-| I'd like to take annual leave from 22 December to 24 December | Resolved: leave request recorded |
+| I need access to the Finance shared drive for the Q3 audit | Waiting for approval; after a yes: access request accepted |
+| I'd like to take annual leave from 22 December to 24 December | Waiting for approval; after a yes: leave recorded |
 | GlobalConnect VPN is down for the whole office, nobody can connect | Resolved: incident opened |
 | Please install Figma on my laptop | Resolved: request sent to the IT system |
 

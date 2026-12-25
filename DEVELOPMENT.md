@@ -124,20 +124,24 @@ if all pass:
    identity named in the ticket text is an untrusted hint, never the target.
    `_mentioned_other_user` detects this and routes to a human.
 4. **Leave dates** — no dates (unless policy answers the question), dates in the
-   past or in reverse order, or more than `MAX_AUTO_LEAVE_DAYS` working days → escalate.
+   past or in reverse order → escalate.
 5. **Privileged access** (admin, production, "every system") → escalate.
-6. **No IT/HR system** (`available_actions()` in `agents/systems.py` says `none`) → escalate,
+6. **Leave and access** (`NEEDS_APPROVAL`) → `awaiting_approval`, unless `state["approval"]`
+   says that someone granted it or the organisation's rules let it through. A missing
+   `approval` means nothing is approved. See 4.2b.
+7. **No IT/HR system** (`available_actions()` in `agents/systems.py` says `none`) → escalate,
    before anybody is asked to confirm something that can't happen.
-7. **Destructive intent** (`access_revoke`, `account_lock`, `account_delete`)
+8. **Destructive intent** (`access_revoke`, `account_lock`, `account_delete`)
    without `action_confirmed=True` → `awaiting_confirmation` (halts the graph).
-8. Otherwise → call the mapped enterprise endpoint with a payload whose
+9. Otherwise → call the mapped enterprise endpoint with a payload whose
    `user_id` is the authenticated submitter. In demo mode that is the mock, and the
    reply ends with `DEMO_NOTE`. An answer with `success: false` escalates.
 
 Replies may state only what the system's answer proves ("has accepted your password
 reset"), never that an email arrived or that a manager agreed. Advice from the knowledge
 base is introduced as what the documents say, and `_drop_claimed_events` removes
-sentences that claim something else happened.
+sentences that claim something else happened. The bundled sample policies are never used
+for this: they aren't the organisation's documents.
 
 > ⚠️ **Never** set the enterprise `user_id` from `entities` / ticket text. That
 > was the critical authorization bug fixed in v1.3 — regressing it lets any user
@@ -158,6 +162,30 @@ sentences that claim something else happened.
    deactivates the NeuraDesk user and revokes their sessions. The row is kept, so an
    admin can reactivate it. An organisation's only admin gets `409 LAST_ADMIN`
    before anything runs.
+
+### 4.2b Approvals (`api/approvals.py`)
+
+1. The graph halts at `awaiting_approval`. `ask` stores an `approvals` row with a summary for
+   the approver and a snapshot (entities, answer, priority), and emails the approver: the
+   employee's manager, or the admins when there is none who can decide.
+2. `POST /approvals/{id}/decision`: a yes puts the ticket back to `pending`, and the
+   background worker carries out the **snapshot** without asking the AI again. A no closes it
+   as `rejected` with the reason. The requester can never decide, and admins can't close a
+   waiting ticket from the dashboard.
+3. `handle_timeouts` (background, every minute) passes what a manager left undecided for
+   `approval_timeout_hours` to the admins, and then to the support team as `escalated`.
+
+Deciding, cancelling and timing out all start with an `UPDATE … WHERE status =
+'awaiting_approval'` on the ticket, so only one of them can win.
+
+### 4.2c After the answer
+
+- `api/conversation.py`: replies on open tickets, reopening, "Did this solve it?".
+- `api/targets.py`: the clock starts when a ticket goes to a person and stops when an admin
+  first writes. `alert_overdue` reports each overdue ticket once.
+- `api/retention.py`: deletes screenshots and closed tickets after the organisation's own
+  period (counted from closing), with messages, approvals and the graph's checkpoints. A
+  ticket whose file in the bucket could not be deleted is kept and tried again.
 
 ---
 
@@ -322,7 +350,8 @@ requests that change the AI. It needs a `GROQ_API_KEY` secret in the repository
 | `AUDIT_RETENTION_DAYS` | `365` | Activity log entries older than this are deleted |
 | `RATE_LIMIT_STORAGE_URI` | `memory://` | Shared limit store (e.g. `redis://…`) so limits hold across instances |
 | `ENABLE_API_DOCS` | `false` | `/docs` and `/openapi.json` are off in production unless `true` |
-| `MAX_AUTO_LEAVE_DAYS` | `10` | Leave longer than this (working days) goes to a person |
+| `MAX_AUTO_LEAVE_DAYS` | `10` | The most working days of leave an admin can let through without approval |
+| `REOPEN_DAYS` | `30` | How long after closing an employee can reopen a ticket |
 | `GROQ_VISION_MODEL` | `qwen/qwen3.8-27b` | Screenshot reading model |
 | `RAG_VERIFY_FLOOR` | `-9.0` | Passages between this and `RAG_SCORE_THRESHOLD` are checked by the LLM instead of discarded (see `tests/eval_kb_coverage.py`) |
 | `AUDIT_LOG_PATH` | `services/audit.jsonl` | Where the mock enterprise API writes its audit log |
@@ -391,7 +420,7 @@ python -m scripts.migrate_db
 To go back, with the new code still in place, and then start the old code:
 
 ```bash
-alembic downgrade s9m0n1o2p3q4
+alembic downgrade s9m0n1o2p3q4      # to t0n1o2p3q4r5 to undo only approvals, targets and retention
 docker compose exec db psql -U neuradesk -c "DROP EXTENSION vector"
 ```
 

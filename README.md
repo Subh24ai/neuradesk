@@ -4,13 +4,13 @@
 
 [![Python 3.11](https://img.shields.io/badge/python-3.11-blue)](https://python.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
-[![Tests](https://img.shields.io/badge/tests-800%20passing-brightgreen)](tests/)
+[![Tests](https://img.shields.io/badge/tests-897%20passing-brightgreen)](tests/)
 
 ## What It Does
 
-Enterprise IT/HR teams spend 60–80% of their time on repetitive tickets — password resets, access provisioning, leave approvals, incident creation — that follow predictable patterns. The bottleneck is not intelligence; it is routing, context retrieval, and safe execution at scale.
+Enterprise IT/HR teams spend 60–80% of their time on repetitive tickets — password resets, access provisioning, leave requests, incident creation — that follow predictable patterns. The bottleneck is not intelligence; it is routing, context retrieval, and safe execution at scale.
 
-NeuraDesk routes every incoming ticket through four specialized LangGraph agents: an Intake Agent that classifies intent with a DSPy-optimized classifier, a Knowledge Agent that retrieves relevant articles by meaning and by keywords, with cross-encoder reranking, an Action Agent that executes enterprise API calls behind an explicit confirmation gate for destructive operations, and an Escalation Agent that hands off unresolved tickets with full state attached.
+NeuraDesk routes every incoming ticket through four specialized LangGraph agents: an Intake Agent that classifies intent with a DSPy-optimized classifier, a Knowledge Agent that retrieves relevant articles by meaning and by keywords, with cross-encoder reranking, an Action Agent that executes enterprise API calls behind an explicit confirmation gate for destructive operations and an approval gate for leave and access, and an Escalation Agent that hands off unresolved tickets with full state attached.
 
 ## Architecture
 
@@ -26,14 +26,16 @@ graph TD
         C[2 · Knowledge Agent<br/>searches the policies this person may use · reranking<br/>LLM answer, checked, or 'not covered']
         D[3 · Action Agent]
         S{Safety checks}
+        APPR{Leave or access?}
         GATE{Destructive?<br/>revoke access · lock · delete account}
         F[4 · Escalation Agent<br/>reason · priority · support group]
 
         B -->|category + confidence| C
         C -->|grounded answer or none| D
         D --> S
-        S -->|passed| GATE
-        S -->|not covered · low confidence · about someone else<br/>privileged access · leave dates missing, past or too long<br/>no IT/HR system connected| F
+        S -->|passed| APPR
+        APPR -->|no, or allowed<br/>by the company's rules| GATE
+        S -->|not covered · low confidence · about someone else<br/>privileged access · leave dates missing or past<br/>no IT/HR system connected| F
     end
 
     LLM[AI model<br/>a backup takes over if it fails] -.- B
@@ -43,12 +45,17 @@ graph TD
     GATE -->|no| ENT[The company's own IT/HR system<br/>in demo mode: a labelled simulation]
     GATE -->|yes| WAIT{Employee confirms?}
     WAIT -->|confirm: resumes with the same triage| ENT
-    WAIT -->|cancel| X([Cancelled<br/>nothing changed])
+    WAIT -->|cancel| X([Closed<br/>nothing changed])
+    APPR -->|yes| BOSS{Manager or admin<br/>approves?}
+    BOSS -->|yes: exactly this request<br/>is carried out| ENT
+    BOSS -->|no, with a reason| X
+    BOSS -->|nobody decides in time| H
     ENT -->|done| E([Resolved<br/>live timeline · email])
     ENT -->|API error after retries| F
 
     F -->|email · Slack| H([Human queue<br/>Admin dashboard])
     H -->|admin replies and resolves| E
+    E -->|employee: this didn't solve it| H
 
     EXT1([External agent]) -.->|A2A: HTTP / SSE| C
     EXT2([Claude Desktop]) -.->|MCP: stdio, read-only| MCP[MCP server<br/>knowledge search · ticket status]
@@ -74,7 +81,7 @@ graph TD
 |---|---|
 | Orchestration | LangGraph 1.2, typed `TicketState` |
 | RAG | pgvector + PostgreSQL full-text search + sentence-transformers cross-encoder |
-| Prompt optimization | DSPy 2.5 |
+| Prompt optimization | DSPy 3.1 |
 | LLM | Groq (`openai/gpt-oss-20b`), with `openai/gpt-oss-120b` as backup — swappable via `LLM_PROVIDER` (Anthropic/OpenAI supported) |
 | Tracing | LangSmith — every node is a named span; only IDs, category, status, timings and token counts are sent |
 | API | FastAPI 0.167, WebSocket streaming, structlog |
@@ -92,6 +99,10 @@ graph TD
 - ✅ Multimodal input — plain text and base-64 encoded screenshots (PNG, JPEG, GIF or WebP, up to 1 MB)
 - ✅ A2A protocol endpoint on the Knowledge Agent (agent-to-agent interop)
 - ✅ Production safety — destructive actions gated behind explicit confirmation; **every** enterprise action targets only the authenticated submitter (identity comes from the JWT, never from free-text in the ticket), and cross-user requests escalate to a human
+- ✅ Approvals — leave and access wait for the employee's manager or an admin, never for the employee; admins can let short leave or listed systems through, and undecided requests are passed on
+- ✅ Tickets are conversations — employees reply and reopen, admins assign tickets to each other, and the team is told when an answer is overdue
+- ✅ "Did this solve it?" under every answer — admins see the results per kind of request
+- ✅ Data retention — each company can have screenshots and closed tickets deleted after a number of days; off until an admin sets it
 - ✅ Multi-tenant — each company's tickets, policies, members and settings are separate; admins connect their own IT/HR system, Slack and support email in **Run the helpdesk → Settings** (passwords stored encrypted)
 - ✅ Pre-action safety gate — low-confidence, injected, or off-topic tickets escalate **before** any enterprise API call, never after
 - ✅ Auto-escalation with complete agent state forwarded to the human queue
@@ -262,9 +273,9 @@ neuradesk/
 │   ├── graph.py         # Wiring, conditional routing, entry point
 │   ├── intake_node.py   # Category · intent · priority · confidence
 │   ├── knowledge_node.py# Finds passages, then writes the answer
-│   ├── action_node.py   # Enterprise API dispatch + destructive-action gate
+│   ├── action_node.py   # Enterprise API dispatch, approval and destructive-action gates
 │   └── escalation_node.py # Human handoff with full state
-├── api/                 # FastAPI app — auth, tickets, live streams, document access, row-level security, activity log
+├── api/                 # FastAPI app — auth, tickets, live streams, approvals, response targets, retention, document access, row-level security, activity log
 ├── core/                # settings, LLM and backup models, error alerts, DSPy config, injection guard, secret encryption, outbound address checks
 ├── notifications/       # Slack incoming-webhook alerts
 ├── storage/             # GCS image upload utility
@@ -311,30 +322,41 @@ neuradesk/
 | `GET` | `/tickets/` | JWT | The caller's tickets, newest first — `limit`, `offset`, `status` and `q` (search) |
 | `GET` | `/tickets/summary` | JWT | The caller's ticket counts by status |
 | `GET` | `/tickets/{id}` | JWT | Full ticket state by ID |
-| `GET` | `/tickets/{id}/comments` | JWT | Admin notes on one of the caller's tickets |
+| `GET` | `/tickets/{id}/comments` | JWT | The messages on one of the caller's tickets |
+| `POST` | `/tickets/{id}/comments` | JWT | Write to the support team. `409 TICKET_CLOSED` on a closed ticket |
+| `POST` | `/tickets/{id}/reopen` | JWT | Reopen a resolved or failed ticket within `REOPEN_DAYS` (30) and say what is wrong; a person takes over |
+| `PUT` | `/tickets/{id}/feedback` | JWT | "Did this solve it?" — `{"helpful": true}` or `false` |
 | `WS` | `/ws/{ticket_id}` | JWT (first message) | Stream per-node status events in real time |
 | `POST` | `/tickets/{id}/confirm-action` | JWT | Execute a confirmed destructive action — resumes from the original triage (never re-classifies). Account lock/delete also turns off the NeuraDesk sign-in; `409 LAST_ADMIN` for an organisation's only admin |
-| `POST` | `/tickets/{id}/cancel` | JWT | Cancel a destructive action — closes the ticket as `cancelled`, nothing is changed |
+| `POST` | `/tickets/{id}/cancel` | JWT | Cancel a request that waits for confirmation or approval — closes the ticket as `cancelled`, nothing is changed |
+
+**Approvals**
+
+| Method | Endpoint | Auth | Description |
+|---|---|---|---|
+| `GET` | `/approvals` | JWT | Leave and access requests waiting for the caller, and the latest decisions. Managers see those sent to them, admins all but their own |
+| `POST` | `/approvals/{id}/decision` | JWT | `{"approve": true}`, or `false` with a `comment` the employee can read. `403 SELF_APPROVAL` for one's own request, `409 APPROVAL_CLOSED` when it was already decided |
 
 **Organisation**
 
 | Method | Endpoint | Auth | Description |
 |---|---|---|---|
 | `GET` | `/orgs/me` | JWT | The caller's organisation |
-| `GET` | `/orgs/settings` | JWT (admin) | The organisation's IT/HR system, Slack and support email — secrets only as set / not set |
+| `GET` | `/orgs/settings` | JWT (admin) | The organisation's IT/HR system, Slack, support email, approval rules, response targets and retention periods — secrets only as set / not set |
 | `PATCH` | `/orgs/settings` | JWT (admin) | Change them; omitted fields stay, `null` clears one |
 | `GET` | `/orgs/members` | JWT (admin) | Verified members of the organisation |
-| `PATCH` | `/orgs/members/{user_id}` | JWT (admin) | Change a member's role or team, or deactivate / reactivate them. Not your own account, and one active admin must remain |
+| `PATCH` | `/orgs/members/{user_id}` | JWT (admin) | Change a member's role, team or manager, or deactivate / reactivate them. Not your own account, and one active admin must remain |
 | `POST` | `/orgs/invite/regenerate` | JWT (admin) | Replace the organisation's own code. People join with the single-use codes from `/admin/invites`, not with this one |
 
 **Admin — always limited to the admin's own organisation**
 
 | Method | Endpoint | Auth | Description |
 |---|---|---|---|
-| `GET` | `/admin/tickets` | JWT (admin) | All tickets of the organisation — `limit`, `offset`, `status` and `q` (search) |
-| `GET` | `/admin/stats` | JWT (admin) | Ticket statistics |
+| `GET` | `/admin/tickets` | JWT (admin) | All tickets of the organisation — `limit`, `offset`, `status`, `assigned` (`me` or `nobody`), `overdue` and `q` (search) |
+| `GET` | `/admin/stats` | JWT (admin) | Ticket statistics, overdue tickets and the answers to "Did this solve it?" |
 | `PATCH` | `/admin/tickets/{ticket_id}` | JWT (admin) | Set the status and add a reply; when resolving, the reply becomes the ticket's resolution. The employee is emailed. Send the status you were looking at as `expected_status` to get `409 TICKET_CHANGED` instead of replacing an answer someone else just gave |
-| `GET` | `/admin/tickets/{ticket_id}/comments` | JWT (admin) | Notes on a ticket |
+| `PUT` | `/admin/tickets/{ticket_id}/assignee` | JWT (admin) | Give a ticket to an admin (`{"user_id": …}`, `null` for nobody); they are emailed |
+| `GET` | `/admin/tickets/{ticket_id}/comments` | JWT (admin) | The messages on a ticket |
 | `POST` | `/admin/tickets/{ticket_id}/comments` | JWT (admin) | Add a note — the employee can see it and is emailed |
 | `GET` | `/admin/kb` | JWT (admin) | The organisation's policy documents |
 | `POST` | `/admin/kb` | JWT (admin) | Add a policy document as text. `audience` is `everyone`, `admins` or `teams` (then list `teams`) |
@@ -529,12 +551,24 @@ Figures above were measured with Groq `llama-3.3-70b-versatile` / `llama-3.1-8b-
 | ✅ Tickets without an open browser ran one at a time | Five at a time (`BACKGROUND_TICKET_CONCURRENCY`) |
 | ✅ Support's answer only showed after a reload | The open ticket updates by itself |
 
+### Fixed in v1.9 (complete workflow)
+
+| Issue | Fix |
+|---|---|
+| ✅ Leave and access were carried out without anybody's approval | They wait for the manager or an admin, who sees exactly what will be done |
+| ✅ Employees could read support's messages but not answer, and had to send a new request when an answer didn't help | Replies, "Did this solve it?" and reopening |
+| ✅ A ticket belonged to nobody, and an unanswered one went unnoticed | Tickets are assigned to a person; each priority has a response target and one alert when it is missed |
+| ✅ Tickets and screenshots were kept for ever | Each company can set after how many days they are deleted |
+| ✅ After an action, a reply could quote a bundled sample policy as "your organisation's documents", or say that something "will be routed" or "has been recorded" | Only the company's own documents are quoted, and such sentences are removed |
+
 ### Remaining
 
 - If a server process is killed, the tickets it was working on are marked as failed within a few minutes and the employee is asked to send them again
 
 - No ready-made connector for a real ITSM/HR product yet: a company's system must offer the endpoints listed above. Until one is connected, those requests go to a person (`services/enterprise_api.py` is a mock for demo mode)
-- Nobody is promised a response time, because none is tracked yet
+- Response targets count all hours, day and night: office hours and holidays aren't known
+- An approver can't change a request (other dates, say), only reject it with a reason
+- Deleting old tickets doesn't reach database backups, emails already sent or server logs
 - The default backup model is also on Groq: it covers a failing model or a used-up quota, not an outage of Groq itself. Add a model from another provider for that (`LLM_FALLBACK_MODELS`)
 - No filter catches every prompt injection. A false statement in a company's own document reads like any other policy, so only admins can upload, and no text can make NeuraDesk skip its safety checks
 - Audit log: RotatingFileHandler, 10 MB max, 5 backups (~60 MB cap)
@@ -560,6 +594,7 @@ Figures above were measured with Groq `llama-3.3-70b-versatile` / `llama-3.1-8b-
 - ✅ **v1.6 per-company settings** — own IT/HR system and encrypted password, Slack alerts, support email; two-company isolation tests — 470 tests green
 - ✅ **v1.7 production safety** — no repeated actions, backup AI model and usage limits, prompt-injection defence, document permissions, row-level security, activity log, error alerts, AI quality checks on GitHub — 705 tests green
 - ✅ **v1.8 new design and team use** — every page redesigned, profile pages, safe parallel use by several admins and companies, protected email codes, clean updates — 722 tests green
+- ✅ **v1.9 complete workflow** — approvals, replies and reopening, assignment and response targets, feedback on answers, data retention — 897 tests green
 
 ---
 
