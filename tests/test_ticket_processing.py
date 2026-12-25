@@ -17,6 +17,7 @@ import api.main as main_mod
 import api.models as models_mod
 from api.main import _claim_ticket, _process_ticket
 from api.models import Base, OrganizationModel, TicketModel, UserModel
+from dspy_modules.triage import Triage
 
 
 @pytest.fixture()
@@ -82,7 +83,7 @@ async def test_process_ticket_resolves_without_websocket(processing_db) -> None:
     enterprise_ok = {"success": True, "action": "reset-password", "result": {"ref": "PWD-ABC"}}
 
     assert _claim_ticket("tkt-proc-001") is True
-    with patch("agents.intake_node.classify", return_value=("password_reset", 0.95)), \
+    with patch("agents.intake_node.classify", return_value=Triage("password_reset", 0.95)), \
          patch("agents.knowledge_node.get_retriever", return_value=fake_retriever), \
          patch("core.llm.get_llm", return_value=fake_llm), \
          patch("agents.action_node._post_enterprise", new_callable=AsyncMock, return_value=enterprise_ok):
@@ -135,7 +136,7 @@ def _status(session_factory, ticket_id: str) -> str:
 async def test_crash_mid_graph_marks_ticket_failed(processing_db) -> None:
     """A node raising after intake must end in 'failed', not a stuck 'retrieving'."""
     assert _claim_ticket("tkt-proc-001") is True
-    with patch("agents.intake_node.classify", return_value=("password_reset", 0.95)), \
+    with patch("agents.intake_node.classify", return_value=Triage("password_reset", 0.95)), \
          patch("agents.knowledge_node.get_retriever", side_effect=RuntimeError("index down")):
         result = await _process_ticket("tkt-proc-001")
 

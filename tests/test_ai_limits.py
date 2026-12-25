@@ -130,7 +130,7 @@ def test_triage_uses_the_backup_model(monkeypatch):
         return dspy.Prediction(category="password_reset", confidence=0.9, reasoning="")
 
     monkeypatch.setattr(triage, "_get_classifier", lambda: classifier)
-    assert triage.classify("reset my password") == ("password_reset", 0.9)
+    assert triage.classify("reset my password")[:2] == ("password_reset", 0.9)
     assert dspy.settings.lm is not backup
 
 
@@ -206,12 +206,12 @@ def test_classifier_uses_its_trained_examples(monkeypatch):
         sent.append(kwargs["messages"])
         return real(*args, **{**kwargs, "mock_response":
             "[[ ## category ## ]]\npassword_reset\n\n[[ ## confidence ## ]]\n0.9\n\n"
-            "[[ ## reasoning ## ]]\nx\n\n[[ ## completed ## ]]"})
+            "[[ ## reasoning ## ]]\nx\n\n[[ ## other_requests ## ]]\nnone\n\n[[ ## completed ## ]]"})
 
     context, predict = _triage_with(monkeypatch, completion)
     with context:
-        assert predict("I can't remember my password (trained examples)") == ("password_reset", 0.9)
-    assert len(sent) == 1 and len(sent[0]) == 34  # instructions, 16 examples, the ticket
+        assert predict("I can't remember my password (trained examples)")[:2] == ("password_reset", 0.9)
+    assert len(sent) == 1 and len(sent[0]) == 38  # instructions, 18 examples, the ticket
 
 
 def test_classifier_moves_to_the_backup_when_the_provider_fails(monkeypatch):
@@ -226,12 +226,12 @@ def test_classifier_moves_to_the_backup_when_the_provider_fails(monkeypatch):
             raise litellm.ServiceUnavailableError("down", "groq", kwargs["model"])
         return real(*args, **{**kwargs, "mock_response":
             "[[ ## category ## ]]\naccess_request\n\n[[ ## confidence ## ]]\n0.8\n\n"
-            "[[ ## reasoning ## ]]\nx\n\n[[ ## completed ## ]]"})
+            "[[ ## reasoning ## ]]\nx\n\n[[ ## other_requests ## ]]\nnone\n\n[[ ## completed ## ]]"})
 
     monkeypatch.setenv("GROQ_API_KEY", "x")
     context, predict = _triage_with(monkeypatch, completion)
     with context:
-        assert predict("I need Jira (backup test)") == ("access_request", 0.8)
+        assert predict("I need Jira (backup test)")[:2] == ("access_request", 0.8)
     assert asked == ["groq/openai/gpt-oss-20b", "groq/openai/gpt-oss-120b"]
 
 
@@ -243,12 +243,12 @@ def test_unreadable_answer_is_asked_for_again(monkeypatch):
 
     def completion(*args, **kwargs):
         asked.append(kwargs["model"])
-        text = "no idea" if len(asked) == 1 else '{"category": "leave_approval", "confidence": 0.7, "reasoning": "x"}'
+        text = "no idea" if len(asked) == 1 else '{"category": "leave_approval", "confidence": 0.7, "reasoning": "x", "other_requests": "none"}'
         return real(*args, **{**kwargs, "mock_response": text})
 
     context, predict = _triage_with(monkeypatch, completion)
     with context:
-        assert predict("Friday off please (format test)") == ("leave_approval", 0.7)
+        assert predict("Friday off please (format test)")[:2] == ("leave_approval", 0.7)
     assert asked == ["groq/openai/gpt-oss-20b"] * 2
 
 

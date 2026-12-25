@@ -181,53 +181,56 @@ def _extract_entities(text: str) -> dict[str, str]:
 
 # ── Several requests in one ticket ───────────────────────────────────────────
 
-# Connectives that join two requests. Ordered longest first so "and also" isn't
-# read as "and". A bare sentence break only splits when a connective follows
-# ("Install Zoom. Also, …"), so "VPN is down. Nobody can connect." stays one.
-_SPLIT_RE: re.Pattern[str] = re.compile(
-    r"\s*[;\n]+\s*"
-    r"|[.!?]\s+(?:and\s+)?(?:also|plus|additionally)\b,?\s*"
-    r"|,?\s+and\s+also\s+"
-    r"|,?\s+(?:also|plus|additionally)\s+(?:can\s+you\s+|could\s+you\s+|please\s+)?"
-    r"|,?\s+and\s+(?:then\s+)?(?:can\s+you\s+|could\s+you\s+|please\s+)?",
-    re.IGNORECASE,
-)
-_QUESTION_START: re.Pattern[str] = re.compile(
-    r"^(?:what|how|when|where|who|why|which|can|could|is|are|do|does|am|may|should)\b", re.IGNORECASE
-)
-_MAX_PARTS = 3
+# Words that joined two requests and are left hanging once one of them is taken out.
+_JOINERS = r"(?:and|also|plus|then|additionally|as\s+well|please|can\s+you|could\s+you)"
+_LOOSE_START: re.Pattern[str] = re.compile(rf"^(?:[\s,.;:!-]+|{_JOINERS}\b)+", re.IGNORECASE)
+_LOOSE_END: re.Pattern[str] = re.compile(rf"(?:[\s,;:-]+|\b{_JOINERS}\b)+$", re.IGNORECASE)
+_MAX_EXTRA_REQUESTS = 3
+# Below the action threshold, so nothing is carried out.
+_UNSURE: float = _cfg.escalation_confidence_threshold / 2
 
 
-def _split_requests(text: str) -> tuple[str, str, float, list[str]] | None:
-    """Detect several separate requests in one ticket.
+def _find_verbatim(part: str, text: str) -> re.Match[str] | None:
+    """Where ``part`` stands in ``text``, ignoring upper case and line breaks."""
+    words = part.split()
+    if len(words) < 2 or len(part) < 8:
+        return None
+    return re.search(r"(?<!\w)" + r"\s+".join(map(re.escape, words)) + r"(?!\w)", text, re.IGNORECASE)
 
-    Splits on connectives, classifies each part and treats the ticket as several
-    requests only when at least two parts are real requests of DIFFERENT kinds
-    (or a request plus a question). "Access to Jira and Confluence", "install
-    Slack and Zoom" or "VPN is slow and keeps dropping" stay one request.
+
+def _separate_requests(text: str, typed: str, listed: list[str]) -> tuple[str, list[str]] | None:
+    """Take the other requests the AI listed out of the ticket.
+
+    Only words the employee typed count: nothing the AI rephrased or invented, and nothing
+    written in a screenshot, may become a ticket.
 
     Returns:
-        (first part, its category, its confidence, other parts) or None.
+        (what is left for this ticket, the other requests in the employee's own words).
+        The whole text and [] when there is nothing to separate. None when the list can't
+        be trusted: separating would lose a request or carry out the wrong one.
     """
-    if not _SPLIT_RE.search(text):
-        return None
-    parts = [p.strip(" .,;!") for p in _SPLIT_RE.split(text)]
-    parts = [p for p in parts if len(p.split()) >= 2 and len(p) >= 8]
-    if len(parts) < 2 or len(parts) > _MAX_PARTS:
-        return None
-    classified: list[tuple[str, str, float]] = []
-    for part in parts:
-        cat, conf = classify(part)
-        actionable = cat != "unknown" and conf >= _cfg.escalation_confidence_threshold
-        question = cat == "unknown" and (part.endswith("?") or bool(_QUESTION_START.match(part)))
-        if actionable or question:
-            classified.append((part, cat, conf))
-    kinds = {cat for _, cat, _ in classified}
-    if len(classified) < 2 or len(kinds) < 2:
-        return None
-    first_text, first_cat, first_conf = classified[0]
-    log.info("intake_node.multi_request", parts=len(classified), kinds=sorted(kinds))
-    return first_text, first_cat, first_conf, [p for p, _, _ in classified[1:]]
+    rest, extras = text, []
+    for part in listed:
+        part = part.strip(" .,;!")
+        if not part:
+            continue
+        if _find_verbatim(part, typed) is None:
+            if _find_verbatim(part, text):
+                log.info("intake_node.extra_request_ignored", reason="only in the screenshot")
+                continue
+            return None  # rephrased or invented
+        hit = _find_verbatim(part, rest)
+        if hit is None:
+            continue  # listed twice
+        left = " ".join(filter(None, (_LOOSE_END.sub("", rest[: hit.start()]).strip(),
+                                      _LOOSE_START.sub("", rest[hit.end():]).strip())))
+        if len(re.findall(r"\w+", left)) < 2:
+            if extras:
+                return None  # every request was listed: which one the category means is unclear
+            continue  # the AI listed the whole ticket: that is one request
+        rest = left
+        extras.append(hit.group(0))
+    return (rest, extras) if extras else (text, [])
 
 
 # ── Leave type and requested resource ────────────────────────────────────────
@@ -655,18 +658,22 @@ def intake_node(state: TicketState) -> TicketState:
 
     classify_text: str = extracted_text if extracted_text is not None else raw_text
 
-    # ── Several requests in one ticket ────────────────────────────────────────
-    # "Reset my password and install Slack": handle the first here and queue the
-    # others as their own tickets, so none is silently dropped.
+    # ── Category, and several requests in one ticket ──────────────────────────
+    # "Reset my password and install Slack": one is handled here, the others are queued
+    # as their own tickets, so none is silently dropped. One AI call does both.
+    category, raw_confidence, listed = classify(classify_text)
     extra_requests: list[str] = []
-    # Never split a ticket flagged as an injection attempt: it goes to a human
-    # whole, and classifying its fragments only spends (and fails) LLM calls.
-    split = None if input_guard(raw_text) or input_guard(classify_text) else _split_requests(classify_text)
-    if split is not None:
-        primary_text, category, raw_confidence, extra_requests = split
-        extracted_text = classify_text = primary_text
-    else:
-        category, raw_confidence = classify(classify_text)
+    # A ticket flagged as an injection attempt goes to a person whole.
+    if listed and not (input_guard(raw_text) or input_guard(classify_text)):
+        separated = _separate_requests(classify_text, raw_text, listed) if len(listed) <= _MAX_EXTRA_REQUESTS else None
+        if separated is None:
+            # Too many, or unclear, to separate safely: a person reads all of it.
+            log.info("intake_node.multi_request_unclear", listed=len(listed))
+            raw_confidence = min(raw_confidence, _UNSURE)
+        elif separated[1]:
+            extracted_text, extra_requests = separated
+            classify_text = extracted_text
+            log.info("intake_node.multi_request", parts=len(extra_requests) + 1)
     # Injection guard over the WHOLE ticket, whichever part is handled here.
     confidence = apply_injection_guard(raw_text, apply_injection_guard(classify_text, raw_confidence))
 
